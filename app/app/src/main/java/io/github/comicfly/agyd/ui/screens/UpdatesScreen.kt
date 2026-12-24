@@ -213,7 +213,7 @@ fun UpdatesScreen(
                             StatusPillBadge(label = statusLabel, tint = statusTint)
                         }
 
-                        if (!appInfo?.cachedFilePath.isNullOrBlank()) {
+                        if (!appInfo?.cachedFilePath.isNullOrBlank() && !state.isDownloadingAppUpdate) {
                             CacheHintBanner(
                                 text = "安装包已下载完成，点击即可安装",
                                 tint = okColor
@@ -349,7 +349,9 @@ fun UpdatesScreen(
                             StatusPillBadge(label = agyStatusLabel, tint = agyStatusTint)
                         }
 
-                        if (!agyInfo?.cachedFilePath.isNullOrBlank()) {
+                        if (!agyInfo?.cachedFilePath.isNullOrBlank() && !state.isUpdatingAgy &&
+                            (agyInfo.hasUpdate || state.agyVersion.isNullOrBlank())
+                        ) {
                             CacheHintBanner(
                                 text = "安装包已下载完成，点击即可安装",
                                 tint = okColor

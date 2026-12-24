@@ -1099,6 +1099,19 @@ class AgydReducerTest {
         )
         assertEquals(null, RootRuntimeManager.parseSha256Sums(sums, "other.apk"))
 
+        // Official Android Bionic agy trusted URL check
+        assertTrue(
+            RootRuntimeManager.isTrustedOfficialAgyUrl(
+                "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/android-arm/cli_android_arm64.tar.gz"
+            )
+        )
+        assertFalse(
+            RootRuntimeManager.isTrustedOfficialAgyUrl(
+                "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_linux_arm64.tar.gz"
+            )
+        )
+        assertFalse(RootRuntimeManager.isTrustedOfficialAgyUrl("https://evil.example.com/agy.tar.gz"))
+
         // Official agy 1.6.x+ asset name selection (dropped _musl suffix)
         assertEquals(
             "agy_cli_linux_arm64.tar.gz",

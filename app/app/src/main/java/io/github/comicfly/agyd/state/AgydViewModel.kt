@@ -3235,6 +3235,11 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isDownloadingAppUpdate = true,
+                        appUpdateInfo = if (intent.forceRedownload) {
+                            it.appUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L)
+                        } else {
+                            it.appUpdateInfo
+                        },
                         appUpdateProgress = "准备下载…",
                         updateError = null
                     )
@@ -3260,9 +3265,11 @@ class AgydViewModel(
                     }
                     _effects.tryEmit(AgydEffect.InstallApkFile(file.absolutePath))
                 }.onFailure { err ->
+                    val partial = runtimeManager.getPartialAppUpdateBytes(_state.value.appUpdateInfo)
                     _state.update {
                         it.copy(
                             isDownloadingAppUpdate = false,
+                            appUpdateInfo = it.appUpdateInfo?.copy(partialBytes = partial),
                             appUpdateProgress = null,
                             updateError = err.message ?: "下载失败"
                         )
@@ -3283,6 +3290,11 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isUpdatingAgy = true,
+                        agyUpdateInfo = if (intent.forceRedownload) {
+                            it.agyUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L)
+                        } else {
+                            it.agyUpdateInfo
+                        },
                         agyUpdateProgress = "准备更新…",
                         updateError = null
                     )
@@ -3320,7 +3332,9 @@ class AgydViewModel(
                                 hasUpdate = RootRuntimeManager.isVersionNewer(
                                     st.agyUpdateInfo.latestVersion,
                                     installed.version
-                                )
+                                ),
+                                cachedFilePath = null,
+                                partialBytes = 0L
                             ),
                             agyUpdateProgress = "已更新至 v${installed.version}"
                         )
@@ -3333,9 +3347,11 @@ class AgydViewModel(
                         }
                     }
                 }.onFailure { err ->
+                    val partial = runtimeManager.getPartialAgyUpdateBytes(_state.value.agyUpdateInfo)
                     _state.update {
                         it.copy(
                             isUpdatingAgy = false,
+                            agyUpdateInfo = it.agyUpdateInfo?.copy(partialBytes = partial),
                             agyUpdateProgress = null,
                             updateError = err.message ?: "更新失败"
                         )

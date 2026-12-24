@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -73,6 +75,8 @@ fun SettingsScreen(
     onRequestNotificationPermission: () -> Unit
 ) {
     val prefs = state.preferences
+    var showAccountDialog by remember { mutableStateOf(false) }
+    var showRemoteAccountDialog by remember { mutableStateOf(false) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showFullSuWarningDialog by remember { mutableStateOf(false) }
@@ -114,6 +118,41 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Spacer(modifier = Modifier.height(66.dp))
+
+                // 0. 账号与登录
+                AgydSectionLabel(text = "账号与登录")
+                AgydSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                    Column {
+                        val localAuthSummary = when {
+                            prefs.useGeminiApiKeyMode && prefs.geminiApiKey.isNotBlank() ->
+                                "API Key 已配置"
+                            prefs.useGeminiApiKeyMode ->
+                                "API Key 模式 · 未填写"
+                            else ->
+                                "Google 账号"
+                        }
+                        ArrowPreference(
+                            title = "本地账号与 API",
+                            summary = localAuthSummary,
+                            onClick = { showAccountDialog = true }
+                        )
+                        ArrowPreference(
+                            title = "远程控制账号",
+                            summary = if (state.remoteHasCredentials) {
+                                "已登录 · ${state.remoteInstances.size} 台主机"
+                            } else {
+                                "未登录 · 点击登录以连接远程主机"
+                            },
+                            onClick = {
+                                if (state.remoteHasCredentials) {
+                                    showRemoteAccountDialog = true
+                                } else {
+                                    onIntent(AgydIntent.SetShowRemoteLoginDialog(true))
+                                }
+                            }
+                        )
+                    }
+                }
 
                 // 1. 后台与通知
                 AgydSectionLabel(text = "后台与通知")
@@ -194,14 +233,6 @@ fun SettingsScreen(
                                 .joinToString(" · ")
                                 .ifBlank { "直连" },
                             onClick = { showProxyDialog = true }
-                        )
-                        ArrowPreference(
-                            title = "环境与账号",
-                            summary = buildString {
-                                append("agyd v${BuildConfig.VERSION_NAME}")
-                                state.agyVersion?.takeIf { it.isNotBlank() }?.let { append(" · agy $it") }
-                            },
-                            onClick = { onIntent(AgydIntent.Navigate(AppDestination.ONBOARDING)) }
                         )
                     }
                 }
@@ -289,6 +320,67 @@ fun SettingsScreen(
         }
     }
 
+    if (showAccountDialog) {
+        SettingsAccountAndApiDialog(
+            state = state,
+            onStartOfficialLogin = { onIntent(AgydIntent.StartOfficialLogin) },
+            onSubmitAuthCode = { onIntent(AgydIntent.SubmitManualAuthCode(it)) },
+            onToggleApiKeyMode = { onIntent(AgydIntent.SaveGeminiApiKeyMode(it)) },
+            onSaveApiKey = { onIntent(AgydIntent.SaveGeminiApiKey(it)) },
+            onDismiss = { showAccountDialog = false }
+        )
+    }
+
+    if (showRemoteAccountDialog) {
+        Dialog(onDismissRequest = { showRemoteAccountDialog = false }) {
+            AgydDialogCard {
+                Text(
+                    text = "远程控制账号",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = MiuixTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "当前已登录 Google 账号（共发现 ${state.remoteInstances.size} 台主机）。如需更换账号，可重新登录或退出当前账号。",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                )
+                AgydPrimaryButton(
+                    text = "重新登录",
+                    onClick = {
+                        showRemoteAccountDialog = false
+                        onIntent(AgydIntent.SetShowRemoteLoginDialog(true))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AgydSecondaryButton(
+                        text = stringResource(R.string.common_cancel),
+                        onClick = { showRemoteAccountDialog = false },
+                        modifier = Modifier.weight(1f)
+                    )
+                    AgydSecondaryButton(
+                        text = "退出登录",
+                        onClick = {
+                            showRemoteAccountDialog = false
+                            onIntent(AgydIntent.SignOutRemote)
+                        },
+                        destructive = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+
+    if (state.showRemoteLoginDialog) {
+        GoogleCredentialLoginDialog(
+            onCredentialsCaptured = { onIntent(AgydIntent.OnRemoteCredentialsCaptured) },
+            onDismiss = { onIntent(AgydIntent.SetShowRemoteLoginDialog(false)) }
+        )
+    }
+
     if (showProxyDialog) {
         ProxyEditDialog(
             http = prefs.httpProxy,
@@ -337,6 +429,122 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsAccountAndApiDialog(
+    state: AgydUiState,
+    onStartOfficialLogin: () -> Unit,
+    onSubmitAuthCode: (String) -> Unit,
+    onToggleApiKeyMode: (Boolean) -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var authCode by remember { mutableStateOf("") }
+    var apiKeyDraft by remember(state.preferences.geminiApiKey) {
+        mutableStateOf(state.preferences.geminiApiKey)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        AgydDialogCard(
+            modifier = Modifier.verticalScroll(rememberScrollState())
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "本地账号与 API",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp,
+                    color = MiuixTheme.colorScheme.onSurface
+                )
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "×",
+                        fontSize = 16.sp,
+                        color = MiuixTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            Text(
+                text = "Google 账号登录",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+            )
+            AgydPrimaryButton(
+                text = stringResource(R.string.onboarding_btn_official_login),
+                onClick = onStartOfficialLogin,
+                modifier = Modifier.fillMaxWidth()
+            )
+            state.loginStatusText?.let { status ->
+                Text(
+                    text = status,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                )
+            }
+            AgydInputField(
+                value = authCode,
+                onValueChange = { authCode = it },
+                placeholder = stringResource(R.string.onboarding_auth_code_label)
+            )
+            AgydSecondaryButton(
+                text = stringResource(R.string.onboarding_btn_submit_code),
+                onClick = {
+                    if (authCode.isNotBlank()) {
+                        onSubmitAuthCode(authCode)
+                        authCode = ""
+                    }
+                },
+                enabled = authCode.isNotBlank(),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Text(
+                text = "自定义 API Key",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            SwitchPreference(
+                title = stringResource(R.string.onboarding_api_key_mode_title),
+                summary = stringResource(R.string.onboarding_api_key_mode_summary),
+                checked = state.preferences.useGeminiApiKeyMode,
+                onCheckedChange = onToggleApiKeyMode
+            )
+            AgydInputField(
+                value = apiKeyDraft,
+                onValueChange = { apiKeyDraft = it },
+                label = "API Key",
+                placeholder = "AIza..."
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AgydSecondaryButton(
+                    text = stringResource(R.string.common_close),
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                )
+                AgydPrimaryButton(
+                    text = "保存 API Key",
+                    onClick = { onSaveApiKey(apiKeyDraft) },
+                    modifier = Modifier.weight(1.2f)
+                )
             }
         }
     }

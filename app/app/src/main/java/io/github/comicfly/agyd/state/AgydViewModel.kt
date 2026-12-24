@@ -1968,7 +1968,25 @@ class AgydViewModel(
 
     fun dispatch(intent: AgydIntent) {
         when (intent) {
-            is AgydIntent.Navigate -> _state.update { it.copy(destination = intent.destination, drawerOpen = false) }
+            is AgydIntent.Navigate -> {
+                val hasCreds = if (intent.destination == AppDestination.SETTINGS) {
+                    runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(_state.value.remoteHasCredentials)
+                } else {
+                    _state.value.remoteHasCredentials
+                }
+                _state.update { cur ->
+                    val target = if (intent.destination == AppDestination.ONBOARDING && cur.preferences.onboardingCompleted) {
+                        cur.destination.takeUnless { it == AppDestination.ONBOARDING } ?: AppDestination.CHAT
+                    } else {
+                        intent.destination
+                    }
+                    cur.copy(
+                        destination = target,
+                        drawerOpen = false,
+                        remoteHasCredentials = hasCreds
+                    )
+                }
+            }
             is AgydIntent.OpenExtensions -> {
                 _state.update {
                     it.copy(

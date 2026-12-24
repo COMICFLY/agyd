@@ -175,7 +175,6 @@ fun ChatScreen(
     onIntent: (AgydIntent) -> Unit
 ) {
     var showWorkDirDialog by remember { mutableStateOf(false) }
-    var showAccountDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
     var showApprovalModeDialog by remember { mutableStateOf(false) }
     var showFullSuWarningDialog by remember { mutableStateOf(false) }
@@ -392,7 +391,8 @@ fun ChatScreen(
                             agyVersion = state.agyVersion,
                             workDir = state.preferences.workDir,
                             onSelectPrompt = { prompt -> onIntent(AgydIntent.UpdateInputDraft(prompt)) },
-                            onOpenSetup = { onIntent(AgydIntent.Navigate(AppDestination.ONBOARDING)) }
+                            onReconnect = { onIntent(AgydIntent.StartAndConnectDaemon) },
+                            onManageWorkDir = { showWorkDirDialog = true }
                         )
                     }
                 }
@@ -1132,11 +1132,6 @@ fun ChatScreen(
             onSelectRemoteInstance = { uuid -> onIntent(AgydIntent.SelectRemoteInstance(uuid)) },
             onSelectRemoteSession = { cid -> onIntent(AgydIntent.SelectRemoteSession(cid)) },
             onDeleteRemoteSession = { cid -> onIntent(AgydIntent.DeleteRemoteSession(cid)) },
-            onOpenRemoteLogin = {
-                onIntent(AgydIntent.SetDrawerOpen(false))
-                onIntent(AgydIntent.SetShowRemoteLoginDialog(true))
-            },
-            onSignOutRemote = { onIntent(AgydIntent.SignOutRemote) },
             onSelectSession = { onIntent(AgydIntent.SelectSession(it)) },
             onNewSession = { onIntent(AgydIntent.NewSession) },
             onNewSessionInWorkDir = { dir -> onIntent(AgydIntent.NewSessionInWorkDir(dir)) },
@@ -1157,11 +1152,6 @@ fun ChatScreen(
             onDeleteSession = { sessionId ->
                 onIntent(AgydIntent.DeleteSession(sessionId))
             },
-            onOpenAccount = {
-                onIntent(AgydIntent.SetDrawerOpen(false))
-                showAccountDialog = true
-            },
-            onOpenOnboarding = { onIntent(AgydIntent.Navigate(AppDestination.ONBOARDING)) },
             onDismiss = { onIntent(AgydIntent.SetDrawerOpen(false)) }
         )
 
@@ -1277,17 +1267,6 @@ fun ChatScreen(
             addedLines = state.previewArtifactAddedLines,
             removedLines = state.previewArtifactRemovedLines,
             onDismiss = { onIntent(AgydIntent.CloseArtifactPreview) }
-        )
-    }
-
-    if (showAccountDialog) {
-        AccountAndApiDialog(
-            state = state,
-            onStartOfficialLogin = { onIntent(AgydIntent.StartOfficialLogin) },
-            onSubmitAuthCode = { onIntent(AgydIntent.SubmitManualAuthCode(it)) },
-            onToggleApiKeyMode = { onIntent(AgydIntent.SaveGeminiApiKeyMode(it)) },
-            onSaveApiKey = { onIntent(AgydIntent.SaveGeminiApiKey(it)) },
-            onDismiss = { showAccountDialog = false }
         )
     }
 
@@ -5023,8 +5002,6 @@ private fun SessionDrawerOverlay(
     onSelectRemoteInstance: (String) -> Unit,
     onSelectRemoteSession: (String) -> Unit,
     onDeleteRemoteSession: (String) -> Unit,
-    onOpenRemoteLogin: () -> Unit,
-    onSignOutRemote: () -> Unit,
     onSelectSession: (String) -> Unit,
     onNewSession: () -> Unit,
     onNewSessionInWorkDir: (String) -> Unit,
@@ -5034,8 +5011,6 @@ private fun SessionDrawerOverlay(
     onRenameSession: (String, String) -> Unit,
     onToggleArchiveSession: (String, Boolean) -> Unit,
     onDeleteSession: (String) -> Unit,
-    onOpenAccount: () -> Unit,
-    onOpenOnboarding: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val isRemoteMode = state.controlMode == ControlMode.REMOTE
@@ -5225,55 +5200,6 @@ private fun SessionDrawerOverlay(
                     }
                 }
 
-                // Credential status card
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.54f))
-                        .border(0.75.dp, MiuixTheme.colorScheme.outline.copy(alpha = 0.36f), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (state.remoteHasCredentials) "Google 凭据已就绪" else "未登录 Google",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (state.remoteHasCredentials) "共发现 ${state.remoteInstances.size} 台主机" else "登录以同步远程主机",
-                            fontSize = 11.sp,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                        )
-                    }
-                    if (state.remoteHasCredentials) {
-                        Text(
-                            text = "退出",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = AgydColors.StatusDisconnected,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onSignOutRemote)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    } else {
-                        Text(
-                            text = "登录",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(onClick = onOpenRemoteLogin)
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-
                 if (!state.remoteError.isNullOrBlank()) {
                     Text(
                         text = state.remoteError,
@@ -5307,7 +5233,7 @@ private fun SessionDrawerOverlay(
                         item(key = "remote-hosts-empty") {
                             Text(
                                 text = when {
-                                    !state.remoteHasCredentials -> "请先点击上方「登录」获取 Google 凭据。"
+                                    !state.remoteHasCredentials -> "请前往「设置 → 账号与登录」登录 Google 账号。"
                                     state.remoteIsLoading -> "正在查询远程主机列表…"
                                     else -> "未检测到已绑定主机，请确认电脑端 Antigravity 已开启 Remote Control。"
                                 },
@@ -5793,57 +5719,6 @@ private fun SessionDrawerOverlay(
                     )
                 }
             }
-
-            // Account & API management card
-            val authSummary = when {
-                state.preferences.useGeminiApiKeyMode && state.preferences.geminiApiKey.isNotBlank() ->
-                    "API Key 已配置"
-                state.preferences.useGeminiApiKeyMode ->
-                    "API Key 模式 · 未填写"
-                else ->
-                    "官方 OAuth 账号"
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.56f))
-                    .border(
-                        0.75.dp,
-                        MiuixTheme.colorScheme.outline.copy(alpha = 0.44f),
-                        RoundedCornerShape(16.dp)
-                    )
-                    .clickable(onClick = onOpenAccount)
-                    .padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "账号与 API 管理",
-                        color = MiuixTheme.colorScheme.onSurface,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = authSummary,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        fontSize = 11.5.sp
-                    )
-                }
-                Text(
-                    text = "›",
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-
-            AgydSecondaryButton(
-                text = stringResource(R.string.chat_drawer_setup),
-                onClick = onOpenOnboarding,
-                modifier = Modifier.fillMaxWidth()
-            )
             }
                 }
             }
@@ -6283,122 +6158,6 @@ private fun RenameSessionDialog(
                     enabled = trimmed.isNotEmpty(),
                     onClick = { onConfirm(trimmed) },
                     modifier = Modifier.weight(1f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccountAndApiDialog(
-    state: AgydUiState,
-    onStartOfficialLogin: () -> Unit,
-    onSubmitAuthCode: (String) -> Unit,
-    onToggleApiKeyMode: (Boolean) -> Unit,
-    onSaveApiKey: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var authCode by remember { mutableStateOf("") }
-    var apiKeyDraft by remember(state.preferences.geminiApiKey) {
-        mutableStateOf(state.preferences.geminiApiKey)
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        AgydDialogCard(
-            modifier = Modifier.verticalScroll(rememberScrollState())
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "账号与 API 管理",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 17.sp,
-                    color = MiuixTheme.colorScheme.onSurface
-                )
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "×",
-                        fontSize = 16.sp,
-                        color = MiuixTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            Text(
-                text = "官方账号登录（agy acp --login）",
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-            )
-            AgydPrimaryButton(
-                text = stringResource(R.string.onboarding_btn_official_login),
-                onClick = onStartOfficialLogin,
-                modifier = Modifier.fillMaxWidth()
-            )
-            state.loginStatusText?.let { status ->
-                Text(
-                    text = status,
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                )
-            }
-            AgydInputField(
-                value = authCode,
-                onValueChange = { authCode = it },
-                placeholder = stringResource(R.string.onboarding_auth_code_label)
-            )
-            AgydSecondaryButton(
-                text = stringResource(R.string.onboarding_btn_submit_code),
-                onClick = {
-                    if (authCode.isNotBlank()) {
-                        onSubmitAuthCode(authCode)
-                        authCode = ""
-                    }
-                },
-                enabled = authCode.isNotBlank(),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Text(
-                text = "API Key 配置",
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-            SwitchPreference(
-                title = stringResource(R.string.onboarding_api_key_mode_title),
-                summary = stringResource(R.string.onboarding_api_key_mode_summary),
-                checked = state.preferences.useGeminiApiKeyMode,
-                onCheckedChange = onToggleApiKeyMode
-            )
-            AgydInputField(
-                value = apiKeyDraft,
-                onValueChange = { apiKeyDraft = it },
-                label = "GEMINI_API_KEY",
-                placeholder = "AIza..."
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AgydSecondaryButton(
-                    text = stringResource(R.string.common_close),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f)
-                )
-                AgydPrimaryButton(
-                    text = "保存 API Key",
-                    onClick = { onSaveApiKey(apiKeyDraft) },
-                    modifier = Modifier.weight(1.2f)
                 )
             }
         }
@@ -9150,7 +8909,8 @@ private fun EmptySessionWelcomeView(
     agyVersion: String?,
     workDir: String,
     onSelectPrompt: (String) -> Unit,
-    onOpenSetup: () -> Unit
+    onReconnect: () -> Unit,
+    onManageWorkDir: () -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
     val onSurface = MiuixTheme.colorScheme.onSurface
@@ -9169,7 +8929,7 @@ private fun EmptySessionWelcomeView(
             agyVersion?.takeIf { it.isNotBlank() }?.let { append(" · agy v$it") }
         }
         DaemonConnectionState.CONNECTING -> "正在连接…"
-        DaemonConnectionState.DISCONNECTED -> "未连接 · 点击检查环境"
+        DaemonConnectionState.DISCONNECTED -> "未连接 · 点击重连"
     }
 
     val quickPrompts = remember {
@@ -9211,7 +8971,7 @@ private fun EmptySessionWelcomeView(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = connectionState == DaemonConnectionState.DISCONNECTED, onClick = onOpenSetup)
+                            .clickable(enabled = connectionState == DaemonConnectionState.DISCONNECTED, onClick = onReconnect)
                     ) {
                         Box(
                             modifier = Modifier
@@ -9318,13 +9078,13 @@ private fun EmptySessionWelcomeView(
                 )
             }
             Text(
-                text = "环境检查",
+                text = "切换目录",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = MiuixTheme.colorScheme.primary,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onOpenSetup)
+                    .clickable(onClick = onManageWorkDir)
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             )
         }

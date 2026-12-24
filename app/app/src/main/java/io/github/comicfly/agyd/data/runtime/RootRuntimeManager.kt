@@ -140,6 +140,8 @@ data class AppUpdateInfo(
     val expectedSha256: String? = null,
     val publishedAt: String? = null,
     val isPrerelease: Boolean = false,
+    val cachedFilePath: String? = null,
+    val partialBytes: Long = 0L,
     val error: String? = null
 )
 
@@ -149,8 +151,14 @@ data class AgyUpdateInfo(
     val hasUpdate: Boolean,
     val releaseUrl: String,
     val releaseNotes: String? = null,
+    val assetName: String? = null,
+    val downloadUrl: String? = null,
     val assetSizeBytes: Long? = null,
+    val expectedSha256: String? = null,
     val publishedAt: String? = null,
+    val isPrerelease: Boolean = false,
+    val cachedFilePath: String? = null,
+    val partialBytes: Long = 0L,
     val error: String? = null
 )
 
@@ -178,15 +186,33 @@ class RootRuntimeManager(
         const val MANAGED_AGY_HOME_DIR = "/data/local/tmp/agyd/home"
         const val OFFICIAL_RELEASES_API =
             "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest"
+        const val OFFICIAL_RELEASES_LIST_API =
+            "https://api.github.com/repos/google-antigravity/antigravity-cli/releases?per_page=10"
         const val OFFICIAL_AGY_RELEASES_WEB_URL =
             "https://github.com/google-antigravity/antigravity-cli/releases"
         const val OFFICIAL_MUSL_ARM64_ASSET = "agy_cli_linux_arm64_musl.tar.gz"
+        const val OFFICIAL_LINUX_ARM64_ASSET = "agy_cli_linux_arm64.tar.gz"
         const val AGYD_RELEASES_API =
             "https://api.github.com/repos/COMICFLY/agyd/releases/latest"
         const val AGYD_RELEASES_LIST_API =
             "https://api.github.com/repos/COMICFLY/agyd/releases?per_page=10"
         const val AGYD_RELEASES_WEB_URL =
             "https://github.com/COMICFLY/agyd/releases"
+
+        /**
+         * Selects the official Linux ARM64 `.tar.gz` asset from `google-antigravity/antigravity-cli`
+         * releases. Official CLI 1.6.x+ consolidated `_musl` into `agy_cli_linux_arm64.tar.gz`.
+         */
+        fun selectOfficialLinuxArm64AssetName(assetNames: List<String>): String? {
+            return assetNames.firstOrNull { it.equals(OFFICIAL_MUSL_ARM64_ASSET, ignoreCase = true) }
+                ?: assetNames.firstOrNull { it.equals(OFFICIAL_LINUX_ARM64_ASSET, ignoreCase = true) }
+                ?: assetNames.firstOrNull { name ->
+                    val low = name.lowercase()
+                    low.contains("linux") &&
+                        (low.contains("arm64") || low.contains("aarch64")) &&
+                        low.endsWith(".tar.gz")
+                }
+        }
 
         private fun parseSemVerParts(version: String?): List<Int>? {
             val raw = version?.trim()?.removePrefix("v")?.removePrefix("V")
@@ -497,12 +523,201 @@ class RootRuntimeManager(
         )
     }
 
+    private fun updatesCacheDir(): File = File(context.cacheDir, "updates").apply { mkdirs() }
+
+    private fun safeCacheFileName(raw: String): String =
+        raw.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+
+    private fun appApkCacheFile(apkAssetName: String?, latestVersion: String?): File {
+        val raw = apkAssetName?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+            ?: "agyd-${latestVersion ?: "latest"}.apk"
+        return File(updatesCacheDir(), safeCacheFileName(raw))
+    }
+
+    private fun agyArchiveCacheFile(tag: String?, assetName: String?): File {
+        val safeTag = safeCacheFileName(tag?.takeIf { it.isNotBlank() } ?: "latest")
+        val safeAsset = safeCacheFileName(assetName?.takeIf { it.isNotBlank() } ?: OFFICIAL_LINUX_ARM64_ASSET)
+        return File(updatesCacheDir(), "agy-${safeTag}-${safeAsset}")
+    }
+
+    private fun sha256FileHex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun verifyCachedFile(file: File, expectedSha256: String?, expectedSizeBytes: Long?): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        val sha = expectedSha256?.trim()?.takeIf { it.length == 64 }
+        if (sha != null) {
+            return runCatching { sha256FileHex(file).equals(sha, ignoreCase = true) }.getOrDefault(false)
+        }
+        if (expectedSizeBytes != null && expectedSizeBytes > 0L) {
+            return file.length() == expectedSizeBytes
+        }
+        return true
+    }
+
     /**
-     * One-click fetch of the latest unmodified official static musl arm64 `agy` directly from
-     * `google-antigravity/antigravity-cli` GitHub Releases, verifying GitHub's official SHA-256
-     * digest while streaming to disk (zero OOM) and extracting into `/data/local/tmp/agyd/bin/agy`.
+     * Streams a download with local verified-cache reuse and HTTP Range resume (`*.part`),
+     * computing SHA-256 over the full file before atomically committing it into `finalFile`.
+     */
+    private fun downloadWithCacheAndResume(
+        client: OkHttpClient,
+        url: String,
+        finalFile: File,
+        expectedSha256: String?,
+        expectedSizeBytes: Long?,
+        label: String,
+        forceRedownload: Boolean = false,
+        onProgress: (String) -> Unit
+    ): Pair<File, String> {
+        val partFile = File(finalFile.parentFile, "${finalFile.name}.part")
+        if (forceRedownload) {
+            finalFile.delete()
+            partFile.delete()
+        }
+
+        // 1. Reuse complete verified local file (zero network!)
+        if (finalFile.exists() && finalFile.length() > 0L) {
+            onProgress("检测到本地已缓存 $label，正在校验完整性…")
+            val actual = runCatching { sha256FileHex(finalFile) }.getOrNull()
+            val expected = expectedSha256?.trim()?.takeIf { it.length == 64 }
+            val valid = when {
+                actual == null -> false
+                expected != null -> actual.equals(expected, ignoreCase = true)
+                expectedSizeBytes != null && expectedSizeBytes > 0L -> finalFile.length() == expectedSizeBytes
+                else -> true
+            }
+            if (valid && actual != null) {
+                onProgress("已命中本地完整缓存（校验通过），无需重新下载")
+                return finalFile to actual
+            }
+            finalFile.delete()
+        }
+
+        // 2. Check existing `.part` file for HTTP Range resume
+        var existingBytes = if (partFile.exists() && partFile.length() > 0L) partFile.length() else 0L
+        if (expectedSizeBytes != null && expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) {
+            partFile.delete()
+            existingBytes = 0L
+        }
+
+        fun performTransfer(resumeFrom: Long): Boolean {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("User-Agent", "agyd-android")
+            if (resumeFrom > 0L) {
+                reqBuilder.header("Range", "bytes=$resumeFrom-")
+                onProgress("继续断点下载 $label（已缓存 %.1f MB）…".format(resumeFrom / (1024.0 * 1024.0)))
+            } else {
+                onProgress("正在下载 $label…")
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 416 && resumeFrom > 0L) {
+                    // Already at or past EOF — caller will verify full hash or restart
+                    return false
+                }
+                if (!resp.isSuccessful) error("下载失败：HTTP ${resp.code}")
+
+                val isResumed = resp.code == 206 && resumeFrom > 0L
+                val startOffset = if (isResumed) resumeFrom else 0L
+                val bodyLen = resp.body.contentLength()
+                val totalBytes = when {
+                    expectedSizeBytes != null && expectedSizeBytes > 0L -> expectedSizeBytes
+                    bodyLen > 0L -> startOffset + bodyLen
+                    else -> -1L
+                }
+
+                val buf = ByteArray(64 * 1024)
+                var downloaded = startOffset
+                var lastEmitMs = 0L
+                resp.body.byteStream().use { input ->
+                    FileOutputStream(partFile, isResumed).use { output ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            downloaded += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmitMs >= 250L) {
+                                lastEmitMs = now
+                                val dlMb = downloaded / (1024.0 * 1024.0)
+                                if (totalBytes > 0L) {
+                                    val totMb = totalBytes / (1024.0 * 1024.0)
+                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                    onProgress("正在下载 $label：%.1f / %.1f MB（%d%%）".format(dlMb, totMb, pct))
+                                } else {
+                                    onProgress("正在下载 $label：已下载 %.1f MB".format(dlMb))
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                return true
+            }
+        }
+
+        val ok = performTransfer(existingBytes)
+        if (!ok) {
+            // Range 416: verify if partFile already matches expected size/hash, else clean restart
+            val expected = expectedSha256?.trim()?.takeIf { it.length == 64 }
+            val alreadyComplete = partFile.exists() && (
+                (expected != null && runCatching { sha256FileHex(partFile).equals(expected, ignoreCase = true) }.getOrDefault(false)) ||
+                    (expected == null && expectedSizeBytes != null && partFile.length() == expectedSizeBytes)
+                )
+            if (!alreadyComplete) {
+                partFile.delete()
+                performTransfer(0L)
+            }
+        }
+
+        onProgress("正在校验 $label SHA-256…")
+        val actualSha = sha256FileHex(partFile)
+        val expected = expectedSha256?.trim()?.takeIf { it.length == 64 }
+        if (expected != null && !actualSha.equals(expected, ignoreCase = true)) {
+            partFile.delete()
+            error("SHA-256 校验失败！预期=${expected.take(16)}… 实际=${actualSha.take(16)}…")
+        }
+
+        if (finalFile.exists()) finalFile.delete()
+        if (!partFile.renameTo(finalFile)) {
+            partFile.copyTo(finalFile, overwrite = true)
+            partFile.delete()
+        }
+        return finalFile to actualSha
+    }
+
+    suspend fun clearAppUpdateCache(): Unit = withContext(Dispatchers.IO) {
+        updatesCacheDir().listFiles()?.forEach { f ->
+            if (!f.name.startsWith("agy-")) f.delete()
+        }
+    }
+
+    suspend fun clearAgyUpdateCache(): Unit = withContext(Dispatchers.IO) {
+        updatesCacheDir().listFiles()?.forEach { f ->
+            if (f.name.startsWith("agy-")) f.delete()
+        }
+    }
+
+    /**
+     * One-click fetch of the unmodified official Linux arm64 `agy` directly from
+     * `google-antigravity/antigravity-cli` GitHub Releases, with local cache reuse,
+     * HTTP Range resume, and strict official SHA-256 verification.
      */
     suspend fun downloadLatestOfficialAgy(
+        channel: UpdateChannel = UpdateChannel.STABLE,
+        knownUpdate: AgyUpdateInfo? = null,
+        forceRedownload: Boolean = false,
         proxyUrl: String? = null,
         onProgress: (String) -> Unit
     ): Result<AgyInstallResult> = withContext(Dispatchers.IO) {
@@ -512,117 +727,81 @@ class RootRuntimeManager(
                 error("未获取 Root 权限，请先在 KernelSU / Magisk 中授权。")
             }
 
-            val client = buildClientWithOptionalProxy(proxyUrl)
-
-            onProgress("正在查询官方 google-antigravity/antigravity-cli 最新版本…")
-            val metaReq = Request.Builder()
-                .url(OFFICIAL_RELEASES_API)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "agyd-android")
-                .build()
-
-            val metaJson = client.newCall(metaReq).execute().use { resp ->
-                if (!resp.isSuccessful) error("查询官方 Releases 失败：HTTP ${resp.code}")
-                resp.body.string()
+            val resolvedUpdate = if (
+                knownUpdate != null &&
+                !knownUpdate.latestVersion.isNullOrBlank() &&
+                !knownUpdate.downloadUrl.isNullOrBlank() &&
+                !knownUpdate.expectedSha256.isNullOrBlank()
+            ) {
+                knownUpdate
+            } else {
+                onProgress("正在查询官方 google-antigravity/antigravity-cli 最新版本…")
+                checkOfficialAgyUpdate(currentVersion = null, channel = channel, proxyUrl = proxyUrl)
             }
 
-            val releaseObj = AgydJson.parseToJsonElement(metaJson).jsonObject
-            val tagName = releaseObj["tag_name"]?.jsonPrimitive?.contentOrNull
-                ?: error("官方 Release 缺少 tag_name")
+            if (!resolvedUpdate.error.isNullOrBlank()) {
+                error(resolvedUpdate.error)
+            }
+            val tagName = resolvedUpdate.latestVersion
+                ?.takeIf { it.isNotBlank() }
+                ?: error("官方 Release 缺少版本号 tag_name")
             if (!isVersionAtLeast(tagName)) {
                 error("官方最新版本 $tagName 低于最低要求 $MIN_AGY_VERSION")
             }
+            val assetName = resolvedUpdate.assetName
+                ?.takeIf { it.isNotBlank() }
+                ?: error("未在官方 Release $tagName 中找到 Linux arm64 安装包")
+            val downloadUrl = resolvedUpdate.downloadUrl
+                ?.takeIf { it.startsWith("https://github.com/google-antigravity/antigravity-cli/releases/") }
+                ?: error("拒绝非官方下载源：${resolvedUpdate.downloadUrl}")
+            val expectedSha = resolvedUpdate.expectedSha256
+                ?.trim()?.takeIf { it.length == 64 }
+                ?: error("官方 Release $tagName 未提供有效 SHA-256 校验值")
 
-            val assets = releaseObj["assets"]?.jsonArray
-                ?: error("官方 Release 缺少 assets 列表")
-            val muslAsset = assets
-                .map { it.jsonObject }
-                .firstOrNull { it["name"]?.jsonPrimitive?.contentOrNull == OFFICIAL_MUSL_ARM64_ASSET }
-                ?: error("未在官方 Release $tagName 中找到 $OFFICIAL_MUSL_ARM64_ASSET")
-
-            val downloadUrl = muslAsset["browser_download_url"]?.jsonPrimitive?.contentOrNull
-                ?: error("缺少官方下载链接")
-            if (!downloadUrl.startsWith("https://github.com/google-antigravity/antigravity-cli/releases/")) {
-                error("拒绝非官方下载源：$downloadUrl")
-            }
-
-            val digestRaw = muslAsset["digest"]?.jsonPrimitive?.contentOrNull ?: ""
-            val expectedSha = digestRaw.removePrefix("sha256:").trim()
-            if (expectedSha.length != 64) {
-                error("官方 Release 未提供有效 SHA-256 校验值（digest=$digestRaw）")
-            }
-            val totalBytes = muslAsset["size"]?.jsonPrimitive?.longOrNull ?: -1L
-
-            // Stream download to cache while computing SHA-256 incrementally (safe for ~100MB archive)
-            val archiveFile = File(context.cacheDir, OFFICIAL_MUSL_ARM64_ASSET)
-            if (archiveFile.exists()) archiveFile.delete()
-
-            onProgress("正在下载官方 agy $tagName（arm64 musl）…")
-            val dlReq = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "agyd-android")
-                .build()
-
-            val actualSha = client.newCall(dlReq).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载失败：HTTP ${resp.code}")
-                val md = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(64 * 1024)
-                var downloaded = 0L
-                var lastEmitMs = 0L
-
-                resp.body.byteStream().use { input ->
-                    FileOutputStream(archiveFile).use { output ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            md.update(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 300L) {
-                                lastEmitMs = now
-                                val dlMb = downloaded / (1024 * 1024)
-                                if (totalBytes > 0) {
-                                    val totMb = totalBytes / (1024 * 1024)
-                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    onProgress("正在下载官方 agy $tagName：$dlMb / $totMb MB（$pct%）")
-                                } else {
-                                    onProgress("正在下载官方 agy $tagName：已下载 $dlMb MB")
-                                }
-                            }
-                        }
-                        output.flush()
-                    }
+            val client = buildClientWithOptionalProxy(proxyUrl)
+            val archiveFile = agyArchiveCacheFile(tagName, assetName)
+            // Keep only current version's agy archive to avoid bloating cacheDir
+            updatesCacheDir().listFiles()?.forEach { old ->
+                if (old.name.startsWith("agy-") && old.name != archiveFile.name && old.name != "${archiveFile.name}.part") {
+                    old.delete()
                 }
-                md.digest().joinToString("") { "%02x".format(it) }
             }
 
-            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                archiveFile.delete()
-                error("官方 SHA-256 校验失败！预期=${expectedSha.take(16)}… 实际=${actualSha.take(16)}…")
-            }
+            val (verifiedArchive, actualSha) = downloadWithCacheAndResume(
+                client = client,
+                url = downloadUrl,
+                finalFile = archiveFile,
+                expectedSha256 = expectedSha,
+                expectedSizeBytes = resolvedUpdate.assetSizeBytes,
+                label = "官方 agy $tagName",
+                forceRedownload = forceRedownload,
+                onProgress = onProgress
+            )
 
             onProgress("SHA-256 校验通过，正在解压安装到独立目录…")
             val extractDir = "/data/local/tmp/agyd/.extract_agy"
+            val stageArchive = "/data/local/tmp/agyd/.agy_stage.tar.gz"
             val installRes = Shell.cmd(
-                "rm -rf '$extractDir'",
+                "rm -rf '$extractDir' '$stageArchive'",
                 "mkdir -p '$extractDir' /data/local/tmp/agyd/bin '$MANAGED_AGY_HOME_DIR' /data/local/tmp/agyd/tmp /data/local/tmp/agyd/workspace",
                 "chmod 0711 /data/local/tmp/agyd /data/local/tmp/agyd/bin",
-                "tar -xzf '${archiveFile.absolutePath}' -C '$extractDir'",
+                "cp '${verifiedArchive.absolutePath}' '$stageArchive'",
+                "tar -xzf '$stageArchive' -C '$extractDir' || (gzip -dc '$stageArchive' | tar -xf - -C '$extractDir')",
                 "FOUND_BIN=\$(find '$extractDir' -type f \\( -name 'agy' -o -name 'antigravity' \\) | head -n 1)",
                 "if [ -z \"\$FOUND_BIN\" ]; then FOUND_BIN=\$(find '$extractDir' -type f -perm -111 | head -n 1); fi",
                 "[ -n \"\$FOUND_BIN\" ] || exit 42",
+                "pkill -TERM -f '$MANAGED_AGY_BIN_PATH' 2>/dev/null || true",
+                "rm -f '$MANAGED_AGY_BIN_PATH'",
                 "mv \"\$FOUND_BIN\" '$MANAGED_AGY_BIN_PATH'",
                 "chmod 0755 '$MANAGED_AGY_BIN_PATH'",
                 "chown 2000:2000 '$MANAGED_AGY_HOME_DIR' /data/local/tmp/agyd/tmp /data/local/tmp/agyd/workspace",
                 "chmod 0700 '$MANAGED_AGY_HOME_DIR' /data/local/tmp/agyd/tmp",
                 "chmod 0750 /data/local/tmp/agyd/workspace",
-                "rm -rf '$extractDir'"
+                "rm -rf '$extractDir' '$stageArchive'"
             ).exec()
-            archiveFile.delete()
 
             if (!installRes.isSuccess) {
-                error("解压安装 agy 失败：${installRes.err.joinToString("; ")}")
+                error("解压安装 agy 失败（本地安装包已保留，重试免重新下载）：${installRes.err.joinToString("; ")}")
             }
 
             // Sanity-check installed binary version under unprivileged shell UID 2000
@@ -737,6 +916,11 @@ class RootRuntimeManager(
                     }
                 }
 
+                val cachedApk = appApkCacheFile(apkName, tag.ifBlank { null })
+                val cachedPath = if (verifyCachedFile(cachedApk, expectedSha, apkSize)) cachedApk.absolutePath else null
+                val partialFile = File(cachedApk.parentFile, "${cachedApk.name}.part")
+                val partialBytes = if (cachedPath == null && partialFile.exists()) partialFile.length() else 0L
+
                 AppUpdateInfo(
                     currentVersion = currentVersion,
                     latestVersion = tag.ifBlank { null },
@@ -748,7 +932,9 @@ class RootRuntimeManager(
                     apkSizeBytes = apkSize,
                     expectedSha256 = expectedSha,
                     publishedAt = publishedAt,
-                    isPrerelease = isPrerelease
+                    isPrerelease = isPrerelease,
+                    cachedFilePath = cachedPath,
+                    partialBytes = partialBytes
                 )
             }
         } catch (e: Exception) {
@@ -763,16 +949,22 @@ class RootRuntimeManager(
     }
 
     /**
-     * Checks official `google-antigravity/antigravity-cli` GitHub Releases for a newer `agy` version.
+     * Checks official `google-antigravity/antigravity-cli` GitHub Releases for a newer `agy` version,
+     * supporting both Stable and Pre-release channels and checking verified local cache presence.
      */
     suspend fun checkOfficialAgyUpdate(
         currentVersion: String?,
+        channel: UpdateChannel = UpdateChannel.STABLE,
         proxyUrl: String? = null
     ): AgyUpdateInfo = withContext(Dispatchers.IO) {
         try {
             val client = buildClientWithOptionalProxy(proxyUrl)
+            val apiUrl = when (channel) {
+                UpdateChannel.STABLE -> OFFICIAL_RELEASES_API
+                UpdateChannel.PRERELEASE -> OFFICIAL_RELEASES_LIST_API
+            }
             val req = Request.Builder()
-                .url(OFFICIAL_RELEASES_API)
+                .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "agyd-android")
                 .build()
@@ -786,25 +978,78 @@ class RootRuntimeManager(
                         error = "查询官方 Releases 失败：HTTP ${resp.code}"
                     )
                 }
-                val root = AgydJson.parseToJsonElement(resp.body.string()).jsonObject
+                val bodyStr = resp.body.string()
+                val root = when (channel) {
+                    UpdateChannel.STABLE -> AgydJson.parseToJsonElement(bodyStr).jsonObject
+                    UpdateChannel.PRERELEASE -> {
+                        AgydJson.parseToJsonElement(bodyStr).jsonArray
+                            .map { it.jsonObject }
+                            .firstOrNull { it["draft"]?.jsonPrimitive?.contentOrNull != "true" }
+                            ?: return@withContext AgyUpdateInfo(
+                                currentVersion = currentVersion,
+                                latestVersion = null,
+                                hasUpdate = false,
+                                releaseUrl = OFFICIAL_AGY_RELEASES_WEB_URL,
+                                error = "官方仓库暂无可用 Release"
+                            )
+                    }
+                }
                 val tag = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val isPrerelease = root["prerelease"]?.jsonPrimitive?.contentOrNull == "true"
                 val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim()
                     ?.takeIf { it.startsWith("https://github.com/") }
                     ?: OFFICIAL_AGY_RELEASES_WEB_URL
                 val notes = root["body"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
                 val publishedAt = root["published_at"]?.jsonPrimitive?.contentOrNull?.trim()
                 val assets = root["assets"]?.jsonArray?.map { it.jsonObject }.orEmpty()
-                val muslAsset = assets.firstOrNull {
-                    it["name"]?.jsonPrimitive?.contentOrNull == OFFICIAL_MUSL_ARM64_ASSET
+                val chosenName = selectOfficialLinuxArm64AssetName(
+                    assets.mapNotNull { it["name"]?.jsonPrimitive?.contentOrNull }
+                )
+                val targetAsset = chosenName?.let { name ->
+                    assets.firstOrNull { it["name"]?.jsonPrimitive?.contentOrNull == name }
                 }
+                val downloadUrl = targetAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.startsWith("https://github.com/google-antigravity/antigravity-cli/releases/") }
+                val assetSize = targetAsset?.get("size")?.jsonPrimitive?.longOrNull
+                var expectedSha = targetAsset?.get("digest")?.jsonPrimitive?.contentOrNull
+                    ?.removePrefix("sha256:")?.trim()?.takeIf { it.length == 64 }
+                if (expectedSha == null && !chosenName.isNullOrBlank()) {
+                    val sumsUrl = assets.firstOrNull {
+                        val n = it["name"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
+                        n.contains("sha256") || n.contains("checksum")
+                    }?.get("browser_download_url")?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.startsWith("https://github.com/google-antigravity/antigravity-cli/releases/") }
+                    if (sumsUrl != null) {
+                        val sumsText = runCatching {
+                            client.newCall(
+                                Request.Builder().url(sumsUrl).header("User-Agent", "agyd-android").build()
+                            ).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
+                        }.getOrNull()
+                        if (!sumsText.isNullOrBlank()) {
+                            expectedSha = parseSha256Sums(sumsText, chosenName)
+                        }
+                    }
+                }
+
+                val cachedArchive = agyArchiveCacheFile(tag.ifBlank { null }, chosenName)
+                val cachedPath = if (verifyCachedFile(cachedArchive, expectedSha, assetSize)) cachedArchive.absolutePath else null
+                val partialFile = File(cachedArchive.parentFile, "${cachedArchive.name}.part")
+                val partialBytes = if (cachedPath == null && partialFile.exists()) partialFile.length() else 0L
+
                 AgyUpdateInfo(
                     currentVersion = currentVersion,
                     latestVersion = tag.ifBlank { null },
                     hasUpdate = isVersionNewer(tag, currentVersion),
                     releaseUrl = htmlUrl,
                     releaseNotes = notes,
-                    assetSizeBytes = muslAsset?.get("size")?.jsonPrimitive?.longOrNull,
-                    publishedAt = publishedAt
+                    assetName = chosenName,
+                    downloadUrl = downloadUrl,
+                    assetSizeBytes = assetSize,
+                    expectedSha256 = expectedSha,
+                    publishedAt = publishedAt,
+                    isPrerelease = isPrerelease,
+                    cachedFilePath = cachedPath,
+                    partialBytes = partialBytes
                 )
             }
         } catch (e: Exception) {
@@ -819,11 +1064,12 @@ class RootRuntimeManager(
     }
 
     /**
-     * Downloads the latest `agyd` APK from `COMICFLY/agyd` Releases into `cacheDir/updates/`,
-     * verifying SHA-256 when provided in GitHub asset digest or `SHA256SUMS.txt`.
+     * Downloads (or reuses verified local cache / resumes partial download of) the latest `agyd` APK
+     * from `COMICFLY/agyd` Releases into `cacheDir/updates/`, verifying SHA-256 when provided.
      */
     suspend fun downloadAppUpdateApk(
         update: AppUpdateInfo,
+        forceRedownload: Boolean = false,
         proxyUrl: String? = null,
         onProgress: (String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
@@ -831,61 +1077,28 @@ class RootRuntimeManager(
             val url = update.apkDownloadUrl
                 ?.takeIf { it.startsWith("https://github.com/COMICFLY/agyd/releases/") }
                 ?: error("当前 Release 未提供可下载的 arm64 APK，请前往 Release 页面查看")
-            val fileName = (update.apkAssetName?.takeIf { it.endsWith(".apk", ignoreCase = true) }
-                ?: "agyd-${update.latestVersion ?: "latest"}.apk")
-                .replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            updatesDir.listFiles()?.forEach { old -> if (old.name != fileName) old.delete() }
-            val outFile = File(updatesDir, fileName)
-            if (outFile.exists()) outFile.delete()
+            val outFile = appApkCacheFile(update.apkAssetName, update.latestVersion)
+            updatesCacheDir().listFiles()?.forEach { old ->
+                if (!old.name.startsWith("agy-") && old.name != outFile.name && old.name != "${outFile.name}.part") {
+                    old.delete()
+                }
+            }
 
             val client = buildClientWithOptionalProxy(proxyUrl)
-            onProgress("正在下载 $fileName…")
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "agyd-android")
-                .build()
-            val totalBytes = update.apkSizeBytes ?: -1L
-            val actualSha = client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载 APK 失败：HTTP ${resp.code}")
-                val md = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(64 * 1024)
-                var downloaded = 0L
-                var lastEmit = 0L
-                resp.body.byteStream().use { input ->
-                    FileOutputStream(outFile).use { output ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            md.update(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 250L) {
-                                lastEmit = now
-                                val dlMb = downloaded / (1024.0 * 1024.0)
-                                if (totalBytes > 0L) {
-                                    val totMb = totalBytes / (1024.0 * 1024.0)
-                                    val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    onProgress("正在下载：%.1f / %.1f MB（%d%%）".format(dlMb, totMb, pct))
-                                } else {
-                                    onProgress("正在下载：%.1f MB".format(dlMb))
-                                }
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                md.digest().joinToString("") { "%02x".format(it) }
-            }
-
-            val expected = update.expectedSha256?.trim()?.takeIf { it.length == 64 }
-            if (expected != null && !actualSha.equals(expected, ignoreCase = true)) {
-                outFile.delete()
-                error("APK SHA-256 校验失败！预期=${expected.take(16)}… 实际=${actualSha.take(16)}…")
-            }
-            onProgress(if (expected != null) "SHA-256 校验通过，正在调起安装…" else "下载完成，正在调起安装…")
-            outFile
+            val (verifiedApk, _) = downloadWithCacheAndResume(
+                client = client,
+                url = url,
+                finalFile = outFile,
+                expectedSha256 = update.expectedSha256,
+                expectedSizeBytes = update.apkSizeBytes,
+                label = update.apkAssetName ?: "agyd APK",
+                forceRedownload = forceRedownload,
+                onProgress = onProgress
+            )
+            onProgress(
+                if (update.expectedSha256 != null) "校验通过，正在调起系统安装器…" else "安装包就绪，正在调起系统安装器…"
+            )
+            verifiedApk
         }
     }
 

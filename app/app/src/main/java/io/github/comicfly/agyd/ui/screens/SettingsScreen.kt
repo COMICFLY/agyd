@@ -74,7 +74,6 @@ fun SettingsScreen(
 ) {
     val prefs = state.preferences
     var showProxyDialog by remember { mutableStateOf(false) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showFullSuWarningDialog by remember { mutableStateOf(false) }
 
@@ -250,7 +249,7 @@ fun SettingsScreen(
                             onCheckedChange = { onIntent(AgydIntent.SetWireLog(it)) }
                         )
                         ArrowPreference(
-                            title = "检查更新",
+                            title = "更新中心与更新通道",
                             summary = when {
                                 state.isCheckingUpdates -> "正在检查软件本体与官方 agy 更新…"
                                 state.appUpdateInfo?.hasUpdate == true || state.agyUpdateInfo?.hasUpdate == true -> {
@@ -265,13 +264,13 @@ fun SettingsScreen(
                                     "发现新版本：${parts.joinToString(" · ")}"
                                 }
                                 else -> {
-                                    val chLabel = if (prefs.updateChannel == UpdateChannel.PRERELEASE) "测试版 CI" else "正式版"
-                                    "渠道：$chLabel · agyd v${BuildConfig.VERSION_NAME} · agy ${state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测"}"
+                                    val appCh = if (prefs.updateChannel == UpdateChannel.PRERELEASE) "CI" else "正式"
+                                    val agyCh = if (prefs.agyUpdateChannel == UpdateChannel.PRERELEASE) "Pre" else "正式"
+                                    "本体($appCh) v${BuildConfig.VERSION_NAME} · agy($agyCh) ${state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测"}"
                                 }
                             },
                             onClick = {
-                                showUpdateDialog = true
-                                onIntent(AgydIntent.CheckAllUpdates)
+                                onIntent(AgydIntent.Navigate(AppDestination.UPDATES))
                             }
                         )
                         ArrowPreference(
@@ -308,18 +307,6 @@ fun SettingsScreen(
                 showProxyDialog = false
             },
             onDismiss = { showProxyDialog = false }
-        )
-    }
-
-    if (showUpdateDialog) {
-        UpdateCheckDialog(
-            state = state,
-            onSelectChannel = { ch -> onIntent(AgydIntent.SetUpdateChannel(ch)) },
-            onRecheck = { onIntent(AgydIntent.CheckAllUpdates) },
-            onDownloadAppUpdate = { onIntent(AgydIntent.DownloadAndInstallAppUpdate) },
-            onUpdateAgy = { onIntent(AgydIntent.UpdateOfficialAgy) },
-            onOpenReleasePage = { url -> onIntent(AgydIntent.OpenExternalUrl(url)) },
-            onDismiss = { showUpdateDialog = false }
         )
     }
 
@@ -409,373 +396,6 @@ private fun AboutDialog(onDismiss: () -> Unit) {
                 onClick = onDismiss,
                 modifier = Modifier.fillMaxWidth()
             )
-        }
-    }
-}
-
-@Composable
-private fun UpdateCheckDialog(
-    state: AgydUiState,
-    onSelectChannel: (UpdateChannel) -> Unit,
-    onRecheck: () -> Unit,
-    onDownloadAppUpdate: () -> Unit,
-    onUpdateAgy: () -> Unit,
-    onOpenReleasePage: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val isDark = LocalAgydDarkTheme.current
-    val onSurface = MiuixTheme.colorScheme.onSurface
-    val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
-    val primary = MiuixTheme.colorScheme.primary
-    val okColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
-    val cardBg = onSurface.copy(alpha = if (isDark) 0.055f else 0.04f)
-    val cardBorder = onSurface.copy(alpha = if (isDark) 0.14f else 0.10f)
-
-    val appInfo = state.appUpdateInfo
-    val agyInfo = state.agyUpdateInfo
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-        ) {
-            AgydDialogCard(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "检查更新",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = onSurface
-                    )
-                    if (state.isCheckingUpdates) {
-                        Text(
-                            text = "检查中…",
-                            fontSize = 12.sp,
-                            color = primary
-                        )
-                    }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 460.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    // 0. Update channel selector (Stable vs CI Pre-release)
-                    val currentChannel = state.preferences.updateChannel
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(onSurface.copy(alpha = if (isDark) 0.07f else 0.05f))
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf(
-                            UpdateChannel.STABLE to "正式版 (Stable)",
-                            UpdateChannel.PRERELEASE to "测试版 (CI)"
-                        ).forEach { (channel, label) ->
-                            val selected = currentChannel == channel
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(
-                                        if (selected) MiuixTheme.colorScheme.surface else Color.Transparent
-                                    )
-                                    .clickable(enabled = !state.isCheckingUpdates && !selected) {
-                                        onSelectChannel(channel)
-                                    }
-                                    .padding(vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (selected) primary else muted
-                                )
-                            }
-                        }
-                    }
-
-                    // 1. agyd App update card
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardBg)
-                            .border(0.75.dp, cardBorder, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "agyd 软件本体",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
-                                color = onSurface
-                            )
-                            val (statusLabel, statusTint) = when {
-                                state.isCheckingUpdates && appInfo == null -> "检查中…" to primary
-                                appInfo?.error != null -> "未获取到" to muted
-                                appInfo?.hasUpdate == true && appInfo.isPrerelease -> "新 CI 预览" to primary
-                                appInfo?.hasUpdate == true -> "发现新版本" to primary
-                                appInfo?.isPrerelease == true -> "已是最新 CI" to okColor
-                                appInfo != null -> "已是最新" to okColor
-                                else -> "待检查" to muted
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(statusTint.copy(alpha = 0.14f))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = statusLabel,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = statusTint
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = buildString {
-                                append("当前：v")
-                                append(BuildConfig.VERSION_NAME)
-                                appInfo?.latestVersion?.let { latest ->
-                                    append("  →  最新：")
-                                    append(if (latest.startsWith("v", true)) latest else "v$latest")
-                                }
-                                appInfo?.apkSizeBytes?.takeIf { it > 0L }?.let { bytes ->
-                                    append("（%.1f MB）".format(bytes / (1024.0 * 1024.0)))
-                                }
-                            },
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = muted
-                        )
-
-                        appInfo?.error?.let { err ->
-                            Text(
-                                text = err,
-                                fontSize = 11.5.sp,
-                                color = muted
-                            )
-                        }
-
-                        appInfo?.releaseNotes?.takeIf { it.isNotBlank() }?.let { notes ->
-                            Text(
-                                text = notes.take(360),
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
-                                color = onSurface.copy(alpha = 0.82f),
-                                maxLines = 5,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        state.appUpdateProgress?.let { prog ->
-                            Text(
-                                text = prog,
-                                fontSize = 11.5.sp,
-                                color = primary
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (appInfo?.hasUpdate == true && !appInfo.apkDownloadUrl.isNullOrBlank()) {
-                                AgydPrimaryButton(
-                                    text = if (state.isDownloadingAppUpdate) "下载中…" else "下载并安装",
-                                    enabled = !state.isDownloadingAppUpdate && !state.isCheckingUpdates,
-                                    onClick = onDownloadAppUpdate,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            AgydSecondaryButton(
-                                text = "Release 页面",
-                                onClick = {
-                                    onOpenReleasePage(appInfo?.releaseUrl ?: RootRuntimeManager.AGYD_RELEASES_WEB_URL)
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    // 2. Official agy CLI update card
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardBg)
-                            .border(0.75.dp, cardBorder, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "官方 agy CLI",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp,
-                                color = onSurface
-                            )
-                            val (agyStatusLabel, agyStatusTint) = when {
-                                state.isCheckingUpdates && agyInfo == null -> "检查中…" to primary
-                                agyInfo?.error != null -> "检查失败" to AgydColors.RiskCritical
-                                agyInfo?.hasUpdate == true -> "发现新版本" to primary
-                                agyInfo != null -> "已是最新" to okColor
-                                else -> "待检查" to muted
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(agyStatusTint.copy(alpha = 0.14f))
-                                    .padding(horizontal = 7.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = agyStatusLabel,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = agyStatusTint
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = buildString {
-                                append("当前：")
-                                append(state.agyVersion?.takeIf { it.isNotBlank() } ?: "未安装")
-                                agyInfo?.latestVersion?.let { latest ->
-                                    append("  →  官方最新：")
-                                    append(latest)
-                                }
-                                agyInfo?.assetSizeBytes?.takeIf { it > 0L }?.let { bytes ->
-                                    append("（%.1f MB）".format(bytes / (1024.0 * 1024.0)))
-                                }
-                            },
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = muted
-                        )
-
-                        Text(
-                            text = "来源：google-antigravity/antigravity-cli（强制校验官方 SHA-256）",
-                            fontSize = 10.5.sp,
-                            color = muted.copy(alpha = 0.85f)
-                        )
-
-                        agyInfo?.error?.let { err ->
-                            Text(
-                                text = err,
-                                fontSize = 11.5.sp,
-                                color = AgydColors.RiskCritical
-                            )
-                        }
-
-                        agyInfo?.releaseNotes?.takeIf { it.isNotBlank() }?.let { notes ->
-                            Text(
-                                text = notes.take(360),
-                                fontSize = 11.5.sp,
-                                lineHeight = 16.sp,
-                                color = onSurface.copy(alpha = 0.82f),
-                                maxLines = 5,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        state.agyUpdateProgress?.let { prog ->
-                            Text(
-                                text = prog,
-                                fontSize = 11.5.sp,
-                                color = primary
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            val canUpdateAgy = !state.isUpdatingAgy && !state.isDownloadingAgy && !state.isCheckingUpdates
-                            val btnText = when {
-                                state.isUpdatingAgy -> "更新中…"
-                                agyInfo?.hasUpdate == true -> "一键更新 agy"
-                                state.agyVersion.isNullOrBlank() -> "下载官方 agy"
-                                else -> "重装最新版"
-                            }
-                            if (agyInfo?.hasUpdate == true || state.agyVersion.isNullOrBlank()) {
-                                AgydPrimaryButton(
-                                    text = btnText,
-                                    enabled = canUpdateAgy,
-                                    onClick = onUpdateAgy,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            } else {
-                                AgydSecondaryButton(
-                                    text = btnText,
-                                    enabled = canUpdateAgy,
-                                    onClick = onUpdateAgy,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                            AgydSecondaryButton(
-                                text = "官方 Release",
-                                onClick = {
-                                    onOpenReleasePage(agyInfo?.releaseUrl ?: RootRuntimeManager.OFFICIAL_AGY_RELEASES_WEB_URL)
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    state.updateError?.let { err ->
-                        Text(
-                            text = err,
-                            fontSize = 12.sp,
-                            color = AgydColors.RiskCritical,
-                            modifier = Modifier.padding(horizontal = 2.dp)
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AgydSecondaryButton(
-                        text = if (state.isCheckingUpdates) "检查中…" else "重新检查",
-                        enabled = !state.isCheckingUpdates,
-                        onClick = onRecheck,
-                        modifier = Modifier.weight(1f)
-                    )
-                    AgydPrimaryButton(
-                        text = stringResource(R.string.common_close),
-                        onClick = onDismiss,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
         }
     }
 }

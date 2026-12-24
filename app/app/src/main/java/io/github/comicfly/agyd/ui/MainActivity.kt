@@ -43,11 +43,13 @@ import io.github.comicfly.agyd.ui.screens.ChatScreen
 import io.github.comicfly.agyd.ui.screens.ExtensionsScreen
 import io.github.comicfly.agyd.ui.screens.OnboardingScreen
 import io.github.comicfly.agyd.ui.screens.SettingsScreen
+import io.github.comicfly.agyd.ui.screens.UpdatesScreen
 import io.github.comicfly.agyd.ui.theme.AgydTheme
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var vm: AgydViewModel
+    private var pendingInstallApkPath: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -93,10 +95,16 @@ class MainActivity : ComponentActivity() {
 
             BackHandler(
                 enabled = state.destination == AppDestination.SETTINGS ||
+                    state.destination == AppDestination.UPDATES ||
                     state.destination == AppDestination.EXTENSIONS ||
                     (state.destination == AppDestination.ONBOARDING && prefs.onboardingCompleted)
             ) {
-                vm.dispatch(AgydIntent.Navigate(AppDestination.CHAT))
+                val target = if (state.destination == AppDestination.UPDATES) {
+                    AppDestination.SETTINGS
+                } else {
+                    AppDestination.CHAT
+                }
+                vm.dispatch(AgydIntent.Navigate(target))
             }
 
             AgydTheme {
@@ -113,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         )
                         when {
                             targetState == AppDestination.SETTINGS ||
+                                targetState == AppDestination.UPDATES ||
                                 targetState == AppDestination.EXTENSIONS ||
                                 targetState == AppDestination.REMOTE_WEB -> {
                                 (slideInHorizontally(slideSpring) { (it * 0.30f).toInt() } +
@@ -122,10 +131,12 @@ class MainActivity : ComponentActivity() {
                                         scaleOut(tween(240), targetScale = 0.97f) +
                                         fadeOut(tween(180)))
                             }
-                            (initialState == AppDestination.SETTINGS ||
-                                initialState == AppDestination.EXTENSIONS ||
-                                initialState == AppDestination.REMOTE_WEB) &&
-                                targetState == AppDestination.CHAT -> {
+                            (initialState == AppDestination.UPDATES && targetState == AppDestination.SETTINGS) ||
+                                ((initialState == AppDestination.SETTINGS ||
+                                    initialState == AppDestination.UPDATES ||
+                                    initialState == AppDestination.EXTENSIONS ||
+                                    initialState == AppDestination.REMOTE_WEB) &&
+                                    targetState == AppDestination.CHAT) -> {
                                 (slideInHorizontally(slideSpring) { -(it * 0.12f).toInt() } +
                                     scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.97f) +
                                     fadeIn(tween(220))) togetherWith
@@ -165,6 +176,11 @@ class MainActivity : ComponentActivity() {
                             onOpenBatteryWhitelist = ::openBatteryOptimizationWhitelist,
                             onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded
                         )
+                        AppDestination.UPDATES -> UpdatesScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
                         AppDestination.EXTENSIONS -> ExtensionsScreen(
                             state = state,
                             glassPolicy = glassPolicy,
@@ -180,6 +196,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::vm.isInitialized) {
             vm.dispatch(AgydIntent.EnsureConnected)
+        }
+        val pendingApk = pendingInstallApkPath
+        if (pendingApk != null && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkPath = null
+            installApkFile(pendingApk)
         }
     }
 
@@ -241,7 +262,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (!packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(this, "请先允许「安装未知应用」权限，然后再次点击安装", Toast.LENGTH_LONG).show()
+            pendingInstallApkPath = filePath
+            Toast.makeText(this, "请允许「安装未知应用」权限，返回后将自动继续安装", Toast.LENGTH_LONG).show()
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName")
@@ -249,6 +271,7 @@ class MainActivity : ComponentActivity() {
             runCatching { startActivity(permIntent) }
             return
         }
+        pendingInstallApkPath = null
         val contentUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
         val installIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(contentUri, "application/vnd.android.package-archive")

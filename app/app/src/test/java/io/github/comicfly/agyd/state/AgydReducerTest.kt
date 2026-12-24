@@ -1098,6 +1098,20 @@ class AgydReducerTest {
             RootRuntimeManager.parseSha256Sums(sums, "agyd-v0.2.0-arm64-v8a.apk")
         )
         assertEquals(null, RootRuntimeManager.parseSha256Sums(sums, "other.apk"))
+
+        // Official agy 1.6.x+ asset name selection (dropped _musl suffix)
+        assertEquals(
+            "agy_cli_linux_arm64.tar.gz",
+            RootRuntimeManager.selectOfficialLinuxArm64AssetName(
+                listOf("agy_cli_linux_x64.tar.gz", "agy_cli_linux_arm64.tar.gz", "agy_cli_mac_arm64.tar.gz")
+            )
+        )
+        assertEquals(
+            "agy_cli_linux_arm64_musl.tar.gz",
+            RootRuntimeManager.selectOfficialLinuxArm64AssetName(
+                listOf("agy_cli_linux_arm64.tar.gz", "agy_cli_linux_arm64_musl.tar.gz")
+            )
+        )
     }
 
     @Test

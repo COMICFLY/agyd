@@ -86,6 +86,8 @@ data class UserPreferences(
     val backgroundKeepAliveEnabled: Boolean = true,
     val liveNotificationEnabled: Boolean = true,
     val updateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val agyUpdateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val autoCheckUpdatesOnLaunch: Boolean = true,
     val archivedSessionIds: Set<String> = emptySet(),
     val deletedSessionIds: Set<String> = emptySet(),
     val customSessionTitles: Map<String, String> = emptyMap(),
@@ -126,6 +128,8 @@ class AppPreferencesRepository(private val context: Context) {
         val BACKGROUND_KEEP_ALIVE = booleanPreferencesKey("background_keep_alive_enabled")
         val LIVE_NOTIFICATION = booleanPreferencesKey("live_notification_enabled")
         val UPDATE_CHANNEL = stringPreferencesKey("update_channel")
+        val AGY_UPDATE_CHANNEL = stringPreferencesKey("agy_update_channel")
+        val AUTO_CHECK_UPDATES_ON_LAUNCH = booleanPreferencesKey("auto_check_updates_on_launch")
         val ARCHIVED_SESSIONS = stringSetPreferencesKey("archived_session_ids")
         val DELETED_SESSIONS = stringSetPreferencesKey("deleted_session_ids")
         val CUSTOM_SESSION_TITLES = stringPreferencesKey("custom_session_titles_json")
@@ -189,6 +193,10 @@ class AppPreferencesRepository(private val context: Context) {
             updateChannel = p[Keys.UPDATE_CHANNEL]
                 ?.let { runCatching { UpdateChannel.valueOf(it) }.getOrNull() }
                 ?: UpdateChannel.STABLE,
+            agyUpdateChannel = p[Keys.AGY_UPDATE_CHANNEL]
+                ?.let { runCatching { UpdateChannel.valueOf(it) }.getOrNull() }
+                ?: UpdateChannel.STABLE,
+            autoCheckUpdatesOnLaunch = p[Keys.AUTO_CHECK_UPDATES_ON_LAUNCH] ?: true,
             archivedSessionIds = p[Keys.ARCHIVED_SESSIONS] ?: emptySet(),
             deletedSessionIds = p[Keys.DELETED_SESSIONS] ?: emptySet(),
             customSessionTitles = p[Keys.CUSTOM_SESSION_TITLES]
@@ -373,6 +381,14 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setUpdateChannel(channel: UpdateChannel) {
         context.agydDataStore.edit { it[Keys.UPDATE_CHANNEL] = channel.name }
+    }
+
+    suspend fun setAgyUpdateChannel(channel: UpdateChannel) {
+        context.agydDataStore.edit { it[Keys.AGY_UPDATE_CHANNEL] = channel.name }
+    }
+
+    suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
+        context.agydDataStore.edit { it[Keys.AUTO_CHECK_UPDATES_ON_LAUNCH] = enabled }
     }
 
     suspend fun setSessionArchived(sessionId: String, archived: Boolean) {

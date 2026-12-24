@@ -64,6 +64,7 @@ enum class AppDestination {
     ONBOARDING,
     CHAT,
     SETTINGS,
+    UPDATES,
     EXTENSIONS,
     REMOTE_WEB
 }
@@ -414,8 +415,12 @@ sealed interface AgydIntent {
     data object ExportDiagnostics : AgydIntent
     data object CheckAllUpdates : AgydIntent
     data class SetUpdateChannel(val channel: UpdateChannel) : AgydIntent
-    data object DownloadAndInstallAppUpdate : AgydIntent
-    data object UpdateOfficialAgy : AgydIntent
+    data class SetAgyUpdateChannel(val channel: UpdateChannel) : AgydIntent
+    data class SetAutoCheckUpdatesOnLaunch(val enabled: Boolean) : AgydIntent
+    data class DownloadAndInstallAppUpdate(val forceRedownload: Boolean = false) : AgydIntent
+    data class UpdateOfficialAgy(val forceRedownload: Boolean = false) : AgydIntent
+    data object ClearAppUpdateCache : AgydIntent
+    data object ClearAgyUpdateCache : AgydIntent
     data class OpenExternalUrl(val url: String) : AgydIntent
     data object DismissBanner : AgydIntent
 }
@@ -2736,6 +2741,8 @@ class AgydViewModel(
                 val prefs = _state.value.preferences
                 val proxy = prefs.httpsProxy.ifBlank { prefs.httpProxy.ifBlank { prefs.allProxy } }
                 val res = runtimeManager.downloadLatestOfficialAgy(
+                    channel = prefs.agyUpdateChannel,
+                    knownUpdate = _state.value.agyUpdateInfo,
                     proxyUrl = proxy.ifBlank { null },
                     onProgress = { msg ->
                         _state.update { it.copy(agyDownloadProgress = msg) }
@@ -3136,6 +3143,7 @@ class AgydViewModel(
                 val agyDeferred = async {
                     runtimeManager.checkOfficialAgyUpdate(
                         currentVersion = currentAgy,
+                        channel = prefs.agyUpdateChannel,
                         proxyUrl = proxy
                     )
                 }
@@ -3163,9 +3171,63 @@ class AgydViewModel(
                 dispatch(AgydIntent.CheckAllUpdates)
             }
 
-            AgydIntent.DownloadAndInstallAppUpdate -> scope.launch {
+            is AgydIntent.SetAgyUpdateChannel -> scope.launch {
+                preferencesRepository.setAgyUpdateChannel(intent.channel)
+                _state.update {
+                    it.copy(
+                        preferences = it.preferences.copy(agyUpdateChannel = intent.channel),
+                        agyUpdateInfo = null,
+                        agyUpdateProgress = null,
+                        updateError = null
+                    )
+                }
+                dispatch(AgydIntent.CheckAllUpdates)
+            }
+
+            is AgydIntent.SetAutoCheckUpdatesOnLaunch -> scope.launch {
+                preferencesRepository.setAutoCheckUpdatesOnLaunch(intent.enabled)
+                _state.update {
+                    it.copy(preferences = it.preferences.copy(autoCheckUpdatesOnLaunch = intent.enabled))
+                }
+            }
+
+            AgydIntent.ClearAppUpdateCache -> scope.launch {
+                runtimeManager.clearAppUpdateCache()
+                _state.update {
+                    it.copy(
+                        appUpdateInfo = it.appUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L),
+                        appUpdateProgress = "已清理本地 APK 缓存",
+                        updateError = null
+                    )
+                }
+            }
+
+            AgydIntent.ClearAgyUpdateCache -> scope.launch {
+                runtimeManager.clearAgyUpdateCache()
+                _state.update {
+                    it.copy(
+                        agyUpdateInfo = it.agyUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L),
+                        agyUpdateProgress = "已清理本地 agy 安装包缓存",
+                        updateError = null
+                    )
+                }
+            }
+
+            is AgydIntent.DownloadAndInstallAppUpdate -> scope.launch {
                 val info = _state.value.appUpdateInfo ?: return@launch
                 if (_state.value.isDownloadingAppUpdate) return@launch
+                // Fast path: if verified local APK already exists and not forced, launch installer directly!
+                val existingCached = info.cachedFilePath?.takeIf { !intent.forceRedownload }
+                if (existingCached != null && File(existingCached).exists() && File(existingCached).length() > 0L) {
+                    _state.update {
+                        it.copy(
+                            appUpdateProgress = "已命中本地完整缓存，正在调起系统安装器…",
+                            updateError = null
+                        )
+                    }
+                    _effects.tryEmit(AgydEffect.InstallApkFile(existingCached))
+                    return@launch
+                }
                 if (info.apkDownloadUrl.isNullOrBlank()) {
                     _effects.tryEmit(AgydEffect.OpenCustomTab(info.releaseUrl))
                     return@launch
@@ -3181,6 +3243,7 @@ class AgydViewModel(
                 val proxy = prefs.httpsProxy.ifBlank { prefs.httpProxy.ifBlank { prefs.allProxy } }.ifBlank { null }
                 val res = runtimeManager.downloadAppUpdateApk(
                     update = info,
+                    forceRedownload = intent.forceRedownload,
                     proxyUrl = proxy,
                     onProgress = { msg -> _state.update { it.copy(appUpdateProgress = msg) } }
                 )
@@ -3188,7 +3251,11 @@ class AgydViewModel(
                     _state.update {
                         it.copy(
                             isDownloadingAppUpdate = false,
-                            appUpdateProgress = "下载完成，请在系统弹窗中确认安装"
+                            appUpdateInfo = it.appUpdateInfo?.copy(
+                                cachedFilePath = file.absolutePath,
+                                partialBytes = 0L
+                            ),
+                            appUpdateProgress = "安装包已就绪（本地已缓存），请在系统弹窗中确认安装"
                         )
                     }
                     _effects.tryEmit(AgydEffect.InstallApkFile(file.absolutePath))
@@ -3203,7 +3270,7 @@ class AgydViewModel(
                 }
             }
 
-            AgydIntent.UpdateOfficialAgy -> scope.launch {
+            is AgydIntent.UpdateOfficialAgy -> scope.launch {
                 val cur = _state.value
                 if (cur.isUpdatingAgy || cur.isDownloadingAgy) return@launch
                 if (cur.activeTurn.isActive) {
@@ -3216,7 +3283,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isUpdatingAgy = true,
-                        agyUpdateProgress = if (wasConnected) "正在安全暂停守护进程…" else "正在连接官方 Releases…",
+                        agyUpdateProgress = if (wasConnected) "正在安全暂停守护进程…" else "正在准备官方 agy 安装包…",
                         updateError = null
                     )
                 }
@@ -3227,6 +3294,9 @@ class AgydViewModel(
                 val prefs = _state.value.preferences
                 val proxy = prefs.httpsProxy.ifBlank { prefs.httpProxy.ifBlank { prefs.allProxy } }.ifBlank { null }
                 val res = runtimeManager.downloadLatestOfficialAgy(
+                    channel = prefs.agyUpdateChannel,
+                    knownUpdate = cur.agyUpdateInfo,
+                    forceRedownload = intent.forceRedownload,
                     proxyUrl = proxy,
                     onProgress = { msg -> _state.update { it.copy(agyUpdateProgress = msg) } }
                 )
@@ -3402,6 +3472,9 @@ class AgydViewModel(
             val probe = runtimeManager.probeLocalAgy(prefs.agyBinPath)
             if (probe.foundPath != null && probe.foundPath != prefs.agyBinPath) {
                 preferencesRepository.setAgyBinPath(probe.foundPath)
+            }
+            if (prefs.autoCheckUpdatesOnLaunch) {
+                dispatch(AgydIntent.CheckAllUpdates)
             }
             _state.update { it.copy(agyProbe = probe, agyVersion = probe.version) }
 

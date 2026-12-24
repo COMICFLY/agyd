@@ -6,7 +6,7 @@ This project incorporates or depends on third-party open-source software license
 
 ---
 
-## Android Application (`app/`) — Planned / Reserved Dependencies
+## Android Application (`app/`) — Core Direct Dependencies
 
 | Component | Upstream Repository | License | Usage |
 | :--- | :--- | :--- | :--- |
@@ -14,7 +14,8 @@ This project incorporates or depends on third-party open-source software license
 | `miuix` (`miuix-ui`, `miuix-glass`, `miuix-blur`, `miuix-preference`, `miuix-icons-symbol`, `miuix-nav`) | `compose-miuix-ui/miuix` | Apache-2.0 | Primary Jetpack Compose UI design system |
 | `AndroidLiquidGlass` | `Kyant0/AndroidLiquidGlass` | Apache-2.0 | Selective foreground liquid glass backdrop controls |
 | `Coil 3` (`coil-compose`) | `coil-kt/coil` | Apache-2.0 | Screenshot thumbnail decoding and Compose image loading |
-| `OkHttp` | `square/okhttp` | Apache-2.0 | Loopback WebSocket client and official SHA-256 verified downloads |
+| `OkHttp` | `square/okhttp` | Apache-2.0 | Loopback WebSocket client, Remote Control RPC, and verified official downloads |
+| `kotlinx.serialization` (`kotlinx-serialization-json`) | `Kotlin/kotlinx.serialization` | Apache-2.0 | Protocol & JSON deserialization |
 | AndroidX & Jetpack Compose (`DataStore`, `Browser`, `Activity`) | `androidx/androidx` | Apache-2.0 | Android UI framework, DataStore, Custom Tabs, Lifecycle |
 | Kotlin Standard Library & Coroutines | `JetBrains/kotlin`, `Kotlin/kotlinx.coroutines` | Apache-2.0 | Language runtime and `StateFlow` concurrency |
 

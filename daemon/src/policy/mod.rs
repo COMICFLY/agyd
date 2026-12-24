@@ -208,7 +208,11 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
     if first.is_empty() {
         return Some("empty executable name");
     }
-    let prog = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
+    let prog = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
     let args = &argv[1..];
 
     // Direct destructive binaries
@@ -219,7 +223,14 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
         || prog.starts_with("mkfs.")
         || matches!(
             prog.as_str(),
-            "mke2fs" | "fdisk" | "parted" | "sgdisk" | "wipefs" | "blkdiscard" | "flash_image" | "fastboot"
+            "mke2fs"
+                | "fdisk"
+                | "parted"
+                | "sgdisk"
+                | "wipefs"
+                | "blkdiscard"
+                | "flash_image"
+                | "fastboot"
         )
     {
         return Some("filesystem format or partition write command");
@@ -230,7 +241,11 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
         let mut has_recursive = false;
         let mut targets_critical = false;
         for arg in args {
-            if arg == "--recursive" || (arg.starts_with('-') && !arg.starts_with("--") && (arg.contains('r') || arg.contains('R'))) {
+            if arg == "--recursive"
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && (arg.contains('r') || arg.contains('R')))
+            {
                 has_recursive = true;
             } else {
                 let clean = arg.trim_end_matches('/');
@@ -238,7 +253,14 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
                     || arg == "/*"
                     || matches!(
                         clean,
-                        "" | "/system" | "/vendor" | "/data" | "/data/adb" | "/data/data" | "/data/user" | "/dev" | "/etc"
+                        "" | "/system"
+                            | "/vendor"
+                            | "/data"
+                            | "/data/adb"
+                            | "/data/data"
+                            | "/data/user"
+                            | "/dev"
+                            | "/etc"
                     )
                 {
                     targets_critical = true;
@@ -254,7 +276,10 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
     if prog == "dd" {
         for arg in args {
             let lower = arg.to_ascii_lowercase();
-            if lower.starts_with("of=/dev/block") || lower.starts_with("of=/dev/sd") || lower.starts_with("of=/dev/mmcblk") {
+            if lower.starts_with("of=/dev/block")
+                || lower.starts_with("of=/dev/sd")
+                || lower.starts_with("of=/dev/mmcblk")
+            {
                 return Some("raw block device write via dd");
             }
         }
@@ -263,7 +288,10 @@ pub fn match_dangerous_argv(argv: &[String]) -> Option<&'static str> {
     // `pm uninstall` / `pm clear` / `pm disable*`
     if prog == "pm"
         && let Some(sub) = args.first().map(|s| s.to_ascii_lowercase())
-        && matches!(sub.as_str(), "uninstall" | "clear" | "disable" | "disable-user")
+        && matches!(
+            sub.as_str(),
+            "uninstall" | "clear" | "disable" | "disable-user"
+        )
     {
         return Some("package removal or disable via pm");
     }
@@ -440,7 +468,9 @@ impl PolicyEngine {
                 level: RiskLevel::Critical,
                 requires_approval: true,
                 requires_explicit_confirm: true,
-                matched_reason: Some(format!("target package `{pkg}` is on the high-risk blacklist")),
+                matched_reason: Some(format!(
+                    "target package `{pkg}` is on the high-risk blacklist"
+                )),
             };
         }
 
@@ -779,7 +809,11 @@ mod tests {
                 argv: Some(argv.iter().map(|s| s.to_string()).collect()),
                 read_only_hint: false,
             });
-            assert_eq!(assessment.tier, RiskTier::MandatoryBlacklist, "argv={argv:?}");
+            assert_eq!(
+                assessment.tier,
+                RiskTier::MandatoryBlacklist,
+                "argv={argv:?}"
+            );
             assert!(assessment.requires_approval);
             assert!(assessment.requires_explicit_confirm);
         }
@@ -846,7 +880,12 @@ mod tests {
         let assessment = engine.assess(&action);
 
         let (_payload, outcome) = engine
-            .request_approval(&action, &assessment, Some(Duration::from_millis(30)), |_| {})
+            .request_approval(
+                &action,
+                &assessment,
+                Some(Duration::from_millis(30)),
+                |_| {},
+            )
             .await;
         assert_eq!(outcome, ApprovalOutcome::Expired);
         assert!(!outcome.is_allowed());

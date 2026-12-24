@@ -195,8 +195,13 @@ pub fn merge_and_write_mcp_config_with_owner(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let bak = PathBuf::from(format!("{}.bak.{ts}", target_path.display()));
-        std::fs::copy(target_path, &bak)
-            .with_context(|| format!("failed to back up {} to {}", target_path.display(), bak.display()))?;
+        std::fs::copy(target_path, &bak).with_context(|| {
+            format!(
+                "failed to back up {} to {}",
+                target_path.display(),
+                bak.display()
+            )
+        })?;
         Some(bak)
     } else {
         None
@@ -377,11 +382,7 @@ pub struct McpRouter {
 }
 
 impl McpRouter {
-    pub fn new(
-        policy: Arc<PolicyEngine>,
-        hub: Arc<AppWsHub>,
-        executor: Arc<dyn Executor>,
-    ) -> Self {
+    pub fn new(policy: Arc<PolicyEngine>, hub: Arc<AppWsHub>, executor: Arc<dyn Executor>) -> Self {
         Self {
             policy,
             hub,
@@ -396,7 +397,11 @@ impl McpRouter {
         let frame = match RpcFrame::parse_bytes(line) {
             Ok(f) => f,
             Err(err) => {
-                return Some(jsonrpc_error(Value::Null, -32700, &format!("parse error: {err}")));
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("parse error: {err}"),
+                ));
             }
         };
 
@@ -775,7 +780,8 @@ mod tests {
             32,
             Arc::new(move || p_snap.pending_snapshots()),
         ));
-        let exec = Arc::new(StubExecutor::new().with_foreground_package("com.eg.android.AlipayGphone"));
+        let exec =
+            Arc::new(StubExecutor::new().with_foreground_package("com.eg.android.AlipayGphone"));
         let router = McpRouter::new(policy, hub, exec);
 
         // 1. initialize

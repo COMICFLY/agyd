@@ -1,11 +1,11 @@
+use crate::acp::frame::RpcDispatch;
+use crate::acp::proc::{
+    AgyEvent, AgyProcess, StopOutcome, resolve_drop_credentials, validate_path_isolation,
+};
 use crate::acp::{
     build_initialize_request_json, build_permission_response_json, build_session_list_request_json,
     build_session_load_request_json, build_session_new_request_json,
     build_session_prompt_request_json, build_session_set_config_json,
-};
-use crate::acp::frame::RpcDispatch;
-use crate::acp::proc::{
-    AgyEvent, AgyProcess, StopOutcome, resolve_drop_credentials, validate_path_isolation,
 };
 use crate::config::{DAEMON_PROTOCOL_VERSION, ServeConfig};
 use crate::diagnostics::{RecentLogBuffer, build_diagnostics_bundle};
@@ -16,9 +16,7 @@ use crate::ipc::app_ws::{
     write_runtime_json_atomic,
 };
 use crate::ipc::mcp_sock::{McpLineHandler, McpSockServer};
-use crate::mcp::{
-    McpRouter, detect_mcp_config_paths, merge_and_write_mcp_config_with_owner,
-};
+use crate::mcp::{McpRouter, detect_mcp_config_paths, merge_and_write_mcp_config_with_owner};
 use crate::policy::{ActionDescriptor, ApprovalOutcome, PolicyEngine, unix_now_ms};
 use crate::usage::{
     ContextWindowUsage, QuotaCache, TranscriptUsageStore, TurnUsage,
@@ -56,9 +54,16 @@ enum PendingRpcKind {
         remaining_configs: Vec<(String, String)>,
         pending_prompt_text: String,
     },
-    SessionPrompt { session_id: String },
-    SessionList { request_id: String },
-    SessionLoad { request_id: String, session_id: String },
+    SessionPrompt {
+        session_id: String,
+    },
+    SessionList {
+        request_id: String,
+    },
+    SessionLoad {
+        request_id: String,
+        session_id: String,
+    },
 }
 
 #[derive(Debug)]
@@ -176,7 +181,9 @@ async fn send_session_load(
             session_id: session_id.clone(),
         },
     );
-    recent_logs.push(format!("sent ACP session/load (id={id}, session_id={session_id})"));
+    recent_logs.push(format!(
+        "sent ACP session/load (id={id}, session_id={session_id})"
+    ));
 }
 
 fn extract_rpc_error_message(error: Option<&RawValue>) -> String {
@@ -201,7 +208,9 @@ async fn send_initialize(
     let payload = build_initialize_request_json(id);
     proc.send_json_line(&payload).await?;
     acp_state.init_in_flight = true;
-    acp_state.pending_rpcs.insert(id, PendingRpcKind::Initialize);
+    acp_state
+        .pending_rpcs
+        .insert(id, PendingRpcKind::Initialize);
     recent_logs.push(format!("sent ACP initialize (id={id})"));
     Ok(())
 }
@@ -415,8 +424,7 @@ pub fn parse_permission_request_params(params: Option<&RawValue>) -> ParsedPermi
         .map(ToOwned::to_owned);
 
     let tool_call = val.get("toolCall").or_else(|| val.get("tool_call"));
-    let raw_input = tool_call
-        .and_then(|tc| tc.get("rawInput").or_else(|| tc.get("arguments")));
+    let raw_input = tool_call.and_then(|tc| tc.get("rawInput").or_else(|| tc.get("arguments")));
 
     let tool_name = tool_call
         .and_then(|tc| {
@@ -579,7 +587,17 @@ pub fn parse_permission_request_params(params: Option<&RawValue>) -> ParsedPermi
         || target_package.is_some()
         || matches!(
             kind_lower.as_str(),
-            "execute" | "edit" | "write" | "delete" | "fetch" | "read" | "search" | "think" | "mcp" | "shell" | "command"
+            "execute"
+                | "edit"
+                | "write"
+                | "delete"
+                | "fetch"
+                | "read"
+                | "search"
+                | "think"
+                | "mcp"
+                | "shell"
+                | "command"
         )
         || tool_lower.contains("shell")
         || tool_lower.contains("command")
@@ -635,9 +653,7 @@ pub fn parse_permission_request_params(params: Option<&RawValue>) -> ParsedPermi
     });
 
     let is_question = is_explicit_question_tool
-        || (!is_action_or_tool_permission
-            && options.len() >= 2
-            && !has_standard_permission_kind);
+        || (!is_action_or_tool_permission && options.len() >= 2 && !has_standard_permission_kind);
 
     ParsedPermissionRequest {
         action: ActionDescriptor {
@@ -759,7 +775,8 @@ pub async fn run_serve(
     // so the agent immediately discovers `root_shell` and Android root tools, with ownership/perms
     // readable by the dropped UID running `agy`.
     let agyd_mcp_bin = resolve_mcp_bridge_bin(&cfg);
-    let mcp_probe = detect_mcp_config_paths(&cfg.home_dir, &cfg.work_dir, &agyd_mcp_bin, &cfg.mcp_sock);
+    let mcp_probe =
+        detect_mcp_config_paths(&cfg.home_dir, &cfg.work_dir, &agyd_mcp_bin, &cfg.mcp_sock);
     match merge_and_write_mcp_config_with_owner(
         &mcp_probe.recommended_path,
         &agyd_mcp_bin,
@@ -1323,9 +1340,18 @@ async fn handle_ws_action(
                     "account_usage ok={} force_refresh={} cached={} debounced={} supported={}",
                     res.ok,
                     force_refresh,
-                    res.payload.get("cached").and_then(Value::as_bool).unwrap_or(false),
-                    res.payload.get("debounced").and_then(Value::as_bool).unwrap_or(false),
-                    res.payload.get("supported").and_then(Value::as_bool).unwrap_or(true),
+                    res.payload
+                        .get("cached")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    res.payload
+                        .get("debounced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    res.payload
+                        .get("supported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
                 ));
                 hub_clone.publish_rpc_result(
                     request_id,
@@ -1438,8 +1464,7 @@ async fn handle_agy_event(
 ) {
     match ev {
         AgyEvent::Frame { raw_line, frame } => {
-            let passthrough: Value =
-                serde_json::from_slice(&raw_line).unwrap_or_else(|_| Value::Null);
+            let passthrough: Value = serde_json::from_slice(&raw_line).unwrap_or(Value::Null);
             let current = hub.active_turn();
 
             match frame.classify() {
@@ -1478,11 +1503,7 @@ async fn handle_agy_event(
                                         .session_id
                                         .clone()
                                         .or(prev.session_id.clone()),
-                                    turn_id: parsed
-                                        .action
-                                        .turn_id
-                                        .clone()
-                                        .or(prev.turn_id.clone()),
+                                    turn_id: parsed.action.turn_id.clone().or(prev.turn_id.clone()),
                                     active_tool: Some(parsed.action.tool_name.clone()),
                                     ..prev.clone()
                                 });
@@ -1544,84 +1565,83 @@ async fn handle_agy_event(
                     let parsed_params = params
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                    if method == "session/update" {
-                        if let Some(ref val) = parsed_params {
-                            if let Some(update) = val.get("update")
-                                && update.get("sessionUpdate").and_then(Value::as_str)
-                                    == Some("usage_update")
-                            {
-                                let sid = val
-                                    .get("sessionId")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned)
-                                    .or_else(|| current.session_id.clone())
-                                    .or_else(|| acp_state.active_session_id.clone());
-                                let ctx = extract_context_window_from_value(update);
-                                if let (Some(s), Some(c)) = (&sid, &ctx) {
-                                    acp_state.latest_context_windows.insert(s.clone(), c.clone());
-                                }
-                                if let Some(turn_meta) = extract_turn_usage_from_acp_meta(update) {
-                                    if sid.is_some() && acp_state.live_turn_session_id != sid {
-                                        acp_state.live_turn_session_id = sid.clone();
-                                        acp_state.live_turn_usage = TurnUsage::default();
-                                    }
-                                    let prev_steps =
-                                        acp_state.live_turn_usage.step_count.unwrap_or(0);
-                                    acp_state.live_turn_usage = TurnUsage {
-                                        turn_index: acp_state.live_turn_usage.turn_index,
-                                        model: turn_meta
-                                            .model
-                                            .or_else(|| acp_state.live_turn_usage.model.clone()),
-                                        uncached_input_tokens: turn_meta.uncached_input_tokens,
-                                        cache_read_tokens: turn_meta.cache_read_tokens,
-                                        cache_write_tokens: turn_meta.cache_write_tokens,
-                                        output_tokens: turn_meta.output_tokens,
-                                        thinking_tokens: turn_meta.thinking_tokens,
-                                        step_count: Some(prev_steps.saturating_add(1)),
-                                    };
-                                } else if let Some(step) = extract_step_usage_from_value(update) {
-                                    if sid.is_some() && acp_state.live_turn_session_id != sid {
-                                        acp_state.live_turn_session_id = sid.clone();
-                                        acp_state.live_turn_usage = TurnUsage::default();
-                                    }
-                                    acp_state.live_turn_usage.add_step(&step);
-                                }
-                                let turn_usage_opt = (acp_state.live_turn_session_id == sid
-                                    && !acp_state.live_turn_usage.is_empty())
-                                .then(|| acp_state.live_turn_usage.clone());
-                                if ctx.is_some() || turn_usage_opt.is_some() {
-                                    hub.publish_usage_update_full(
-                                        sid,
-                                        current.turn_id.clone(),
-                                        "acp_live",
-                                        ctx,
-                                        turn_usage_opt,
-                                        None,
-                                    );
-                                }
+                    if method == "session/update"
+                        && let Some(ref val) = parsed_params
+                    {
+                        if let Some(update) = val.get("update")
+                            && update.get("sessionUpdate").and_then(Value::as_str)
+                                == Some("usage_update")
+                        {
+                            let sid = val
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .or_else(|| current.session_id.clone())
+                                .or_else(|| acp_state.active_session_id.clone());
+                            let ctx = extract_context_window_from_value(update);
+                            if let (Some(s), Some(c)) = (&sid, &ctx) {
+                                acp_state
+                                    .latest_context_windows
+                                    .insert(s.clone(), c.clone());
                             }
-                            // Only bump step_count when a real prompt turn is already active;
-                            // never promote idle sessions to Running on metadata updates like
-                            // available_commands_update / config_option_update / usage_update.
-                            if current.has_active_turn()
-                                && acp_state.loading_session_id.is_none()
-                            {
-                                let update_kind = val
-                                    .get("update")
-                                    .and_then(|u| u.get("sessionUpdate"))
-                                    .and_then(Value::as_str);
-                                if matches!(
-                                    update_kind,
-                                    Some("agent_message_chunk")
-                                        | Some("agent_thought_chunk")
-                                        | Some("tool_call")
-                                        | Some("tool_call_update")
-                                ) {
-                                    hub.update_active_turn(ActiveTurnStatus {
-                                        step_count: Some(current.step_count.unwrap_or(0) + 1),
-                                        ..current.clone()
-                                    });
+                            if let Some(turn_meta) = extract_turn_usage_from_acp_meta(update) {
+                                if sid.is_some() && acp_state.live_turn_session_id != sid {
+                                    acp_state.live_turn_session_id = sid.clone();
+                                    acp_state.live_turn_usage = TurnUsage::default();
                                 }
+                                let prev_steps = acp_state.live_turn_usage.step_count.unwrap_or(0);
+                                acp_state.live_turn_usage = TurnUsage {
+                                    turn_index: acp_state.live_turn_usage.turn_index,
+                                    model: turn_meta
+                                        .model
+                                        .or_else(|| acp_state.live_turn_usage.model.clone()),
+                                    uncached_input_tokens: turn_meta.uncached_input_tokens,
+                                    cache_read_tokens: turn_meta.cache_read_tokens,
+                                    cache_write_tokens: turn_meta.cache_write_tokens,
+                                    output_tokens: turn_meta.output_tokens,
+                                    thinking_tokens: turn_meta.thinking_tokens,
+                                    step_count: Some(prev_steps.saturating_add(1)),
+                                };
+                            } else if let Some(step) = extract_step_usage_from_value(update) {
+                                if sid.is_some() && acp_state.live_turn_session_id != sid {
+                                    acp_state.live_turn_session_id = sid.clone();
+                                    acp_state.live_turn_usage = TurnUsage::default();
+                                }
+                                acp_state.live_turn_usage.add_step(&step);
+                            }
+                            let turn_usage_opt = (acp_state.live_turn_session_id == sid
+                                && !acp_state.live_turn_usage.is_empty())
+                            .then(|| acp_state.live_turn_usage.clone());
+                            if ctx.is_some() || turn_usage_opt.is_some() {
+                                hub.publish_usage_update_full(
+                                    sid,
+                                    current.turn_id.clone(),
+                                    "acp_live",
+                                    ctx,
+                                    turn_usage_opt,
+                                    None,
+                                );
+                            }
+                        }
+                        // Only bump step_count when a real prompt turn is already active;
+                        // never promote idle sessions to Running on metadata updates like
+                        // available_commands_update / config_option_update / usage_update.
+                        if current.has_active_turn() && acp_state.loading_session_id.is_none() {
+                            let update_kind = val
+                                .get("update")
+                                .and_then(|u| u.get("sessionUpdate"))
+                                .and_then(Value::as_str);
+                            if matches!(
+                                update_kind,
+                                Some("agent_message_chunk")
+                                    | Some("agent_thought_chunk")
+                                    | Some("tool_call")
+                                    | Some("tool_call_update")
+                            ) {
+                                hub.update_active_turn(ActiveTurnStatus {
+                                    step_count: Some(current.step_count.unwrap_or(0) + 1),
+                                    ..current.clone()
+                                });
                             }
                         }
                     }
@@ -1673,7 +1693,7 @@ async fn handle_agy_event(
                                     recent_logs.push("ACP initialize succeeded".to_string());
                                     if let Some(proc) = agy_proc {
                                         let queued_lists: Vec<String> =
-                                            acp_state.pending_list_requests.drain(..).collect();
+                                            std::mem::take(&mut acp_state.pending_list_requests);
                                         for req_id in queued_lists {
                                             send_session_list(
                                                 proc,
@@ -1685,7 +1705,7 @@ async fn handle_agy_event(
                                             .await;
                                         }
                                         let queued_loads: Vec<(String, String, String)> =
-                                            acp_state.pending_load_requests.drain(..).collect();
+                                            std::mem::take(&mut acp_state.pending_load_requests);
                                         for (req_id, sid, cwd) in queued_loads {
                                             send_session_load(
                                                 proc,
@@ -1818,10 +1838,8 @@ async fn handle_agy_event(
                                     let store = Arc::clone(usage_store);
                                     let hub_clone = Arc::clone(hub);
                                     let sid_clone = session_id.clone();
-                                    let live_ctx = acp_state
-                                        .latest_context_windows
-                                        .get(&session_id)
-                                        .cloned();
+                                    let live_ctx =
+                                        acp_state.latest_context_windows.get(&session_id).cloned();
                                     let mut live_turn = (acp_state.live_turn_session_id.as_deref()
                                         == Some(session_id.as_str())
                                         && !acp_state.live_turn_usage.is_empty())
@@ -1832,14 +1850,16 @@ async fn handle_agy_event(
                                         let mut result_turn = TurnUsage::default();
                                         result_turn.add_step(&step);
                                         if !result_turn.is_empty() {
-                                            live_turn = merge_turn_usage(live_turn, Some(result_turn));
+                                            live_turn =
+                                                merge_turn_usage(live_turn, Some(result_turn));
                                         }
                                     }
                                     tokio::spawn(async move {
                                         let mut reconciled = None;
                                         for attempt in 0..2 {
                                             if attempt > 0 {
-                                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                                tokio::time::sleep(Duration::from_millis(250))
+                                                    .await;
                                             }
                                             let hd = home_dir.clone();
                                             let sid_try = sid_clone.clone();
@@ -1850,9 +1870,9 @@ async fn handle_agy_event(
                                             .await
                                             .ok()
                                             .flatten();
-                                            let has_turns = snap
-                                                .as_ref()
-                                                .is_some_and(|s| s.session_usage.turn_count.unwrap_or(0) > 0);
+                                            let has_turns = snap.as_ref().is_some_and(|s| {
+                                                s.session_usage.turn_count.unwrap_or(0) > 0
+                                            });
                                             reconciled = snap;
                                             if has_turns {
                                                 break;
@@ -1860,8 +1880,10 @@ async fn handle_agy_event(
                                         }
                                         if let Some(snap) = reconciled {
                                             let merged_ctx = snap.merge_context_window(live_ctx);
-                                            let merged_turn =
-                                                merge_turn_usage(snap.turn_usage.clone(), live_turn);
+                                            let merged_turn = merge_turn_usage(
+                                                snap.turn_usage.clone(),
+                                                live_turn,
+                                            );
                                             hub_clone.publish_usage_update_full(
                                                 Some(snap.session_id),
                                                 None,
@@ -1899,9 +1921,8 @@ async fn handle_agy_event(
                                         serde_json::json!({ "error": msg }),
                                     );
                                 } else {
-                                    let payload = parsed_result.unwrap_or_else(|| {
-                                        serde_json::json!({ "sessions": [] })
-                                    });
+                                    let payload = parsed_result
+                                        .unwrap_or_else(|| serde_json::json!({ "sessions": [] }));
                                     hub.publish_rpc_result(
                                         request_id,
                                         "session_list".to_string(),
@@ -1927,7 +1948,8 @@ async fn handle_agy_event(
                                 } else {
                                     acp_state.active_session_id = Some(session_id.clone());
                                     acp_state.known_session_ids.insert(session_id.clone());
-                                    recent_logs.push(format!("ACP session/load ready: {session_id}"));
+                                    recent_logs
+                                        .push(format!("ACP session/load ready: {session_id}"));
                                     // Reconcile historical session token totals from native transcript_full.jsonl.
                                     {
                                         let home_dir = cfg.home_dir.clone();
@@ -1939,12 +1961,13 @@ async fn handle_agy_event(
                                             .get(&session_id)
                                             .cloned();
                                         tokio::spawn(async move {
-                                            let reconciled = tokio::task::spawn_blocking(move || {
-                                                store.get_session_usage(&home_dir, &sid_clone)
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten();
+                                            let reconciled =
+                                                tokio::task::spawn_blocking(move || {
+                                                    store.get_session_usage(&home_dir, &sid_clone)
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
                                             if let Some(snap) = reconciled {
                                                 let merged_ctx =
                                                     snap.merge_context_window(live_ctx);
@@ -1976,7 +1999,9 @@ async fn handle_agy_event(
             }
         }
         AgyEvent::OversizedFrame { discarded_bytes } => {
-            recent_logs.push(format!("oversized ACP frame dropped ({discarded_bytes} bytes)"));
+            recent_logs.push(format!(
+                "oversized ACP frame dropped ({discarded_bytes} bytes)"
+            ));
             hub.publish_error_event(
                 "acp_frame_oversized",
                 &format!("dropped ACP frame exceeding 16 MiB ({discarded_bytes} bytes)"),
@@ -2134,7 +2159,10 @@ mod tests {
         assert_eq!(cancelled, 1);
 
         let res = handle.await.unwrap();
-        assert!(matches!(res, Err(crate::executor::ExecutorError::Cancelled)));
+        assert!(matches!(
+            res,
+            Err(crate::executor::ExecutorError::Cancelled)
+        ));
     }
 
     #[tokio::test]
@@ -2158,7 +2186,12 @@ mod tests {
         let (listener, addr) = bind_loopback_ws().await.unwrap();
         let (action_tx, _action_rx) = mpsc::channel(8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let srv_task = tokio::spawn(serve_app_ws(listener, Arc::clone(&hub), action_tx, shutdown_rx));
+        let srv_task = tokio::spawn(serve_app_ws(
+            listener,
+            Arc::clone(&hub),
+            action_tx,
+            shutdown_rx,
+        ));
 
         let url = format!("ws://{addr}/");
 

@@ -108,10 +108,16 @@ impl TurnUsage {
     }
 
     pub fn add_step(&mut self, step: &StepTokenSample) {
-        if let Some(m) = step.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(m) = step
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             self.model = Some(m.to_string());
         }
-        self.uncached_input_tokens = add_opt(self.uncached_input_tokens, step.uncached_input_tokens);
+        self.uncached_input_tokens =
+            add_opt(self.uncached_input_tokens, step.uncached_input_tokens);
         self.cache_read_tokens = add_opt(self.cache_read_tokens, step.cache_read_tokens);
         self.cache_write_tokens = add_opt(self.cache_write_tokens, step.cache_write_tokens);
         self.output_tokens = add_opt(self.output_tokens, step.output_tokens);
@@ -368,7 +374,10 @@ pub fn find_transcript_file(home_dir: &Path, session_id: &str) -> Option<PathBuf
     }
 
     let roots = [
-        home_dir.join(".gemini").join("antigravity-cli").join("brain"),
+        home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain"),
         home_dir.join(".gemini").join("antigravity").join("brain"),
     ];
     let log_names = ["transcript_full.jsonl", "transcript.jsonl"];
@@ -462,12 +471,13 @@ pub fn parse_transcript_jsonl_reader<R: BufRead>(
 
         if let Some(sample) = extract_step_usage_from_value(&val) {
             latest_step_cache_read = sample.cache_read_tokens;
-            latest_step_prompt_tokens = match (sample.uncached_input_tokens, sample.cache_read_tokens) {
-                (Some(u), Some(c)) => Some(u.saturating_add(c)),
-                (Some(u), None) => Some(u),
-                (None, Some(c)) => Some(c),
-                (None, None) => None,
-            };
+            latest_step_prompt_tokens =
+                match (sample.uncached_input_tokens, sample.cache_read_tokens) {
+                    (Some(u), Some(c)) => Some(u.saturating_add(c)),
+                    (Some(u), None) => Some(u),
+                    (None, Some(c)) => Some(c),
+                    (None, None) => None,
+                };
             if let Some(ref mut ctx) = latest_ctx
                 && ctx.cached_tokens.is_none()
                 && let (Some(used), Some(cached)) = (ctx.used_tokens, sample.cache_read_tokens)
@@ -496,12 +506,13 @@ pub fn parse_transcript_jsonl_reader<R: BufRead>(
             total_thinking = add_opt(total_thinking, sample.thinking_tokens);
 
             if let Some(model_name) = sample.model.filter(|m| !m.trim().is_empty()) {
-                let entry = by_model_map
-                    .entry(model_name.clone())
-                    .or_insert_with(|| ModelUsageSubtotal {
-                        model: model_name,
-                        ..ModelUsageSubtotal::default()
-                    });
+                let entry =
+                    by_model_map
+                        .entry(model_name.clone())
+                        .or_insert_with(|| ModelUsageSubtotal {
+                            model: model_name,
+                            ..ModelUsageSubtotal::default()
+                        });
                 entry.uncached_input_tokens =
                     add_opt(entry.uncached_input_tokens, sample.uncached_input_tokens);
                 entry.cache_read_tokens =
@@ -640,15 +651,21 @@ pub fn extract_context_window_from_value(val: &Value) -> Option<ContextWindowUsa
         .get("context_window")
         .or_else(|| val.get("contextWindow"))
         .or_else(|| {
-            let is_usage_update = val.get("sessionUpdate").and_then(Value::as_str)
-                == Some("usage_update");
+            let is_usage_update =
+                val.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update");
             is_usage_update.then_some(val)
         })?;
 
     let used = get_u64_any(ctx_obj, &["used_tokens", "usedTokens", "used"]);
     let max = get_u64_any(
         ctx_obj,
-        &["max_tokens", "maxTokens", "size", "window_size", "context_limit"],
+        &[
+            "max_tokens",
+            "maxTokens",
+            "size",
+            "window_size",
+            "context_limit",
+        ],
     );
     let cached = get_u64_any(
         ctx_obj,
@@ -673,14 +690,16 @@ pub fn extract_context_window_from_value(val: &Value) -> Option<ContextWindowUsa
 /// Note: this payload is ALREADY cumulative across steps within the current turn (do not `add_step`).
 pub fn extract_turn_usage_from_acp_meta(val: &Value) -> Option<StepTokenSample> {
     let ag = val.get("_meta").and_then(|m| m.get("antigravity"))?;
-    let tu = ag
-        .get("turnUsage")
-        .or_else(|| ag.get("turn_usage"))?;
+    let tu = ag.get("turnUsage").or_else(|| ag.get("turn_usage"))?;
     parse_usage_object(val, tu)
 }
 
 fn normalize_token_group_type(raw: Option<&Value>) -> String {
-    if let Some(s) = raw.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(s) = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let u = s.to_ascii_uppercase();
         return if u.contains("SYSTEM_PROMPT") || u == "1" {
             "SYSTEM_PROMPT"
@@ -770,7 +789,10 @@ fn extract_token_breakdown_from_value(val: &Value) -> (Vec<ContextTokenGroup>, O
             ag_meta.and_then(|a| {
                 a.get("token_breakdown")
                     .or_else(|| a.get("tokenBreakdown"))
-                    .or_else(|| a.get("contextWindowMetadata").and_then(|c| c.get("tokenBreakdown")))
+                    .or_else(|| {
+                        a.get("contextWindowMetadata")
+                            .and_then(|c| c.get("tokenBreakdown"))
+                    })
             })
         });
 
@@ -838,7 +860,7 @@ fn extract_token_breakdown_from_value(val: &Value) -> (Vec<ContextTokenGroup>, O
             children,
         });
     }
-    groups.sort_by(|a, b| b.num_tokens.cmp(&a.num_tokens));
+    groups.sort_by_key(|a| std::cmp::Reverse(a.num_tokens));
     let reported_total = breakdown_obj
         .and_then(|b| get_u64_any(b, &["total_tokens", "totalTokens"]))
         .or_else(|| {
@@ -858,8 +880,14 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
         .or_else(|| val.get("tokenUsage"))
         .or_else(|| val.get("token_usage"))
         .or_else(|| val.get("turn_usage"))
-        .or_else(|| val.get("response").and_then(|r| r.get("usageMetadata").or_else(|| r.get("usage"))))
-        .or_else(|| val.get("result").and_then(|r| r.get("usage").or_else(|| r.get("usageMetadata"))))
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("usageMetadata").or_else(|| r.get("usage")))
+        })
+        .or_else(|| {
+            val.get("result")
+                .and_then(|r| r.get("usage").or_else(|| r.get("usageMetadata")))
+        })
         .or_else(|| val.get("metrics").and_then(|m| m.get("usage")))
         .or_else(|| {
             // Direct ACP `usage_update` or native `agy 1.5.25+` `PLANNER_RESPONSE` JSONL entry
@@ -886,13 +914,25 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
 fn parse_usage_object(val: &Value, usage_obj: &Value) -> Option<StepTokenSample> {
     let model = get_str_any(
         val,
-        &["model", "modelVersion", "model_version", "modelName", "model_name"],
+        &[
+            "model",
+            "modelVersion",
+            "model_version",
+            "modelName",
+            "model_name",
+        ],
     )
     .or_else(|| {
         val.get("response").and_then(|r| {
             get_str_any(
                 r,
-                &["model", "modelVersion", "model_version", "modelName", "model_name"],
+                &[
+                    "model",
+                    "modelVersion",
+                    "model_version",
+                    "modelName",
+                    "model_name",
+                ],
             )
         })
     })
@@ -900,14 +940,26 @@ fn parse_usage_object(val: &Value, usage_obj: &Value) -> Option<StepTokenSample>
         val.get("metadata").and_then(|m| {
             get_str_any(
                 m,
-                &["model", "modelVersion", "model_version", "modelName", "model_name"],
+                &[
+                    "model",
+                    "modelVersion",
+                    "model_version",
+                    "modelName",
+                    "model_name",
+                ],
             )
         })
     })
     .or_else(|| {
         get_str_any(
             usage_obj,
-            &["model", "modelVersion", "model_version", "modelName", "model_name"],
+            &[
+                "model",
+                "modelVersion",
+                "model_version",
+                "modelName",
+                "model_name",
+            ],
         )
     });
 
@@ -1161,13 +1213,23 @@ impl QuotaCache {
                     if !force_refresh && age < self.ttl {
                         return QuotaQueryOutput {
                             ok: true,
-                            payload: annotate_cache_meta(&entry.payload, true, false, entry.fetched_at_ms),
+                            payload: annotate_cache_meta(
+                                &entry.payload,
+                                true,
+                                false,
+                                entry.fetched_at_ms,
+                            ),
                         };
                     }
                     if force_refresh && age < self.debounce {
                         return QuotaQueryOutput {
                             ok: true,
-                            payload: annotate_cache_meta(&entry.payload, true, true, entry.fetched_at_ms),
+                            payload: annotate_cache_meta(
+                                &entry.payload,
+                                true,
+                                true,
+                                entry.fetched_at_ms,
+                            ),
                         };
                     }
                 }
@@ -1293,11 +1355,16 @@ mod tests {
     #[test]
     fn transcript_parser_separates_turn_and_session_usage_and_preserves_nulls() {
         let sample = concat!(
-            r#"{"type":"user_message","text":"turn 1"}"#, "\n",
-            r#"{"model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":600,"candidatesTokenCount":200,"thoughtsTokenCount":150}}"#, "\n",
-            r#"{"model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":300,"candidatesTokenCount":100}}"#, "\n",
-            r#"{"type":"user_message","text":"turn 2"}"#, "\n",
-            r#"{"model":"claude-sonnet-4","usage":{"input_tokens":400,"cache_read_input_tokens":1600,"cache_creation_input_tokens":250,"output_tokens":300},"context_window":{"used_tokens":2000,"max_tokens":200000}}"#, "\n"
+            r#"{"type":"user_message","text":"turn 1"}"#,
+            "\n",
+            r#"{"model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":600,"candidatesTokenCount":200,"thoughtsTokenCount":150}}"#,
+            "\n",
+            r#"{"model":"gemini-2.5-pro","usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":300,"candidatesTokenCount":100}}"#,
+            "\n",
+            r#"{"type":"user_message","text":"turn 2"}"#,
+            "\n",
+            r#"{"model":"claude-sonnet-4","usage":{"input_tokens":400,"cache_read_input_tokens":1600,"cache_creation_input_tokens":250,"output_tokens":300},"context_window":{"used_tokens":2000,"max_tokens":200000}}"#,
+            "\n"
         );
 
         let mut cursor = Cursor::new(sample.as_bytes());
@@ -1341,12 +1408,18 @@ mod tests {
     #[test]
     fn transcript_parser_handles_real_agy_1_5_29_top_level_planner_response_format() {
         let sample = concat!(
-            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T08:24:55Z","content":"hi"}"#, "\n",
-            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":9232,"cache_read_tokens":0,"output_tokens":755,"content":"hello"}"#, "\n",
-            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"list"}"#, "\n",
-            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":46644,"cache_read_tokens":0,"output_tokens":415}"#, "\n",
-            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"OK"}"#, "\n",
-            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":2485,"cache_read_tokens":44595,"output_tokens":188}"#, "\n"
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T08:24:55Z","content":"hi"}"#,
+            "\n",
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":9232,"cache_read_tokens":0,"output_tokens":755,"content":"hello"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"list"}"#,
+            "\n",
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":46644,"cache_read_tokens":0,"output_tokens":415}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"OK"}"#,
+            "\n",
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":2485,"cache_read_tokens":44595,"output_tokens":188}"#,
+            "\n"
         );
 
         let mut cursor = Cursor::new(sample.as_bytes());
@@ -1369,7 +1442,10 @@ mod tests {
         assert_eq!(sess.turns[0].step_count, Some(1));
         assert_eq!(sess.turns[0].uncached_input_tokens, Some(9232));
         assert_eq!(sess.turns[1].turn_index, Some(2));
-        assert_eq!(sess.turns[1].model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(
+            sess.turns[1].model.as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
         assert_eq!(sess.turns[1].step_count, Some(2));
         assert_eq!(sess.turns[1].cache_read_tokens, Some(44595));
         assert_eq!(sess.uncached_input_tokens, Some(9232 + 46644 + 2485));
@@ -1402,16 +1478,23 @@ mod tests {
         .unwrap();
 
         let store = TranscriptUsageStore::new();
-        let s1 = store.get_session_usage(&dir, "sess-cache").expect("first read");
+        let s1 = store
+            .get_session_usage(&dir, "sess-cache")
+            .expect("first read");
         assert_eq!(s1.session_usage.output_tokens, Some(50));
 
         // Second call hits cache with identical result.
-        let s2 = store.get_session_usage(&dir, "sess-cache").expect("cached read");
+        let s2 = store
+            .get_session_usage(&dir, "sess-cache")
+            .expect("cached read");
         assert_eq!(s1, s2);
 
         // Appending a second line changes file_size -> invalidates cache cleanly.
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
         writeln!(
             f,
             "{{\"model\":\"gemini-2.5-pro\",\"usage\":{{\"input_tokens\":200,\"output_tokens\":75}}}}"
@@ -1419,7 +1502,9 @@ mod tests {
         .unwrap();
         drop(f);
 
-        let s3 = store.get_session_usage(&dir, "sess-cache").expect("updated read");
+        let s3 = store
+            .get_session_usage(&dir, "sess-cache")
+            .expect("updated read");
         assert_eq!(s3.session_usage.output_tokens, Some(125));
         assert_eq!(s3.turn_usage.unwrap().step_count, Some(2));
 
@@ -1519,9 +1604,12 @@ mod tests {
     #[test]
     fn merge_context_window_enriches_official_cached_tokens_and_guards_compaction() {
         let sample = concat!(
-            r#"{"step_index":331,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}"#, "\n",
-            r#"{"step_index":333,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":429508,"cache_read_tokens":0,"output_tokens":150}"#, "\n",
-            r#"{"step_index":335,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":4793,"cache_read_tokens":429286,"output_tokens":370}"#, "\n"
+            r#"{"step_index":331,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}"#,
+            "\n",
+            r#"{"step_index":333,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":429508,"cache_read_tokens":0,"output_tokens":150}"#,
+            "\n",
+            r#"{"step_index":335,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":4793,"cache_read_tokens":429286,"output_tokens":370}"#,
+            "\n"
         );
         let mut cursor = Cursor::new(sample.as_bytes());
         let snap = parse_transcript_jsonl_reader(&mut cursor, "s-live").expect("parse");
@@ -1530,7 +1618,9 @@ mod tests {
 
         // Live ACP usage_update reports exact used=434449, size=1048576 without cached_tokens.
         let live_ctx = ContextWindowUsage::from_counts(Some(434_449), Some(1_048_576));
-        let merged = snap.merge_context_window(Some(live_ctx)).expect("merged ctx");
+        let merged = snap
+            .merge_context_window(Some(live_ctx))
+            .expect("merged ctx");
         assert_eq!(merged.used_tokens, Some(434_449));
         assert_eq!(merged.max_tokens, Some(1_048_576));
         assert_eq!(merged.cached_tokens, Some(429_286));

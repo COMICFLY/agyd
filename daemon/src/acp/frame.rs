@@ -276,7 +276,12 @@ mod tests {
         assert_eq!(first, LineReadOutcome::Line(b"{\"ok\":1}".to_vec()));
 
         let second = read_line_capped(&mut reader, 16).await.expect("second");
-        assert_eq!(second, LineReadOutcome::Oversized { discarded_bytes: 36 });
+        assert_eq!(
+            second,
+            LineReadOutcome::Oversized {
+                discarded_bytes: 36
+            }
+        );
 
         let third = read_line_capped(&mut reader, 16).await.expect("third");
         assert_eq!(third, LineReadOutcome::Line(b"{\"ok\":2}".to_vec()));
@@ -300,7 +305,9 @@ mod tests {
         );
         assert_eq!(
             read_line_capped(&mut reader, 8).await.unwrap(),
-            LineReadOutcome::Oversized { discarded_bytes: 10 }
+            LineReadOutcome::Oversized {
+                discarded_bytes: 10
+            }
         );
         assert_eq!(
             read_line_capped(&mut reader, 8).await.unwrap(),

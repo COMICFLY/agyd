@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         match cli.command {
             Command::Serve(args) => {
-                let cfg = ServeConfig::resolve(file_cfg, args);
+                let cfg = ServeConfig::resolve(file_cfg, *args);
                 let _pid_lock = PidLock::acquire(&cfg.pid_file)?;
                 escape_app_cgroup();
                 apply_oom_score_adj(DEFAULT_OOM_SCORE_ADJ);
@@ -141,7 +141,8 @@ fn detach_from_terminal() -> Result<()> {
             std::process::exit(0);
         }
         if libc::setsid() < 0 {
-            return Err(std::io::Error::last_os_error()).context("setsid() failed during daemonize");
+            return Err(std::io::Error::last_os_error())
+                .context("setsid() failed during daemonize");
         }
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
         if devnull >= 0 {
@@ -256,8 +257,10 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
             .parse()
             .context("invalid bearer header")?,
     );
-    req.headers_mut()
-        .insert("Origin", "http://127.0.0.1".parse().context("invalid origin")?);
+    req.headers_mut().insert(
+        "Origin",
+        "http://127.0.0.1".parse().context("invalid origin")?,
+    );
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(req)
         .await

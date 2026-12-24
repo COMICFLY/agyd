@@ -114,7 +114,9 @@ pub fn redact_json_value(val: &mut Value) {
         }
         Value::Object(map) => {
             let is_notification_obj = map.contains_key("package")
-                && (map.contains_key("title") || map.contains_key("text") || map.contains_key("sub_text"));
+                && (map.contains_key("title")
+                    || map.contains_key("text")
+                    || map.contains_key("sub_text"));
 
             for (key, value) in map.iter_mut() {
                 let lower = key.to_ascii_lowercase();
@@ -165,9 +167,7 @@ pub fn redact_json_value(val: &mut Value) {
                     *value = Value::String("[REDACTED_BASE64_IMAGE]".to_string());
                     continue;
                 }
-                if is_notification_obj
-                    && matches!(lower.as_str(), "title" | "text" | "sub_text")
-                {
+                if is_notification_obj && matches!(lower.as_str(), "title" | "text" | "sub_text") {
                     *value = Value::String("[REDACTED_NOTIFICATION]".to_string());
                     continue;
                 }
@@ -317,7 +317,8 @@ fn redact_kv_secret(input: &str, key_eq: &str, replacement: &str) -> String {
         let val_len = after
             .bytes()
             .take_while(|b| {
-                !b.is_ascii_whitespace() && !matches!(*b, b'&' | b'"' | b'\'' | b',' | b'}' | b')' | b';')
+                !b.is_ascii_whitespace()
+                    && !matches!(*b, b'&' | b'"' | b'\'' | b',' | b'}' | b')' | b';')
             })
             .count();
         if val_len > 0 {
@@ -472,13 +473,15 @@ mod tests {
 
         let fake_b64 = "AbCdEf0123456789+/".repeat(12);
         let raw_logs = vec![
-            format!("Authorization: Bearer secret_token_value_1234567890"),
-            format!("callback?code=4/0AeaYSHAbCdEfGhIjKlMnOpQrStUvWxYz&state=1"),
-            format!("oauth ya29.a0AfB_byC1234567890abcdef and GEMINI_API_KEY=AIzaSyD1234567890abcdefghijk"),
+            "Authorization: Bearer secret_token_value_1234567890".to_string(),
+            "callback?code=4/0AeaYSHAbCdEfGhIjKlMnOpQrStUvWxYz&state=1".to_string(),
+            "oauth ya29.a0AfB_byC1234567890abcdef and GEMINI_API_KEY=AIzaSyD1234567890abcdefghijk"
+                .to_string(),
             format!("img=data:image/jpeg;base64,{fake_b64}"),
             format!("raw_blob={fake_b64}"),
             "user logged in as dev.tester+1@example.com".to_string(),
-            "    android.title=String (Bank OTP)\n    android.text=String (Your code is 884210)".to_string(),
+            "    android.title=String (Bank OTP)\n    android.text=String (Your code is 884210)"
+                .to_string(),
         ];
 
         let bundle = build_diagnostics_bundle(

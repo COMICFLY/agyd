@@ -92,7 +92,7 @@ class DaemonWsClient(
                     put("type", "client_hello")
                     put("daemon_protocol_version", EXPECTED_DAEMON_PROTOCOL_VERSION)
                     put("client_name", "agyd-android-probe")
-                    put("client_version", "0.1.0")
+                    put("client_version", io.github.comicfly.agyd.BuildConfig.VERSION_NAME)
                 }.toString()
                 webSocket.send(hello)
             }
@@ -144,7 +144,7 @@ class DaemonWsClient(
                     put("type", "client_hello")
                     put("daemon_protocol_version", EXPECTED_DAEMON_PROTOCOL_VERSION)
                     put("client_name", "agyd-android")
-                    put("client_version", "0.1.0")
+                    put("client_version", io.github.comicfly.agyd.BuildConfig.VERSION_NAME)
                     if (seq > 0L) put("last_seen_seq", seq)
                 }.toString()
                 webSocket.send(hello)

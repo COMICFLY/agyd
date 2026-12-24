@@ -65,6 +65,7 @@ enum class AppDestination {
     CHAT,
     SETTINGS,
     UPDATES,
+    ABOUT,
     EXTENSIONS,
     REMOTE_WEB
 }

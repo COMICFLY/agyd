@@ -78,7 +78,6 @@ fun SettingsScreen(
     var showAccountDialog by remember { mutableStateOf(false) }
     var showRemoteAccountDialog by remember { mutableStateOf(false) }
     var showProxyDialog by remember { mutableStateOf(false) }
-    var showAboutDialog by remember { mutableStateOf(false) }
     var showFullSuWarningDialog by remember { mutableStateOf(false) }
 
     val riskOptions = listOf(
@@ -303,8 +302,8 @@ fun SettingsScreen(
                         )
                         ArrowPreference(
                             title = "关于 agyd",
-                            summary = "v${BuildConfig.VERSION_NAME} · 非官方客户端",
-                            onClick = { showAboutDialog = true }
+                            summary = "v${BuildConfig.VERSION_NAME} · 软件介绍与开源仓库",
+                            onClick = { onIntent(AgydIntent.Navigate(AppDestination.ABOUT)) }
                         )
                     }
                 }
@@ -392,10 +391,6 @@ fun SettingsScreen(
             },
             onDismiss = { showProxyDialog = false }
         )
-    }
-
-    if (showAboutDialog) {
-        AboutDialog(onDismiss = { showAboutDialog = false })
     }
 
     if (showFullSuWarningDialog) {
@@ -576,26 +571,6 @@ private fun ProxyEditDialog(
                     modifier = Modifier.weight(1f)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun AboutDialog(onDismiss: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss) {
-        AgydDialogCard {
-            Text(text = stringResource(R.string.about_dialog_title), fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Text(
-                text = stringResource(R.string.about_dialog_body, BuildConfig.VERSION_NAME),
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-            )
-            AgydPrimaryButton(
-                text = stringResource(R.string.common_close),
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth()
-            )
         }
     }
 }

@@ -39,6 +39,7 @@ import io.github.comicfly.agyd.state.AgydIntent
 import io.github.comicfly.agyd.state.AgydViewModel
 import io.github.comicfly.agyd.state.AppDestination
 import io.github.comicfly.agyd.ui.glass.GlassTierResolver
+import io.github.comicfly.agyd.ui.screens.AboutScreen
 import io.github.comicfly.agyd.ui.screens.ChatScreen
 import io.github.comicfly.agyd.ui.screens.ExtensionsScreen
 import io.github.comicfly.agyd.ui.screens.OnboardingScreen
@@ -96,10 +97,13 @@ class MainActivity : ComponentActivity() {
             BackHandler(
                 enabled = state.destination == AppDestination.SETTINGS ||
                     state.destination == AppDestination.UPDATES ||
+                    state.destination == AppDestination.ABOUT ||
                     state.destination == AppDestination.EXTENSIONS ||
                     (state.destination == AppDestination.ONBOARDING && prefs.onboardingCompleted)
             ) {
-                val target = if (state.destination == AppDestination.UPDATES) {
+                val target = if (state.destination == AppDestination.UPDATES ||
+                    state.destination == AppDestination.ABOUT
+                ) {
                     AppDestination.SETTINGS
                 } else {
                     AppDestination.CHAT
@@ -122,6 +126,7 @@ class MainActivity : ComponentActivity() {
                         when {
                             targetState == AppDestination.SETTINGS ||
                                 targetState == AppDestination.UPDATES ||
+                                targetState == AppDestination.ABOUT ||
                                 targetState == AppDestination.EXTENSIONS ||
                                 targetState == AppDestination.REMOTE_WEB -> {
                                 (slideInHorizontally(slideSpring) { (it * 0.30f).toInt() } +
@@ -131,9 +136,11 @@ class MainActivity : ComponentActivity() {
                                         scaleOut(tween(240), targetScale = 0.97f) +
                                         fadeOut(tween(180)))
                             }
-                            (initialState == AppDestination.UPDATES && targetState == AppDestination.SETTINGS) ||
+                            ((initialState == AppDestination.UPDATES || initialState == AppDestination.ABOUT) &&
+                                targetState == AppDestination.SETTINGS) ||
                                 ((initialState == AppDestination.SETTINGS ||
                                     initialState == AppDestination.UPDATES ||
+                                    initialState == AppDestination.ABOUT ||
                                     initialState == AppDestination.EXTENSIONS ||
                                     initialState == AppDestination.REMOTE_WEB) &&
                                     targetState == AppDestination.CHAT) -> {
@@ -177,6 +184,11 @@ class MainActivity : ComponentActivity() {
                             onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded
                         )
                         AppDestination.UPDATES -> UpdatesScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
+                        AppDestination.ABOUT -> AboutScreen(
                             state = state,
                             glassPolicy = glassPolicy,
                             onIntent = vm::dispatch

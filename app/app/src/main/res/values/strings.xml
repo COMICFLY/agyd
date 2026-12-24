@@ -113,8 +113,6 @@
     <string name="settings_proxy_dialog_title">Network Proxy</string>
     <string name="settings_extra_path_dialog_title">Extra PATH</string>
     <string name="settings_blacklist_dialog_title">Custom Protected Apps (comma-separated)</string>
-    <string name="about_dialog_title">About agyd</string>
-    <string name="about_dialog_body">agyd v%1$s (GPL-3.0-only)\n\nDisclaimer: agyd is an unofficial third-party Root-only client and is not affiliated with, endorsed by, or sponsored by Google LLC or Antigravity.\n\nOpen-Source Credits:\n• compose-miuix-ui/miuix (Apache-2.0)\n• Kyant0/AndroidLiquidGlass (Apache-2.0)\n• topjohnwu/libsu (Apache-2.0)\n• Coil 3, OkHttp, AndroidX &amp; Jetpack Compose (Apache-2.0)</string>
 
     <!-- Overlay -->
     <string name="overlay_notif_title">agyd Running</string>

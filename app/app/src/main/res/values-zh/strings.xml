@@ -113,8 +113,6 @@
     <string name="settings_proxy_dialog_title">网络代理</string>
     <string name="settings_extra_path_dialog_title">附加 PATH</string>
     <string name="settings_blacklist_dialog_title">自定义敏感应用包名（逗号或换行分隔）</string>
-    <string name="about_dialog_title">关于 agyd</string>
-    <string name="about_dialog_body">agyd v%1$s（GPL-3.0-only）\n\n非官方声明：agyd 为独立第三方仅限已 Root 客户端，与 Google 及 Antigravity 官方无任何关联、背书或赞助关系。\n\n开源致谢：\n• compose-miuix-ui/miuix（Apache-2.0）\n• Kyant0/AndroidLiquidGlass（Apache-2.0）\n• topjohnwu/libsu（Apache-2.0）\n• Coil 3、OkHttp、AndroidX 与 Jetpack Compose（Apache-2.0）</string>
 
     <!-- 跨应用悬浮胶囊 -->
     <string name="overlay_notif_title">agyd 运行中</string>

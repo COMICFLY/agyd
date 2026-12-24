@@ -21,7 +21,8 @@
 
 - **仅限已 Root 设备（Root-Only）**：支持 Magisk、KernelSU、APatch 等标准 Root 管理器；**不提供且不接受**免 Root、PRoot 容器或 Shizuku 兼容层。
 - **架构与系统**：仅支持 `arm64-v8a`，Android 12+（`minSdk 31` / `targetSdk 36`）。
-- **官方 CLI 依赖**：要求用户自行安装未修改的官方 `agy` **1.5.25 及以上版本**（引导从官方 `google-antigravity/antigravity-cli` Releases 拉取并校验官方 SHA-256，或指向本机已有路径如 Termux 副本）。本仓库**严禁打包、镜像或分发**闭源 `agy` 二进制。
+- **官方 CLI 依赖**：要求用户自行安装未修改的官方 `agy` **1.5.25 及以上版本**（引导从官方发布清单拉取 Android `arm64` 构建并强制校验官方哈希，或指向本机已有路径）。本仓库**严禁打包、镜像或分发**闭源 `agy` 二进制。
+- **本地与远程双模式**：除本机独立运行 `agy` 外，亦支持在统一界面内原生切换并连接桌面端 Antigravity 远程控制会话。
 
 ---
 

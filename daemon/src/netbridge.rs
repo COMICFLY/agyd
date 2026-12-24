@@ -110,7 +110,9 @@ async fn handle_client(mut client: TcpStream) -> Result<()> {
     {
         Ok(Ok(s)) => s,
         _ => {
-            client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await?;
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await?;
             return Ok(());
         }
     };
@@ -138,7 +140,10 @@ mod tests {
         );
         assert_eq!(parse_connect_target("GET / HTTP/1.1\r\n\r\n"), None);
         assert_eq!(parse_connect_target("CONNECT :443 HTTP/1.1\r\n\r\n"), None);
-        assert_eq!(parse_connect_target("CONNECT host:notaport HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(
+            parse_connect_target("CONNECT host:notaport HTTP/1.1\r\n\r\n"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -147,13 +152,17 @@ mod tests {
         let port = start(rx).await.expect("start bridge");
 
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(b"CONNECT 127.0.0.1:80 HTTP/1.1\r\n\r\n").await.unwrap();
+        s.write_all(b"CONNECT 127.0.0.1:80 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = vec![0u8; 64];
         let n = s.read(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 403"));
 
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s2.write_all(b"GET http://example.com/ HTTP/1.1\r\n\r\n").await.unwrap();
+        s2.write_all(b"GET http://example.com/ HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         let n2 = s2.read(&mut resp).await.unwrap();
         assert!(String::from_utf8_lossy(&resp[..n2]).starts_with("HTTP/1.1 405"));
     }

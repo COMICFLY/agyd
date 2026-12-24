@@ -761,7 +761,10 @@ impl AppWsHub {
         let source_owned = source.to_string();
         self.publish(|seq| {
             let mut obj = serde_json::Map::new();
-            obj.insert("type".to_string(), Value::String("usage_update".to_string()));
+            obj.insert(
+                "type".to_string(),
+                Value::String("usage_update".to_string()),
+            );
             obj.insert("seq".to_string(), Value::from(seq));
             obj.insert("timestamp_ms".to_string(), Value::from(unix_now_ms()));
             if let Some(sid) = session_id {
@@ -928,36 +931,37 @@ async fn handle_ws_client(
     let allowed_origins = hub.allowed_origins.clone();
     let allow_missing_origin = hub.allow_missing_origin;
 
-    let callback = move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
-        let auth_header = req
-            .headers()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok());
-        if !verify_bearer_header(auth_header, &expected_token) {
-            tracing::warn!(peer = %peer, "rejecting WS handshake: invalid Bearer token");
-            let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .body(Some("unauthorized".to_string()))
-                .expect("valid 401 response");
-            return Err(err_resp);
-        }
+    let callback =
+        move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
+            let auth_header = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            if !verify_bearer_header(auth_header, &expected_token) {
+                tracing::warn!(peer = %peer, "rejecting WS handshake: invalid Bearer token");
+                let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Some("unauthorized".to_string()))
+                    .expect("valid 401 response");
+                return Err(err_resp);
+            }
 
-        let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok());
-        if !verify_origin(origin_header, &allowed_origins, allow_missing_origin) {
-            tracing::warn!(
-                peer = %peer,
-                origin = ?origin_header,
-                "rejecting WS handshake: disallowed Origin"
-            );
-            let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Some("forbidden origin".to_string()))
-                .expect("valid 403 response");
-            return Err(err_resp);
-        }
+            let origin_header = req.headers().get("origin").and_then(|v| v.to_str().ok());
+            if !verify_origin(origin_header, &allowed_origins, allow_missing_origin) {
+                tracing::warn!(
+                    peer = %peer,
+                    origin = ?origin_header,
+                    "rejecting WS handshake: disallowed Origin"
+                );
+                let err_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Some("forbidden origin".to_string()))
+                    .expect("valid 403 response");
+                return Err(err_resp);
+            }
 
-        Ok(resp)
-    };
+            Ok(resp)
+        };
 
     let ws_stream = tokio_tungstenite::accept_hdr_async(tcp_stream, callback)
         .await
@@ -1257,7 +1261,10 @@ mod tests {
 
         let auth = format!("Bearer {token}");
         assert!(verify_bearer_header(Some(&auth), &token));
-        assert!(!verify_bearer_header(Some(&format!("Basic {token}")), &token));
+        assert!(!verify_bearer_header(
+            Some(&format!("Basic {token}")),
+            &token
+        ));
         assert!(!verify_bearer_header(Some("Bearer wrong"), &token));
         assert!(!verify_bearer_header(None, &token));
     }
@@ -1285,7 +1292,10 @@ mod tests {
         // Client last saw seq 3 -> no gap, receives 4 and 5
         let ok_slice = ring.replay_after(3, 10);
         assert!(!ok_slice.gap_detected);
-        assert_eq!(ok_slice.events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4, 5]);
+        assert_eq!(
+            ok_slice.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
 
         // Client last saw seq 1 -> seq 2 was evicted -> gap_detected = true, still delivers 3, 4, 5
         let gap_slice = ring.replay_after(1, 10);

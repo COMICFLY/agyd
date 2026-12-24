@@ -51,12 +51,14 @@ impl McpSockServer {
         use tokio::net::UnixListener;
 
         if let Some(parent) = self.sock_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create socket parent dir {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create socket parent dir {}", parent.display())
+            })?;
             if let Some(grandparent) = parent.parent()
                 && grandparent == Path::new("/data/local/tmp/agyd")
             {
-                let _ = std::fs::set_permissions(grandparent, std::fs::Permissions::from_mode(0o711));
+                let _ =
+                    std::fs::set_permissions(grandparent, std::fs::Permissions::from_mode(0o711));
             }
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o711))
                 .with_context(|| format!("failed to chmod 0711 on {}", parent.display()))?;

@@ -111,8 +111,11 @@ impl CliExecutor {
                     exit_code: None,
                     timed_out: true,
                     stdout: Vec::new(),
-                    stderr: format!("command `{program}` timed out after {} ms", timeout.as_millis())
-                        .into_bytes(),
+                    stderr: format!(
+                        "command `{program}` timed out after {} ms",
+                        timeout.as_millis()
+                    )
+                    .into_bytes(),
                 })
             }
         }
@@ -167,7 +170,9 @@ impl Executor for CliExecutor {
                 .run_cmd("screencap", &args, None, DEFAULT_CMD_TIMEOUT)
                 .await?;
             if out.timed_out {
-                return Err(ExecutorError::Timeout(DEFAULT_CMD_TIMEOUT.as_millis() as u64));
+                return Err(ExecutorError::Timeout(
+                    DEFAULT_CMD_TIMEOUT.as_millis() as u64
+                ));
             }
             if out.exit_code != Some(0) || out.stdout.is_empty() {
                 let err_txt = String::from_utf8_lossy(&out.stderr);
@@ -210,12 +215,18 @@ impl Executor for CliExecutor {
                     .run_cmd("uiautomator", &tty_args, None, DEFAULT_CMD_TIMEOUT)
                     .await?;
                 if out.timed_out {
-                    return Err(ExecutorError::Timeout(DEFAULT_CMD_TIMEOUT.as_millis() as u64));
+                    return Err(ExecutorError::Timeout(
+                        DEFAULT_CMD_TIMEOUT.as_millis() as u64
+                    ));
                 }
                 let tty_stdout = String::from_utf8_lossy(&out.stdout);
                 if tty_stdout.contains("<hierarchy") {
-                    return parse_and_prune_ui_xml(&tty_stdout, max_nodes, params.include_invisible)
-                        .map_err(|e| ExecutorError::Failed(format!("ui_tree parse failed: {e}")));
+                    return parse_and_prune_ui_xml(
+                        &tty_stdout,
+                        max_nodes,
+                        params.include_invisible,
+                    )
+                    .map_err(|e| ExecutorError::Failed(format!("ui_tree parse failed: {e}")));
                 }
             }
 
@@ -228,10 +239,7 @@ impl Executor for CliExecutor {
                 ))
             })?;
             let dump_path = self.next_spill_path("ui_tree");
-            let file_args = vec![
-                "dump".to_string(),
-                dump_path.to_string_lossy().into_owned(),
-            ];
+            let file_args = vec!["dump".to_string(), dump_path.to_string_lossy().into_owned()];
             let file_out = self
                 .run_cmd("uiautomator", &file_args, None, DEFAULT_CMD_TIMEOUT)
                 .await?;
@@ -239,7 +247,9 @@ impl Executor for CliExecutor {
             let _ = std::fs::remove_file(&dump_path);
 
             if file_out.timed_out {
-                return Err(ExecutorError::Timeout(DEFAULT_CMD_TIMEOUT.as_millis() as u64));
+                return Err(ExecutorError::Timeout(
+                    DEFAULT_CMD_TIMEOUT.as_millis() as u64
+                ));
             }
             let xml_content = xml_res.map_err(|e| {
                 let stderr = String::from_utf8_lossy(&file_out.stderr);
@@ -426,7 +436,11 @@ impl Executor for CliExecutor {
             }
 
             // Optional fallback: temporarily switch to a configured Unicode-capable IME (e.g. ADBKeyboard).
-            if let Some(fallback_ime) = params.fallback_ime.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(fallback_ime) = params
+                .fallback_ime
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 let prev_ime = self
                     .run_cmd(
                         "settings",
@@ -564,37 +578,9 @@ impl Executor for CliExecutor {
                     activity,
                 } => {
                     validate_package_name(&package_name)?;
-                    let out = if let Some(act) = activity.as_deref().filter(|s| !s.trim().is_empty()) {
-                        let component = format!("{package_name}/{act}");
-                        self.run_cmd(
-                            "am",
-                            &["start".to_string(), "-n".to_string(), component],
-                            None,
-                            Duration::from_secs(10),
-                        )
-                        .await?
-                    } else {
-                        // Resolve launcher component via `cmd package resolve-activity --brief` then `am start -n`.
-                        let resolved = self
-                            .run_cmd(
-                                "cmd",
-                                &[
-                                    "package".to_string(),
-                                    "resolve-activity".to_string(),
-                                    "--brief".to_string(),
-                                    package_name.clone(),
-                                ],
-                                None,
-                                Duration::from_secs(5),
-                            )
-                            .await?;
-                        let comp = String::from_utf8_lossy(&resolved.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| line.contains('/'))
-                            .map(ToOwned::to_owned);
-
-                        if let Some(component) = comp {
+                    let out =
+                        if let Some(act) = activity.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let component = format!("{package_name}/{act}");
                             self.run_cmd(
                                 "am",
                                 &["start".to_string(), "-n".to_string(), component],
@@ -603,21 +589,50 @@ impl Executor for CliExecutor {
                             )
                             .await?
                         } else {
-                            self.run_cmd(
-                                "monkey",
-                                &[
-                                    "-p".to_string(),
-                                    package_name.clone(),
-                                    "-c".to_string(),
-                                    "android.intent.category.LAUNCHER".to_string(),
-                                    "1".to_string(),
-                                ],
-                                None,
-                                Duration::from_secs(10),
-                            )
-                            .await?
-                        }
-                    };
+                            // Resolve launcher component via `cmd package resolve-activity --brief` then `am start -n`.
+                            let resolved = self
+                                .run_cmd(
+                                    "cmd",
+                                    &[
+                                        "package".to_string(),
+                                        "resolve-activity".to_string(),
+                                        "--brief".to_string(),
+                                        package_name.clone(),
+                                    ],
+                                    None,
+                                    Duration::from_secs(5),
+                                )
+                                .await?;
+                            let comp = String::from_utf8_lossy(&resolved.stdout)
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| line.contains('/'))
+                                .map(ToOwned::to_owned);
+
+                            if let Some(component) = comp {
+                                self.run_cmd(
+                                    "am",
+                                    &["start".to_string(), "-n".to_string(), component],
+                                    None,
+                                    Duration::from_secs(10),
+                                )
+                                .await?
+                            } else {
+                                self.run_cmd(
+                                    "monkey",
+                                    &[
+                                        "-p".to_string(),
+                                        package_name.clone(),
+                                        "-c".to_string(),
+                                        "android.intent.category.LAUNCHER".to_string(),
+                                        "1".to_string(),
+                                    ],
+                                    None,
+                                    Duration::from_secs(10),
+                                )
+                                .await?
+                            }
+                        };
 
                     if out.timed_out || out.exit_code != Some(0) {
                         return Err(ExecutorError::Failed(format!(
@@ -761,16 +776,14 @@ impl Executor for CliExecutor {
                 .run_cmd(&params.program, &params.args, cwd, timeout)
                 .await?;
 
-            let (stdout, stdout_truncated, stdout_spill_path) = truncate_or_spill_output(
-                &out.stdout,
-                ROOT_SHELL_INLINE_LIMIT,
-                || self.next_spill_path("stdout"),
-            )?;
-            let (stderr, stderr_truncated, stderr_spill_path) = truncate_or_spill_output(
-                &out.stderr,
-                ROOT_SHELL_INLINE_LIMIT,
-                || self.next_spill_path("stderr"),
-            )?;
+            let (stdout, stdout_truncated, stdout_spill_path) =
+                truncate_or_spill_output(&out.stdout, ROOT_SHELL_INLINE_LIMIT, || {
+                    self.next_spill_path("stdout")
+                })?;
+            let (stderr, stderr_truncated, stderr_spill_path) =
+                truncate_or_spill_output(&out.stderr, ROOT_SHELL_INLINE_LIMIT, || {
+                    self.next_spill_path("stderr")
+                })?;
 
             Ok(RootShellOutput {
                 exit_code: out.exit_code,
@@ -1231,7 +1244,10 @@ where
     }
 
     let mut f = opts.open(&path).map_err(|e| {
-        ExecutorError::Failed(format!("failed to create spill file {}: {e}", path.display()))
+        ExecutorError::Failed(format!(
+            "failed to create spill file {}: {e}",
+            path.display()
+        ))
     })?;
     f.write_all(bytes)
         .and_then(|()| f.sync_all())
@@ -1347,10 +1363,8 @@ UI hierchary dumped to: /dev/tty
         let payload = vec![b'A'; ROOT_SHELL_INLINE_LIMIT + 4096];
 
         let (inline, truncated, spill_path) =
-            truncate_or_spill_output(&payload, ROOT_SHELL_INLINE_LIMIT, || {
-                dir.join("stdout.log")
-            })
-            .expect("spill output");
+            truncate_or_spill_output(&payload, ROOT_SHELL_INLINE_LIMIT, || dir.join("stdout.log"))
+                .expect("spill output");
 
         assert!(truncated);
         assert_eq!(inline.len(), ROOT_SHELL_INLINE_LIMIT);
@@ -1387,8 +1401,7 @@ UI hierchary dumped to: /dev/tty
             Some("com.alipay.mobile.quinox.LauncherActivity")
         );
 
-        let fallback_only =
-            "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{abc u0 com.android.settings/.Settings t12}\n";
+        let fallback_only = "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{abc u0 com.android.settings/.Settings t12}\n";
         let focus2 = parse_current_focus(fallback_only);
         assert_eq!(focus2.package.as_deref(), Some("com.android.settings"));
         assert_eq!(focus2.activity.as_deref(), Some(".Settings"));
@@ -1402,7 +1415,10 @@ UI hierchary dumped to: /dev/tty
         });
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
             .expect("encode test png");
 
         let out = encode_screencap_png_to_jpeg(&png_bytes, 1000, 70).expect("convert to jpeg");

@@ -37,7 +37,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the resident UID 0 daemon hosting `agy acp --stdio`, UDS MCP server, and loopback WS.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Run the stdio MCP bridge forwarding requests to `mcp.sock` (default `/data/local/tmp/agyd/run/mcp.sock`).
     Mcp(McpArgs),
     /// Optionally attach an interactive stdio pipe / status query to the running daemon.
@@ -133,7 +133,11 @@ pub struct ServeArgs {
     pub app_gid: Option<u32>,
 
     /// Allowed WebSocket `Origin` values (repeatable).
-    #[arg(long = "allowed-origin", env = "AGYD_ALLOWED_ORIGINS", value_delimiter = ',')]
+    #[arg(
+        long = "allowed-origin",
+        env = "AGYD_ALLOWED_ORIGINS",
+        value_delimiter = ','
+    )]
     pub allowed_origins: Option<Vec<String>>,
 }
 
@@ -147,11 +151,19 @@ pub struct McpArgs {
 #[derive(Debug, Args)]
 pub struct McpConfigArgs {
     /// Home directory used to locate `~/.gemini/config/mcp_config.json`.
-    #[arg(long, env = "AGYD_HOME_DIR", default_value = "/data/local/tmp/agyd/home")]
+    #[arg(
+        long,
+        env = "AGYD_HOME_DIR",
+        default_value = "/data/local/tmp/agyd/home"
+    )]
     pub home_dir: PathBuf,
 
     /// Workspace directory used to locate `<work_dir>/.agents/mcp_config.json`.
-    #[arg(long, env = "AGYD_WORK_DIR", default_value = "/data/local/tmp/agyd/workspace")]
+    #[arg(
+        long,
+        env = "AGYD_WORK_DIR",
+        default_value = "/data/local/tmp/agyd/workspace"
+    )]
     pub work_dir: PathBuf,
 
     /// Path to the `agyd` executable invoked by `agy` as the MCP stdio server.

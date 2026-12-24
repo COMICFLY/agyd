@@ -510,9 +510,9 @@ pub async fn dispatch_tool_call(
         "read_notifications" => {
             let p: ReadNotificationsParams = serde_json::from_value(args)
                 .map_err(|e| ExecutorError::InvalidParams(e.to_string()))?;
-            Ok(ExecutionOutput::Control(ControlResponse::ReadNotifications(
-                executor.read_notifications(p).await?,
-            )))
+            Ok(ExecutionOutput::Control(
+                ControlResponse::ReadNotifications(executor.read_notifications(p).await?),
+            ))
         }
         "root_shell" => {
             let p: RootShellParams = serde_json::from_value(args)

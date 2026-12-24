@@ -259,8 +259,14 @@ pub fn build_sanitized_env(cfg: &ServeConfig) -> Vec<(String, String)> {
         .unwrap_or_else(|| "/system/bin/sh".to_string());
 
     let mut env = vec![
-        ("HOME".to_string(), cfg.home_dir.to_string_lossy().into_owned()),
-        ("TMPDIR".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()),
+        (
+            "HOME".to_string(),
+            cfg.home_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "TMPDIR".to_string(),
+            cfg.tmp_dir.to_string_lossy().into_owned(),
+        ),
         ("LANG".to_string(), "C.UTF-8".to_string()),
         ("PATH".to_string(), path_val),
         ("SHELL".to_string(), shell_val),
@@ -343,8 +349,8 @@ impl AgyProcess {
         }
 
         // Open optional wire log AFTER preparing tmp_dir so acp_wire.log stays 0o600 owned by root.
-        let wire_logger = WireLogger::open_if_enabled(cfg.enable_wire_log, &cfg.tmp_dir)?
-            .map(Arc::new);
+        let wire_logger =
+            WireLogger::open_if_enabled(cfg.enable_wire_log, &cfg.tmp_dir)?.map(Arc::new);
 
         let mut cmd = Command::new(&cfg.agy_bin);
         cmd.args(["acp", "--stdio"])
@@ -407,9 +413,18 @@ impl AgyProcess {
             .with_context(|| format!("failed to spawn {}", cfg.agy_bin.display()))?;
 
         let pid = child.id();
-        let stdin = child.stdin.take().context("missing piped stdin on agy child")?;
-        let stdout = child.stdout.take().context("missing piped stdout on agy child")?;
-        let stderr = child.stderr.take().context("missing piped stderr on agy child")?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("missing piped stdin on agy child")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("missing piped stdout on agy child")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("missing piped stderr on agy child")?;
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let (exit_tx, exit_rx) = watch::channel(false);
@@ -771,7 +786,9 @@ fn prepare_unprivileged_dir(dir: &Path, creds: DropCredentials, private_mode: bo
         }
 
         let is_shared_storage = is_shared_storage_path(dir);
-        let owned_by_root = std::fs::metadata(dir).map(|m| m.uid() == 0).unwrap_or(false);
+        let owned_by_root = std::fs::metadata(dir)
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false);
         if !is_shared_storage && (!existed || owned_by_root) {
             chown_dir_best_effort(dir, creds);
             let mode = if private_mode { 0o700 } else { 0o750 };
@@ -789,9 +806,7 @@ fn prepare_unprivileged_dir(dir: &Path, creds: DropCredentials, private_mode: bo
 
 pub fn is_shared_storage_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with("/sdcard")
-        || s.starts_with("/storage/emulated")
-        || s.starts_with("/mnt/user")
+    s.starts_with("/sdcard") || s.starts_with("/storage/emulated") || s.starts_with("/mnt/user")
 }
 
 #[cfg(unix)]
@@ -821,10 +836,34 @@ mod tests {
 
     #[test]
     fn path_isolation_rejects_equal_and_nested_dirs() {
-        assert!(validate_path_isolation(Path::new("/data/adb/agyd/tmp"), Path::new("/data/adb/agyd/work")).is_ok());
-        assert!(validate_path_isolation(Path::new("/data/adb/agyd/work"), Path::new("/data/adb/agyd/work")).is_err());
-        assert!(validate_path_isolation(Path::new("/data/adb/agyd/work/tmp"), Path::new("/data/adb/agyd/work")).is_err());
-        assert!(validate_path_isolation(Path::new("/data/adb/agyd"), Path::new("/data/adb/agyd/work")).is_err());
+        assert!(
+            validate_path_isolation(
+                Path::new("/data/adb/agyd/tmp"),
+                Path::new("/data/adb/agyd/work")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_path_isolation(
+                Path::new("/data/adb/agyd/work"),
+                Path::new("/data/adb/agyd/work")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_path_isolation(
+                Path::new("/data/adb/agyd/work/tmp"),
+                Path::new("/data/adb/agyd/work")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_path_isolation(
+                Path::new("/data/adb/agyd"),
+                Path::new("/data/adb/agyd/work")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -835,15 +874,28 @@ mod tests {
 
         let env = build_sanitized_env(&cfg);
         assert!(env.iter().all(|(k, _)| k != "LD_LIBRARY_PATH"));
-        assert!(env.iter().any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "NO_PROXY" && v == "127.0.0.1,localhost")
+        );
         assert!(env.iter().any(|(k, v)| k == "LANG" && v == "C.UTF-8"));
-        assert!(env.iter().any(|(k, v)| k == "PATH" && v == "/data/adb/agyd/bin:/system/bin:/system/xbin"));
-        assert!(env.iter().any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:7890"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "PATH" && v == "/data/adb/agyd/bin:/system/bin:/system/xbin")
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "HTTP_PROXY" && v == "http://127.0.0.1:7890")
+        );
         assert!(env.iter().all(|(k, _)| k != "GEMINI_API_KEY"));
 
         cfg.gemini_api_key = Some("AIzaSyTestKey123456".into());
         let env_with_key = build_sanitized_env(&cfg);
-        assert!(env_with_key.iter().any(|(k, v)| k == "GEMINI_API_KEY" && v == "AIzaSyTestKey123456"));
+        assert!(
+            env_with_key
+                .iter()
+                .any(|(k, v)| k == "GEMINI_API_KEY" && v == "AIzaSyTestKey123456")
+        );
     }
 
     #[test]
@@ -864,7 +916,11 @@ mod tests {
     #[test]
     fn shared_storage_detection_skips_chown_on_fuse_paths() {
         assert!(is_shared_storage_path(Path::new("/sdcard/agyd-workspace")));
-        assert!(is_shared_storage_path(Path::new("/storage/emulated/0/Work")));
-        assert!(!is_shared_storage_path(Path::new("/data/local/tmp/agyd/tmp")));
+        assert!(is_shared_storage_path(Path::new(
+            "/storage/emulated/0/Work"
+        )));
+        assert!(!is_shared_storage_path(Path::new(
+            "/data/local/tmp/agyd/tmp"
+        )));
     }
 }

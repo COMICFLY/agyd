@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">agyd</string>
+    <string name="overlay_channel_name">agyd Supervision Capsule</string>
+    <string name="overlay_channel_desc">Persistent emergency stop and fail-closed approval capsule for on-device agyd</string>
+
+    <!-- Common -->
+    <string name="common_cancel">Cancel</string>
+    <string name="common_save">Save</string>
+    <string name="common_apply">Apply</string>
+    <string name="common_close">Close</string>
+    <string name="common_understand">I Understand</string>
+    <string name="common_hide">Hide ▲</string>
+    <string name="common_show">Show ▼</string>
+    <string name="common_allow_once">Allow Once</string>
+    <string name="common_allow">Allow</string>
+    <string name="common_reject">Reject</string>
+    <string name="common_send">Send</string>
+    <string name="common_stop">Stop</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">agyd Setup</string>
+    <string name="onboarding_unofficial_title">Unofficial Root-Only Client</string>
+    <string name="onboarding_unofficial_desc">Not affiliated with Google LLC or Antigravity. Hosts unmodified official agy (>= 1.5.25) standalone on-device; model inference still connects to official cloud.</string>
+    <string name="onboarding_step1_title">1. Root &amp; Runtime Daemon</string>
+    <string name="onboarding_root_unchecked">Root status: Not checked yet</string>
+    <string name="onboarding_root_granted">Root granted (su -mm: %1$s)</string>
+    <string name="onboarding_root_missing">Root missing: %1$s</string>
+    <string name="onboarding_btn_check_root">Check Root</string>
+    <string name="onboarding_btn_deploy_agyd">Deploy agyd</string>
+    <string name="onboarding_step2_title">2. Official agy CLI (&gt;= 1.5.25)</string>
+    <string name="onboarding_agy_hint">Download latest unmodified official agy (arm64 musl) directly from google-antigravity/antigravity-cli Releases with SHA-256 verification into agyd\'s own managed directory (/data/local/tmp/agyd/bin/agy, no Termux required).</string>
+    <string name="onboarding_btn_download_latest_agy">Download Latest Official agy</string>
+    <string name="onboarding_btn_downloading_agy">Downloading…</string>
+    <string name="onboarding_btn_detect_agy">Check Installed</string>
+    <string name="onboarding_step3_title">3. Official Authentication</string>
+    <string name="onboarding_btn_official_login">Launch Official `agy acp --login` (Custom Tabs)</string>
+    <string name="onboarding_auth_code_label">Callback URL or Auth Code Backfill</string>
+    <string name="onboarding_btn_submit_code">Submit Callback / Code</string>
+    <string name="onboarding_api_key_mode_title">Use GEMINI_API_KEY Mode</string>
+    <string name="onboarding_api_key_mode_summary">Skips subscription quota polling (avoids official exit code 2)</string>
+    <string name="onboarding_step4_title">4. Screen Control Privacy &amp; Launch</string>
+    <string name="onboarding_privacy_accepted">Screen control privacy notice acknowledged.</string>
+    <string name="onboarding_privacy_pending">Review screen-capture &amp; official CLI telemetry notice before enabling screen control.</string>
+    <string name="onboarding_btn_privacy">Screen Privacy Notice</string>
+    <string name="onboarding_btn_start_connect">Start &amp; Connect</string>
+    <string name="onboarding_btn_enter_chat">Enter agyd Chat</string>
+    <string name="privacy_dialog_title">Screen Control Privacy Disclosure</string>
+    <string name="privacy_dialog_body">• Enabling screen control allows screen_capture images and ui_tree UI text from your screen to be sent to the cloud model provider through official agy.\n• High-risk packages (banking, payments, password managers, Magisk/KernelSU/APatch) always suspend for manual approval in agyd serve.\n• Official agy CLI may enable default interaction data collection under Google\'s terms; you can disable it inside official agy CLI settings. agyd itself collects zero telemetry.</string>
+
+    <!-- Chat -->
+    <string name="chat_empty_title">agyd Ready</string>
+    <string name="chat_empty_desc">Single Source of Truth: session list &amp; transcript come directly from local agy via agyd serve. Send a prompt below or open Settings to tune glass tier &amp; risk policy.</string>
+    <string name="chat_ctx_label">CTX %1$s</string>
+    <string name="chat_running">Running…</string>
+    <string name="chat_input_label">Message agy…</string>
+    <string name="chat_approval_title">Approval Required (%1$s) · %2$s</string>
+    <string name="chat_approval_package">Package: %1$s</string>
+    <string name="chat_approval_argv">Command: %1$s</string>
+    <string name="chat_drawer_title">Sessions (agy native)</string>
+    <string name="chat_drawer_new_session">+ New Session</string>
+    <string name="chat_drawer_empty">Sessions appear from agy session/list once connected.</string>
+    <string name="chat_drawer_setup">Runtime Setup &amp; Auth</string>
+    <string name="chat_workdir_title">Session Working Directory</string>
+    <string name="chat_workdir_desc">Must never overlap with TMPDIR. Shared storage like /sdcard/agyd-workspace is supported.</string>
+    <string name="chat_fullscreen_meta">Original: %1$s×%2$s · Scaled: %3$s×%4$s · Overlays: %5$d (tap to close)</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings &amp; Diagnostics</string>
+    <string name="settings_sec_runtime">Runtime &amp; Environment</string>
+    <string name="settings_drop_target_title">Privilege-Drop Target for agy</string>
+    <string name="settings_drop_shell">shell (UID 2000)</string>
+    <string name="settings_drop_termux">Termux Auto (%1$s)</string>
+    <string name="settings_extra_path_title">Extra PATH Prefix</string>
+    <string name="settings_extra_path_empty">None (/system/bin:/system/xbin only; LD_LIBRARY_PATH never forwarded)</string>
+    <string name="settings_proxy_title">Proxy Settings (HTTP / HTTPS / ALL)</string>
+    <string name="settings_proxy_direct">Direct (NO_PROXY=127.0.0.1,localhost always forced)</string>
+    <string name="settings_model_tier_title">Cached Model Tier</string>
+    <string name="settings_sec_risk">Fail-Closed Risk Control</string>
+    <string name="settings_tier1_title">Tier 1: Auto-Allow Read-Only Probes</string>
+    <string name="settings_tier1_summary">Applies only when foreground package is NOT on the high-risk blacklist</string>
+    <string name="settings_tier2_title">Tier 2: Interactive Actions</string>
+    <string name="settings_risk_ask">Ask Every Time (Recommended)</string>
+    <string name="settings_risk_auto">Auto Interactive (Blacklist Still Enforced)</string>
+    <string name="settings_tier3_title">Tier 3: Mandatory High-Risk Blacklist</string>
+    <string name="settings_tier3_summary">Banking, payments, password managers, Magisk/KernelSU/APatch &amp; destructive shell commands always suspend in agyd serve</string>
+    <string name="settings_custom_blacklist_title">Custom Blacklisted Packages</string>
+    <string name="settings_custom_blacklist_empty">0 custom packages</string>
+    <string name="settings_sec_visual">Miuix + Liquid Glass &amp; Power</string>
+    <string name="settings_glass_tier_title">Glass Rendering Tier</string>
+    <string name="settings_glass_tier_summary">Effective now: %1$s</string>
+    <string name="settings_glass_opt_auto">Auto</string>
+    <string name="settings_glass_opt_high">High (API 33+ AGSL)</string>
+    <string name="settings_glass_opt_medium">Medium (RenderEffect)</string>
+    <string name="settings_glass_opt_low">Low (No Blur)</string>
+    <string name="settings_power_save_title">Auto-Degrade in Power Save Mode</string>
+    <string name="settings_power_save_summary">Drops to LOW tier (zero real-time blur) while Battery Saver is active</string>
+    <string name="settings_topbar_blur_title">Top Bar Progressive Blur</string>
+    <string name="settings_topbar_blur_summary">Independent from foreground capsule refraction (never double-blurred)</string>
+    <string name="settings_refraction_title">Foreground Capsule Glass Refraction</string>
+    <string name="settings_refraction_summary">Applies AndroidLiquidGlass Backdrop on API 33+ HIGH tier only</string>
+    <string name="settings_live_notif_title">Live Focus Notification</string>
+    <string name="settings_live_notif_summary">Real-time thinking/tool status, emergency stop &amp; inline approval in HyperOS Focus / Live Updates</string>
+    <string name="settings_battery_title">Battery Optimization Whitelist</string>
+    <string name="settings_battery_summary">Grant unrestricted background execution (also check HyperOS background network)</string>
+    <string name="settings_sec_dev">Developer &amp; Diagnostics</string>
+    <string name="settings_wire_log_title">Temporary acp_wire.log Capture</string>
+    <string name="settings_wire_log_summary">OFF by default. Writes raw JSON-RPC to TMPDIR with mode 0600 — redact before sharing</string>
+    <string name="settings_export_diag_title">Export Redacted Diagnostics Bundle</string>
+    <string name="settings_export_diag_summary">Strips base64 images, Bearer tokens, OAuth codes, API keys, notifications &amp; emails</string>
+    <string name="settings_about_title">About agyd &amp; Third-Party Notices</string>
+    <string name="settings_about_summary">v%1$s · GPL-3.0-only · Unofficial client</string>
+    <string name="settings_proxy_dialog_title">Proxy Configuration</string>
+    <string name="settings_extra_path_dialog_title">Extra PATH Prefix</string>
+    <string name="settings_blacklist_dialog_title">Custom Blacklist Packages (comma-separated)</string>
+    <string name="about_dialog_title">About agyd</string>
+    <string name="about_dialog_body">agyd v%1$s (GPL-3.0-only; protocol/ MIT; branding reserved per ASSETS.md).\n\nUnofficial Disclaimer: agyd is an independent third-party Root-only client and is NOT affiliated with, endorsed by, or sponsored by Google LLC or Antigravity.\n\nThird-Party Notices (Apache-2.0 / MIT):\n• compose-miuix-ui/miuix (Apache-2.0)\n• Kyant0/AndroidLiquidGlass backdrop (Apache-2.0)\n• topjohnwu/libsu (Apache-2.0)\n• Coil 3, OkHttp, AndroidX DataStore &amp; Jetpack Compose (Apache-2.0)</string>
+
+    <!-- Overlay -->
+    <string name="overlay_notif_title">agyd Supervision Capsule</string>
+    <string name="overlay_notif_text">Active emergency stop &amp; fail-closed approval bar</string>
+    <string name="overlay_idle">agyd · idle</string>
+    <string name="overlay_stop_btn">STOP</string>
+    <string name="share_diagnostics_chooser">Share Redacted Diagnostics</string>
+</resources>

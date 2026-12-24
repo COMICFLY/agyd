@@ -1,0 +1,1196 @@
+package io.github.comicfly.agyd.data.runtime
+
+import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
+import io.github.comicfly.agyd.data.protocol.AccountQuotaGroup
+import io.github.comicfly.agyd.data.protocol.AccountQuotaState
+import io.github.comicfly.agyd.data.protocol.ActiveTurnStatus
+import io.github.comicfly.agyd.data.protocol.AgydJson
+import io.github.comicfly.agyd.data.protocol.ApprovalPayload
+import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
+import io.github.comicfly.agyd.data.protocol.DaemonEvent
+import io.github.comicfly.agyd.data.protocol.EXPECTED_DAEMON_PROTOCOL_VERSION
+import io.github.comicfly.agyd.data.protocol.InputOverlayEvent
+import io.github.comicfly.agyd.data.protocol.ModelChoice
+import io.github.comicfly.agyd.data.protocol.RuntimeJson
+import io.github.comicfly.agyd.data.protocol.ServerHello
+import io.github.comicfly.agyd.data.protocol.SessionConfigState
+import io.github.comicfly.agyd.data.protocol.SessionSummary
+import io.github.comicfly.agyd.data.protocol.SessionUsage
+import io.github.comicfly.agyd.data.protocol.SlashCommandInfo
+import io.github.comicfly.agyd.data.protocol.TodoStepItem
+import io.github.comicfly.agyd.data.protocol.TurnUsage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Authenticated loopback WebSocket client for `app/` <-> `agyd serve`.
+ *
+ * Reads `{ port, token, pid, daemon_protocol_version }` from the app-private `0o600`
+ * `runtime.json`, sends Bearer Token + `Origin: app://agyd` on upgrade, and tracks
+ * `last_seen_seq` for seamless reconnect replay.
+ */
+class DaemonWsClient(
+    private val runtimeJsonFile: File,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+) {
+    private val _events = MutableSharedFlow<DaemonEvent>(extraBufferCapacity = 2048)
+    val events: SharedFlow<DaemonEvent> = _events.asSharedFlow()
+
+    private var webSocket: WebSocket? = null
+    private val lastSeenSeq = AtomicLong(0L)
+    @Volatile
+    private var lastHello: ServerHello? = null
+
+    fun readRuntimeJson(): Result<RuntimeJson> = runCatching {
+        require(runtimeJsonFile.exists()) { "runtime.json not found at ${runtimeJsonFile.absolutePath}" }
+        AgydJson.decodeFromString<RuntimeJson>(runtimeJsonFile.readText())
+    }
+
+    /**
+     * Handshake probe used before restarting or replacing a running `agyd` daemon:
+     * verifies `daemon_protocol_version` and checks whether any active turn is in flight.
+     */
+    suspend fun probeRunningDaemonStatus(timeoutMs: Long = 3_000L): Result<ServerHello> {
+        val rt = readRuntimeJson().getOrElse { return Result.failure(it) }
+        val deferred = CompletableDeferred<Result<ServerHello>>()
+
+        val req = Request.Builder()
+            .url("ws://127.0.0.1:${rt.port}/")
+            .header("Authorization", "Bearer ${rt.token}")
+            .header("Origin", "app://agyd")
+            .build()
+
+        val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val hello = buildJsonObject {
+                    put("type", "client_hello")
+                    put("daemon_protocol_version", EXPECTED_DAEMON_PROTOCOL_VERSION)
+                    put("client_name", "agyd-android-probe")
+                    put("client_version", "0.1.0")
+                }.toString()
+                webSocket.send(hello)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val obj = runCatching { AgydJson.parseToJsonElement(text).jsonObject }.getOrNull()
+                if (obj?.get("type")?.jsonPrimitive?.contentOrNull == "server_hello") {
+                    val parsed = runCatching { AgydJson.decodeFromString<ServerHello>(text) }
+                    deferred.complete(parsed)
+                    webSocket.close(1000, "probe_done")
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!deferred.isCompleted) {
+                    deferred.complete(Result.failure(t))
+                }
+            }
+        })
+
+        return withTimeoutOrNull(timeoutMs) { deferred.await() }
+            ?: run {
+                ws.cancel()
+                Result.failure(IllegalStateException("Timed out probing daemon status"))
+            }
+    }
+
+    fun connect(): Result<Unit> {
+        val rt = readRuntimeJson().getOrElse { return Result.failure(it) }
+        if (rt.daemonProtocolVersion != EXPECTED_DAEMON_PROTOCOL_VERSION) {
+            return Result.failure(
+                IllegalStateException(
+                    "Protocol mismatch: daemon=${rt.daemonProtocolVersion}, expected=$EXPECTED_DAEMON_PROTOCOL_VERSION"
+                )
+            )
+        }
+
+        disconnect()
+        val req = Request.Builder()
+            .url("ws://127.0.0.1:${rt.port}/")
+            .header("Authorization", "Bearer ${rt.token}")
+            .header("Origin", "app://agyd")
+            .build()
+
+        webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val seq = lastSeenSeq.get()
+                val hello = buildJsonObject {
+                    put("type", "client_hello")
+                    put("daemon_protocol_version", EXPECTED_DAEMON_PROTOCOL_VERSION)
+                    put("client_name", "agyd-android")
+                    put("client_version", "0.1.0")
+                    if (seq > 0L) put("last_seen_seq", seq)
+                }.toString()
+                webSocket.send(hello)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleServerMessage(text)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                _events.tryEmit(DaemonEvent.Disconnected(reason.ifBlank { "closed($code)" }))
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                _events.tryEmit(DaemonEvent.Disconnected(t.message ?: "connection failed"))
+            }
+        })
+        return Result.success(Unit)
+    }
+
+    fun disconnect() {
+        webSocket?.close(1000, "client_disconnect")
+        webSocket = null
+    }
+
+    fun sendApprovalResponse(
+        approvalId: String,
+        approve: Boolean,
+        selectedOptionId: String? = null,
+        reason: String? = null
+    ): Boolean {
+        val payload = buildJsonObject {
+            put("type", "approval_response")
+            put("approval_id", approvalId)
+            put("decision", if (approve) "approve_once" else "deny")
+            if (selectedOptionId != null) put("selected_option_id", selectedOptionId)
+            if (reason != null) put("reason", reason)
+        }.toString()
+        return webSocket?.send(payload) == true
+    }
+
+    fun sendSetPolicyMode(mode: String, sessionId: String? = null): Boolean {
+        val payload = buildJsonObject {
+            put("type", "set_policy_mode")
+            put("mode", mode)
+            if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+        }.toString()
+        return webSocket?.send(payload) == true
+    }
+
+    fun sendEmergencyStop(forceKillGroup: Boolean = false, sessionId: String? = null): Boolean {
+        val payload = buildJsonObject {
+            put("type", "emergency_stop")
+            put("request_id", "stop-${UUID.randomUUID()}")
+            if (sessionId != null) put("session_id", sessionId)
+            put("mode", if (forceKillGroup) "force_kill_process_group" else "cancel_turn")
+        }.toString()
+        return webSocket?.send(payload) == true
+    }
+
+    fun requestExportDiagnostics(): String? {
+        val reqId = "diag-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "export_diagnostics")
+            put("request_id", reqId)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun sendPromptText(
+        sessionId: String?,
+        text: String,
+        workDir: String,
+        model: String? = null,
+        thoughtLevel: String? = null
+    ): Boolean {
+        val payload = buildJsonObject {
+            put("type", "prompt")
+            if (sessionId != null) put("session_id", sessionId)
+            put("work_dir", workDir)
+            put("text", text)
+            model?.trim()?.takeIf { it.isNotEmpty() }?.let { put("model", it) }
+            thoughtLevel?.trim()?.takeIf { it.isNotEmpty() }?.let { put("thought_level", it) }
+        }.toString()
+        return webSocket?.send(payload) == true
+    }
+
+    fun requestSessionList(): String? {
+        val reqId = "slist-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "session_list")
+            put("request_id", reqId)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestSessionLoad(sessionId: String, workDir: String): String? {
+        val reqId = "sload-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "session_load")
+            put("request_id", reqId)
+            put("session_id", sessionId)
+            put("work_dir", workDir)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestSetSessionConfig(sessionId: String?, configId: String, value: String): String? {
+        val reqId = "scfg-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "session_set_config")
+            put("request_id", reqId)
+            if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+            put("config_id", configId)
+            put("value", value)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestAccountUsage(forceRefresh: Boolean = false): String? {
+        val reqId = "usage-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "account_usage")
+            put("request_id", reqId)
+            put("force_refresh", forceRefresh)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestSessionUsage(sessionId: String? = null): String? {
+        val reqId = "susage-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "session_usage")
+            put("request_id", reqId)
+            if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestMcpConfigApply(targetPath: String? = null): String? {
+        val reqId = "mcpapply-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "mcp_config_apply")
+            put("request_id", reqId)
+            if (!targetPath.isNullOrBlank()) put("target_path", targetPath)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    private fun handleServerMessage(raw: String) {
+        val obj = runCatching { AgydJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
+        val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: 0L
+        if (seq > 0L) {
+            lastSeenSeq.accumulateAndGet(seq) { cur, next -> maxOf(cur, next) }
+        }
+
+        when (type) {
+            "server_hello" -> {
+                val hello = runCatching { AgydJson.decodeFromString<ServerHello>(raw) }.getOrNull() ?: return
+                lastHello = hello
+                if (hello.latestSeq > lastSeenSeq.get()) {
+                    lastSeenSeq.set(hello.latestSeq)
+                }
+                _events.tryEmit(DaemonEvent.Connected(hello))
+            }
+            "turn_status" -> {
+                val turnJson = obj["active_turn"]?.toString() ?: return
+                val activeTurn = runCatching { AgydJson.decodeFromString<ActiveTurnStatus>(turnJson) }.getOrNull() ?: return
+                _events.tryEmit(DaemonEvent.TurnStatusUpdated(seq, activeTurn))
+            }
+            "approval_request" -> {
+                val aprJson = obj["approval"]?.toString() ?: return
+                val payload = runCatching { AgydJson.decodeFromString<ApprovalPayload>(aprJson) }.getOrNull() ?: return
+                _events.tryEmit(DaemonEvent.ApprovalRequested(seq, payload))
+            }
+            "approval_resolved" -> {
+                val id = obj["approval_id"]?.jsonPrimitive?.contentOrNull ?: return
+                val outcome = obj["outcome"]?.jsonPrimitive?.contentOrNull ?: "denied"
+                _events.tryEmit(DaemonEvent.ApprovalResolved(seq, id, outcome))
+            }
+            "tool_progress" -> {
+                val sid = obj["session_id"]?.jsonPrimitive?.contentOrNull
+                val callId = obj["call_id"]?.jsonPrimitive?.contentOrNull ?: ""
+                val toolName = obj["tool_name"]?.jsonPrimitive?.contentOrNull ?: ""
+                val stage = obj["stage"]?.jsonPrimitive?.contentOrNull ?: ""
+                val overlay = obj["overlay"]?.let {
+                    runCatching { AgydJson.decodeFromString<InputOverlayEvent>(it.toString()) }.getOrNull()
+                }
+                _events.tryEmit(DaemonEvent.ToolProgress(seq, callId, toolName, stage, overlay, sessionId = sid))
+            }
+            "emergency_stop_ack" -> {
+                val stage = obj["stage"]?.jsonPrimitive?.contentOrNull ?: "settled"
+                val settled = obj["settled"]?.jsonPrimitive?.booleanOrNull ?: true
+                val msg = obj["message"]?.jsonPrimitive?.contentOrNull
+                _events.tryEmit(DaemonEvent.EmergencyStopAck(seq, stage, settled, msg))
+            }
+            "usage_update" -> {
+                val sid = obj["session_id"]?.jsonPrimitive?.contentOrNull
+                val ctx = obj["context_window"]?.let {
+                    runCatching { AgydJson.decodeFromString<ContextWindowUsage>(it.toString()) }.getOrNull()
+                }
+                val turnUsage = obj["turn_usage"]?.let {
+                    runCatching { AgydJson.decodeFromString<TurnUsage>(it.toString()) }.getOrNull()
+                }
+                val sessionUsage = obj["session_usage"]?.let {
+                    runCatching { AgydJson.decodeFromString<SessionUsage>(it.toString()) }.getOrNull()
+                }
+                val source = obj["source"]?.jsonPrimitive?.contentOrNull
+                _events.tryEmit(
+                    DaemonEvent.UsageUpdated(
+                        seq = seq,
+                        contextWindow = ctx,
+                        turnUsage = turnUsage,
+                        sessionUsage = sessionUsage,
+                        source = source,
+                        sessionId = sid
+                    )
+                )
+            }
+            "rpc_result" -> {
+                val rpc = obj["rpc"]?.jsonPrimitive?.contentOrNull
+                val reqId = obj["request_id"]?.jsonPrimitive?.contentOrNull ?: ""
+                val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                when (rpc) {
+                    "export_diagnostics" -> {
+                        _events.tryEmit(
+                            DaemonEvent.DiagnosticsReady(
+                                requestId = reqId,
+                                ok = ok,
+                                jsonPayload = obj["payload"]?.toString() ?: "{}"
+                            )
+                        )
+                    }
+                    "session_list" -> if (ok) {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        val arr = payloadObj?.get("sessions") as? JsonArray
+                        val list = arr?.mapNotNull { elem ->
+                            val sObj = elem as? JsonObject ?: return@mapNotNull null
+                            val sid = sObj["sessionId"]?.jsonPrimitive?.contentOrNull
+                                ?: sObj["session_id"]?.jsonPrimitive?.contentOrNull
+                                ?: return@mapNotNull null
+                            val title = sObj["title"]?.jsonPrimitive?.contentOrNull
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: sid.take(8)
+                            val cwd = sObj["cwd"]?.jsonPrimitive?.contentOrNull
+                            SessionSummary(
+                                sessionId = sid,
+                                title = title,
+                                workDir = cwd,
+                                updatedAtMs = 0L
+                            )
+                        }.orEmpty()
+                        _events.tryEmit(DaemonEvent.SessionsLoaded(list))
+                    }
+                    "session_load" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        val sid = payloadObj?.get("session_id")?.jsonPrimitive?.contentOrNull
+                            ?: payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull
+                        if (!sid.isNullOrBlank()) {
+                            _events.tryEmit(DaemonEvent.SessionLoadCompleted(sid))
+                        }
+                    }
+                    "account_usage" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (ok && payloadObj != null) {
+                            val supported = payloadObj["supported"]?.jsonPrimitive?.booleanOrNull ?: true
+                            val authMode = payloadObj["auth_mode"]?.jsonPrimitive?.contentOrNull
+                            val cached = payloadObj["cached"]?.jsonPrimitive?.booleanOrNull ?: false
+                            val debounced = payloadObj["debounced"]?.jsonPrimitive?.booleanOrNull ?: false
+                            val fetchedAtMs = payloadObj["fetched_at_ms"]?.jsonPrimitive?.longOrNull
+                                ?: System.currentTimeMillis()
+                            val quotaDesc = payloadObj["description"]?.jsonPrimitive?.contentOrNull
+                            val groupsArr = payloadObj["groups"] as? JsonArray
+                            val groups = groupsArr?.mapNotNull { gElem ->
+                                val gObj = gElem as? JsonObject ?: return@mapNotNull null
+                                val gName = gObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                val gDesc = gObj["description"]?.jsonPrimitive?.contentOrNull
+                                val buckets = (gObj["buckets"] as? JsonArray)?.mapNotNull { bElem ->
+                                    val bObj = bElem as? JsonObject ?: return@mapNotNull null
+                                    val bId = bObj["id"]?.jsonPrimitive?.contentOrNull ?: ""
+                                    val bName = bObj["name"]?.jsonPrimitive?.contentOrNull ?: bId
+                                    val bWindow = bObj["window"]?.jsonPrimitive?.contentOrNull ?: ""
+                                    val rem = bObj["remaining_fraction"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull() ?: 0.0
+                                    val reset = bObj["reset_time"]?.jsonPrimitive?.contentOrNull
+                                        ?.takeIf { isValidResetIso(it) }
+                                    val bDesc = bObj["description"]?.jsonPrimitive?.contentOrNull
+                                    val disabled = bObj["disabled"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
+                                    AccountQuotaBucket(
+                                        id = bId,
+                                        name = bName,
+                                        window = bWindow,
+                                        remainingFraction = rem.coerceIn(0.0, 1.0),
+                                        resetTimeIso = reset,
+                                        description = bDesc,
+                                        disabled = disabled
+                                    )
+                                }.orEmpty()
+                                AccountQuotaGroup(
+                                    name = gName,
+                                    description = gDesc,
+                                    buckets = buckets
+                                )
+                            }.orEmpty()
+                            _events.tryEmit(
+                                DaemonEvent.AccountUsageResult(
+                                    ok = true,
+                                    quota = AccountQuotaState(
+                                        description = quotaDesc,
+                                        groups = groups,
+                                        updatedAtMs = fetchedAtMs,
+                                        supported = supported,
+                                        authMode = authMode,
+                                        cached = cached,
+                                        debounced = debounced
+                                    )
+                                )
+                            )
+                        } else {
+                            val rawErr = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull
+                                ?: "查询账号额度失败"
+                            val friendlyErr = when {
+                                rawErr.contains("not currently available in your location", ignoreCase = true) ||
+                                    rawErr.contains("Eligibility check failed", ignoreCase = true) ->
+                                    "当前网络/代理出口地区不受 Google Antigravity 支持（官方 agy 地区资格校验未通过）。请切换 VPN/代理节点至美、日、新、台等地区后点击刷新。\n\n原始信息：$rawErr"
+                                rawErr.contains("timed out", ignoreCase = true) ->
+                                    "查询额度超时（超过 20 秒未响应），请检查网络代理后点击刷新。"
+                                else -> rawErr
+                            }
+                            _events.tryEmit(DaemonEvent.AccountUsageResult(ok = false, error = friendlyErr))
+                        }
+                    }
+                    "mcp_config_apply" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        val msg = if (ok) {
+                            val target = payloadObj?.get("target_path")?.jsonPrimitive?.contentOrNull
+                            if (!target.isNullOrBlank()) "已同步内置 agyd MCP 至 $target" else "已同步内置 agyd MCP 配置"
+                        } else {
+                            payloadObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "同步 MCP 配置失败"
+                        }
+                        _events.tryEmit(DaemonEvent.McpConfigApplied(ok = ok, message = msg))
+                    }
+                    "session_usage" -> if (ok) {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (payloadObj != null) {
+                            val sid = payloadObj["session_id"]?.jsonPrimitive?.contentOrNull
+                            val ctx = payloadObj["context_window"]?.let {
+                                runCatching { AgydJson.decodeFromString<ContextWindowUsage>(it.toString()) }.getOrNull()
+                            }
+                            val tu = payloadObj["turn_usage"]?.let {
+                                runCatching { AgydJson.decodeFromString<TurnUsage>(it.toString()) }.getOrNull()
+                            }
+                            val su = payloadObj["session_usage"]?.let {
+                                runCatching { AgydJson.decodeFromString<SessionUsage>(it.toString()) }.getOrNull()
+                            }
+                            if (ctx != null || tu != null || su != null) {
+                                _events.tryEmit(
+                                    DaemonEvent.UsageUpdated(
+                                        seq = seq,
+                                        contextWindow = ctx,
+                                        turnUsage = tu,
+                                        sessionUsage = su,
+                                        source = "transcript_reconciled",
+                                        sessionId = sid
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            "acp_frame" -> {
+                val frameObj = obj["frame"] as? JsonObject ?: return
+                val resultObj = frameObj["result"] as? JsonObject
+                if (resultObj != null) {
+                    val resultSid = resultObj["sessionId"]?.jsonPrimitive?.contentOrNull
+                        ?: resultObj["session_id"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["session_id"]?.jsonPrimitive?.contentOrNull
+                    parseSessionConfig(resultObj)?.let { cfg ->
+                        _events.tryEmit(DaemonEvent.SessionConfigUpdated(cfg, sessionId = resultSid))
+                    }
+                }
+                val params = frameObj["params"] as? JsonObject
+                // Always prefer the inner ACP notification's sessionId over the daemon envelope's
+                // previous active_session_id so session/load replay routes to the target session!
+                val sid = params?.get("sessionId")?.jsonPrimitive?.contentOrNull
+                    ?: obj["session_id"]?.jsonPrimitive?.contentOrNull
+                val update = params?.get("update") as? JsonObject
+                val updateKind = update?.get("sessionUpdate")?.jsonPrimitive?.contentOrNull
+                when (updateKind) {
+                    "config_option_update" -> {
+                        parseSessionConfig(update)?.let { cfg ->
+                            _events.tryEmit(DaemonEvent.SessionConfigUpdated(cfg, sessionId = sid))
+                            return
+                        }
+                    }
+                    "available_commands_update" -> {
+                        val cmdsArr = (update["availableCommands"] as? JsonArray)
+                            ?: (update["commands"] as? JsonArray)
+                        if (cmdsArr != null) {
+                            val cmds = cmdsArr.mapNotNull { elem ->
+                                val cObj = elem as? JsonObject ?: return@mapNotNull null
+                                val name = cObj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.removePrefix("/")
+                                    ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                                val desc = cObj["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                SlashCommandInfo(name = name, description = desc, source = "agy")
+                            }
+                            if (cmds.isNotEmpty()) {
+                                _events.tryEmit(DaemonEvent.AvailableCommandsUpdated(sid, cmds))
+                                return
+                            }
+                        }
+                    }
+                    "usage_update" -> {
+                        val used = update["used"]?.jsonPrimitive?.longOrNull
+                            ?: update["usedTokens"]?.jsonPrimitive?.longOrNull
+                        val size = update["size"]?.jsonPrimitive?.longOrNull
+                            ?: update["maxTokens"]?.jsonPrimitive?.longOrNull
+                        val cached = update["cachedTokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["cached_tokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["cacheReadTokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["cache_read_tokens"]?.jsonPrimitive?.longOrNull
+                        val total = update["totalTokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["total_tokens"]?.jsonPrimitive?.longOrNull
+                        if (used != null || size != null || cached != null || total != null) {
+                            val ratio = if (used != null && size != null && size > 0L) {
+                                used.toDouble() / size.toDouble()
+                            } else {
+                                null
+                            }
+                            _events.tryEmit(
+                                DaemonEvent.UsageUpdated(
+                                    seq = seq,
+                                    contextWindow = ContextWindowUsage(
+                                        usedTokens = used,
+                                        maxTokens = size,
+                                        fillRatio = ratio,
+                                        cachedTokens = cached,
+                                        totalTokens = total
+                                    ),
+                                    source = "acp_live",
+                                    sessionId = sid
+                                )
+                            )
+                            return
+                        }
+                    }
+                    "session_info_update" -> {
+                        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim()
+                        if (!sid.isNullOrBlank() && !title.isNullOrEmpty()) {
+                            _events.tryEmit(DaemonEvent.SessionInfoUpdated(seq, sid, title))
+                            return
+                        }
+                    }
+                    "user_message_chunk" -> {
+                        val contentElem = update["content"]
+                        val userText = when (contentElem) {
+                            is JsonObject -> contentElem["text"]?.jsonPrimitive?.contentOrNull
+                            is JsonArray -> contentElem.mapNotNull { item ->
+                                (item as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                            }.joinToString("\n")
+                            else -> null
+                        } ?: update["text"]?.jsonPrimitive?.contentOrNull
+                            ?: update["delta"]?.jsonPrimitive?.contentOrNull
+                        if (!userText.isNullOrEmpty()) {
+                            _events.tryEmit(DaemonEvent.UserMessageReplay(seq, sid, userText))
+                            return
+                        }
+                    }
+                    "agent_thought_chunk" -> {
+                        val content = update["content"] as? JsonObject
+                        val thoughtText = content?.get("text")?.jsonPrimitive?.contentOrNull
+                            ?: update["delta"]?.jsonPrimitive?.contentOrNull
+                            ?: update["text"]?.jsonPrimitive?.contentOrNull
+                        if (!thoughtText.isNullOrEmpty()) {
+                            _events.tryEmit(DaemonEvent.ThoughtDelta(seq, sid, thoughtText))
+                            return
+                        }
+                    }
+                    "plan" -> {
+                        val parsed = parsePlanTodoUpdate(seq, sid, update)
+                        if (parsed != null) {
+                            _events.tryEmit(parsed)
+                            return
+                        }
+                    }
+                    "tool_call", "tool_call_update" -> {
+                        val special = parseSpecialToolCallEvent(seq, sid, update)
+                        if (special != null) {
+                            _events.tryEmit(special)
+                            return
+                        }
+                        val parsed = parseAcpToolCall(seq, sid, updateKind, update)
+                        if (parsed != null) {
+                            _events.tryEmit(parsed)
+                            return
+                        }
+                    }
+                    "compaction", "context_compaction", "session_compaction",
+                    "compaction_started", "compaction_completed", "history_compacted" -> {
+                        val phase = update["status"]?.jsonPrimitive?.contentOrNull
+                            ?: update["phase"]?.jsonPrimitive?.contentOrNull
+                            ?: when (updateKind) {
+                                "compaction_started" -> "started"
+                                "compaction_completed", "history_compacted" -> "completed"
+                                else -> "completed"
+                            }
+                        val summary = update["summary"]?.jsonPrimitive?.contentOrNull
+                            ?: update["message"]?.jsonPrimitive?.contentOrNull
+                            ?: (update["content"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                        val beforeTokens = update["beforeTokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["before_tokens"]?.jsonPrimitive?.longOrNull
+                        val afterTokens = update["afterTokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["after_tokens"]?.jsonPrimitive?.longOrNull
+                        _events.tryEmit(
+                            DaemonEvent.ContextCompaction(
+                                seq = seq,
+                                sessionId = sid,
+                                phase = phase,
+                                summary = summary,
+                                beforeTokens = beforeTokens,
+                                afterTokens = afterTokens
+                            )
+                        )
+                        return
+                    }
+                }
+                val delta = extractDeltaText(frameObj)
+                if (!delta.isNullOrEmpty()) {
+                    _events.tryEmit(DaemonEvent.TextDelta(seq, sid, delta))
+                } else {
+                    _events.tryEmit(DaemonEvent.RawAcpFrame(seq, frameObj))
+                }
+            }
+            "error" -> {
+                val code = obj["code"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "daemon error"
+                val recoverable = obj["recoverable"]?.jsonPrimitive?.booleanOrNull ?: true
+                _events.tryEmit(DaemonEvent.ErrorNotice(code, msg, recoverable))
+            }
+        }
+    }
+
+    private fun parsePlanTodoUpdate(
+        seq: Long,
+        sid: String?,
+        update: JsonObject
+    ): DaemonEvent.TodoListUpdated? {
+        val entriesArr = (update["entries"] as? JsonArray)
+            ?: (update["steps"] as? JsonArray)
+            ?: return null
+        val steps = parseTodoStepsArray(entriesArr)
+        if (steps.isEmpty()) return null
+        return DaemonEvent.TodoListUpdated(
+            seq = seq,
+            sessionId = sid,
+            callId = "plan-${sid ?: "cur"}",
+            title = "任务清单",
+            steps = steps
+        )
+    }
+
+    private fun parseSpecialToolCallEvent(
+        seq: Long,
+        sid: String?,
+        update: JsonObject
+    ): DaemonEvent? {
+        val name = update["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val callId = update["toolCallId"]?.jsonPrimitive?.contentOrNull
+            ?: update["callId"]?.jsonPrimitive?.contentOrNull
+            ?: update["id"]?.jsonPrimitive?.contentOrNull
+            ?: "special-$seq"
+        val argsObj = (update["args"] as? JsonObject)
+            ?: (update["rawInput"] as? JsonObject)
+            ?: (update["arguments"] as? JsonObject)
+            ?: (update["input"] as? JsonObject)
+
+        val isUpdateSteps = name.equals("update_steps", ignoreCase = true) ||
+            name.equals("todo_write", ignoreCase = true) ||
+            name.equals("todowrite", ignoreCase = true) ||
+            title.contains("update_steps", ignoreCase = true)
+        if (isUpdateSteps) {
+            val stepsArr = (argsObj?.get("steps") as? JsonArray)
+                ?: (argsObj?.get("todos") as? JsonArray)
+                ?: (argsObj?.get("items") as? JsonArray)
+                ?: (update["steps"] as? JsonArray)
+            val steps = stepsArr?.let { parseTodoStepsArray(it) }.orEmpty()
+            if (steps.isNotEmpty()) {
+                return DaemonEvent.TodoListUpdated(
+                    seq = seq,
+                    sessionId = sid,
+                    callId = callId,
+                    title = "任务清单",
+                    steps = steps
+                )
+            }
+        }
+
+        val isUpdateFocus = name.equals("update_focus", ignoreCase = true) ||
+            title.contains("update_focus", ignoreCase = true)
+        if (isUpdateFocus) {
+            val focusText = argsObj?.get("focus")?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (focusText != null) {
+                return DaemonEvent.FocusUpdated(seq = seq, sessionId = sid, focus = focusText)
+            }
+        }
+
+        return null
+    }
+
+    private fun parseTodoStepsArray(arr: JsonArray): List<TodoStepItem> {
+        return arr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val stepTitle = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["content"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["text"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["label"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: return@mapNotNull null
+            if (stepTitle.isEmpty()) return@mapNotNull null
+            val status = obj["status"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                ?: obj["state"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+                ?: if (obj["done"]?.jsonPrimitive?.booleanOrNull == true ||
+                    obj["completed"]?.jsonPrimitive?.booleanOrNull == true
+                ) {
+                    "done"
+                } else {
+                    "pending"
+                }
+            TodoStepItem(title = stepTitle, status = status)
+        }
+    }
+
+    private fun parseAcpToolCall(
+        seq: Long,
+        sid: String?,
+        updateKind: String,
+        update: JsonObject
+    ): DaemonEvent.AcpToolCall? {
+        val callId = update["toolCallId"]?.jsonPrimitive?.contentOrNull
+            ?: update["callId"]?.jsonPrimitive?.contentOrNull
+            ?: update["id"]?.jsonPrimitive?.contentOrNull
+            ?: "acp-tool-$seq"
+        val rawTitle = update["title"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: update["toolName"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: update["name"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: ""
+        val rawKind = update["kind"]?.jsonPrimitive?.contentOrNull?.trim()
+        val status = update["status"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: if (updateKind == "tool_call") "in_progress" else ""
+        val rawInputElem = update["rawInput"] ?: update["arguments"] ?: update["input"]
+        val rawInputObj = rawInputElem as? JsonObject
+        val outputSummary = extractToolCallContentText(update["content"])
+            ?: update["rawOutput"]?.let { formatJsonPreview(it) }?.takeIf { it.isNotBlank() }
+        val locations = (update["locations"] as? JsonArray)?.mapNotNull { loc ->
+            val locObj = loc as? JsonObject ?: return@mapNotNull null
+            val path = locObj["path"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
+            val line = locObj["line"]?.jsonPrimitive?.longOrNull
+            if (line != null) "$path:$line" else path
+        }.orEmpty()
+
+        fun cleanArg(key: String): String? =
+            rawInputObj?.get(key)?.jsonPrimitive?.contentOrNull
+                ?.trim()
+                ?.removeSurrounding("\"")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+
+        val roleArg = cleanArg("Role") ?: cleanArg("role")
+        val modelArg = cleanArg("Model") ?: cleanArg("model")
+        val promptArg = cleanArg("Prompt") ?: cleanArg("prompt")
+        val typeNameArg = cleanArg("TypeName") ?: cleanArg("typeName")
+        val cmdArg = cleanArg("CommandLine") ?: cleanArg("command") ?: cleanArg("cmd")
+        val toolSummaryArg = cleanArg("toolSummary") ?: cleanArg("description")
+        val queryArg = cleanArg("query")
+            ?: cleanArg("Query")
+            ?: cleanArg("Pattern")
+            ?: cleanArg("SearchTerm")
+            ?: cleanArg("q")
+        val pathArg = cleanArg("Path")
+            ?: cleanArg("path")
+            ?: cleanArg("TargetFile")
+            ?: cleanArg("AbsolutePath")
+            ?: cleanArg("file_path")
+            ?: cleanArg("filePath")
+        val contentArg = rawInputObj?.get("Content")?.jsonPrimitive?.contentOrNull
+            ?: rawInputObj?.get("CodeContent")?.jsonPrimitive?.contentOrNull
+            ?: rawInputObj?.get("content")?.jsonPrimitive?.contentOrNull
+        val hasEditsArg = rawInputObj != null && (
+            rawInputObj.containsKey("Edits") ||
+                rawInputObj.containsKey("ReplacementChunks") ||
+                rawInputObj.containsKey("Target") ||
+                rawInputObj.containsKey("Replacement") ||
+                rawInputObj.containsKey("TargetContent") ||
+                rawInputObj.containsKey("ReplacementContent")
+            )
+
+        val isSubagent = rawTitle.contains("subagent", ignoreCase = true) ||
+            (roleArg != null && (promptArg != null || typeNameArg != null || modelArg != null)) ||
+            (outputSummary?.contains("Created the following subagent", ignoreCase = true) == true)
+
+        val rawTitleLower = rawTitle.lowercase()
+        val isFileWriteCall = rawKind.equals("write", ignoreCase = true) ||
+            rawKind.equals("create", ignoreCase = true) ||
+            rawTitleLower.contains("write_file") ||
+            rawTitleLower.contains("write_to_file") ||
+            rawTitleLower.contains("create_file") ||
+            (pathArg != null && contentArg != null && !hasEditsArg)
+        val isFileEditCall = rawKind.equals("edit", ignoreCase = true) ||
+            rawTitleLower.contains("edit_file") ||
+            rawTitleLower.contains("replace_file") ||
+            rawTitleLower.contains("multi_replace") ||
+            rawTitleLower.contains("apply_patch") ||
+            (pathArg != null && hasEditsArg)
+
+        val resolvedLocations = if (locations.isNotEmpty()) {
+            locations
+        } else if (!pathArg.isNullOrBlank()) {
+            listOf(pathArg)
+        } else {
+            emptyList()
+        }
+
+        val inputSummary = when {
+            rawInputObj != null && (isFileWriteCall || isFileEditCall) ->
+                formatFileToolInputPreview(rawInputObj, pathArg, contentArg)
+            rawInputElem != null -> formatJsonPreview(rawInputElem)
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+
+        val isGenericTitle = rawTitle.isBlank() ||
+            rawTitle.equals("other", ignoreCase = true) ||
+            rawTitle.equals("tool", ignoreCase = true) ||
+            rawTitle.equals("invoke_subagent", ignoreCase = true)
+
+        val isSearchCall = rawKind.equals("search", ignoreCase = true) ||
+            rawTitleLower.contains("search_web") ||
+            rawTitleLower.contains("grep_search") ||
+            rawTitleLower.contains("find_by_name") ||
+            rawTitleLower == "search" ||
+            (!isSubagent && !isFileWriteCall && !isFileEditCall && cmdArg == null && queryArg != null)
+
+        val resolvedKind = when {
+            isSubagent -> "subagent"
+            isFileWriteCall -> "write"
+            isFileEditCall -> "edit"
+            isSearchCall -> "search"
+            rawKind.equals("execute", ignoreCase = true) || cmdArg != null -> "execute"
+            else -> rawKind
+        }
+
+        val resolvedTitle = when {
+            isSubagent -> when {
+                roleArg != null && modelArg != null -> "$roleArg · $modelArg"
+                roleArg != null -> roleArg
+                !isGenericTitle -> rawTitle
+                else -> "Subagent"
+            }
+            isSearchCall && !queryArg.isNullOrBlank() -> "搜索 · ${queryArg.take(44)}"
+            isGenericTitle && !toolSummaryArg.isNullOrBlank() -> toolSummaryArg
+            isGenericTitle && !cmdArg.isNullOrBlank() -> cmdArg.lineSequence().firstOrNull()?.take(48) ?: "终端命令"
+            isGenericTitle && !pathArg.isNullOrBlank() -> {
+                val fn = pathArg.replace('\\', '/').substringAfterLast('/').ifBlank { pathArg }
+                when {
+                    isFileWriteCall -> "新建 $fn"
+                    isFileEditCall -> "编辑 $fn"
+                    else -> fn
+                }
+            }
+            isGenericTitle && resolvedLocations.isNotEmpty() -> resolvedLocations.first().substringAfterLast('/')
+            else -> rawTitle
+        }
+
+        return DaemonEvent.AcpToolCall(
+            seq = seq,
+            sessionId = sid,
+            callId = callId,
+            title = resolvedTitle,
+            kind = resolvedKind,
+            status = status,
+            inputSummary = inputSummary,
+            outputSummary = outputSummary,
+            locations = resolvedLocations
+        )
+    }
+
+    private fun computeEditLineCounts(rawInputObj: JsonObject): Pair<Int, Int> {
+        var added = 0
+        var removed = 0
+        val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
+        if (editsArr != null && editsArr.isNotEmpty()) {
+            for (elem in editsArr) {
+                val e = elem as? JsonObject ?: continue
+                val t = e["Target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["TargetContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                val r = e["Replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                if (t != null) removed += t.lines().size
+                if (r != null) added += r.lines().size
+            }
+        } else {
+            val t = rawInputObj["Target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["TargetContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            val r = rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            if (t != null) removed += t.lines().size
+            if (r != null) added += r.lines().size
+        }
+        return added to removed
+    }
+
+    private fun formatFileToolInputPreview(
+        rawInputObj: JsonObject,
+        pathArg: String?,
+        contentArg: String?
+    ): String {
+        val raw = rawInputObj.toString()
+        if (raw.length <= 2000) return raw
+        val (computedAdded, computedRemoved) = if (contentArg == null) computeEditLineCounts(rawInputObj) else (0 to 0)
+        return buildJsonObject {
+            if (!pathArg.isNullOrBlank()) put("Path", pathArg)
+            rawInputObj["Overwrite"]?.jsonPrimitive?.booleanOrNull?.let { put("Overwrite", it) }
+            rawInputObj["Append"]?.jsonPrimitive?.booleanOrNull?.let { put("Append", it) }
+            if (contentArg != null) {
+                val allLines = contentArg.lines()
+                put("ContentLineCount", allLines.size)
+                val snippet = allLines.take(120).joinToString("\n").take(3500)
+                put("Content", snippet)
+            } else {
+                if (computedAdded > 0) put("AddedLines", computedAdded)
+                if (computedRemoved > 0) put("RemovedLines", computedRemoved)
+                rawInputObj["Target"]?.jsonPrimitive?.contentOrNull?.let { put("Target", it.take(900)) }
+                rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull?.let { put("Replacement", it.take(900)) }
+                rawInputObj["TargetContent"]?.jsonPrimitive?.contentOrNull?.let { put("TargetContent", it.take(900)) }
+                rawInputObj["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.let { put("ReplacementContent", it.take(900)) }
+                val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
+                if (editsArr != null) {
+                    put("Edits", editsArr)
+                }
+            }
+        }.toString().let { compact ->
+            if (compact.length > 4200 && contentArg == null) {
+                buildJsonObject {
+                    if (!pathArg.isNullOrBlank()) put("Path", pathArg)
+                    rawInputObj["Overwrite"]?.jsonPrimitive?.booleanOrNull?.let { put("Overwrite", it) }
+                    if (computedAdded > 0) put("AddedLines", computedAdded)
+                    if (computedRemoved > 0) put("RemovedLines", computedRemoved)
+                    // Preserve a compact preview of the first edit chunks so red/green diff lines still render!
+                    val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
+                    if (editsArr != null && editsArr.isNotEmpty()) {
+                        val trimmedEdits = kotlinx.serialization.json.buildJsonArray {
+                            editsArr.take(4).forEach { elem ->
+                                val e = elem as? JsonObject ?: return@forEach
+                                val t = (e["Target"] ?: e["TargetContent"])?.jsonPrimitive?.contentOrNull
+                                    ?.lines()?.take(18)?.joinToString("\n")?.take(600)
+                                val r = (e["Replacement"] ?: e["ReplacementContent"])?.jsonPrimitive?.contentOrNull
+                                    ?.lines()?.take(18)?.joinToString("\n")?.take(600)
+                                add(buildJsonObject {
+                                    if (!t.isNullOrBlank()) put("Target", t)
+                                    if (!r.isNullOrBlank()) put("Replacement", r)
+                                })
+                            }
+                        }
+                        put("Edits", trimmedEdits)
+                    } else {
+                        rawInputObj["Target"]?.jsonPrimitive?.contentOrNull
+                            ?.lines()?.take(24)?.joinToString("\n")?.take(900)
+                            ?.let { put("Target", it) }
+                        rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull
+                            ?.lines()?.take(24)?.joinToString("\n")?.take(900)
+                            ?.let { put("Replacement", it) }
+                    }
+                }.toString()
+            } else {
+                compact
+            }
+        }
+    }
+
+    private fun extractToolCallContentText(contentElem: kotlinx.serialization.json.JsonElement?): String? {
+        val arr = contentElem as? JsonArray ?: return null
+        val parts = arr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            when (obj["type"]?.jsonPrimitive?.contentOrNull) {
+                "content" -> {
+                    val inner = obj["content"] as? JsonObject
+                    inner?.get("text")?.jsonPrimitive?.contentOrNull
+                }
+                "diff" -> {
+                    val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: "diff"
+                    val oldText = obj["oldText"]?.jsonPrimitive?.contentOrNull
+                    val newText = obj["newText"]?.jsonPrimitive?.contentOrNull
+                    buildUnifiedDiffPreview(path, oldText, newText)
+                }
+                "terminal" -> {
+                    val termId = obj["terminalId"]?.jsonPrimitive?.contentOrNull
+                    termId?.let { "终端输出 ($it)" }
+                }
+                else -> obj["text"]?.jsonPrimitive?.contentOrNull
+            }
+        }.filter { it.isNotBlank() }
+        return parts.joinToString("\n").take(5000).takeIf { it.isNotBlank() }
+    }
+
+    private fun buildUnifiedDiffPreview(path: String, oldText: String?, newText: String?): String {
+        if (oldText.isNullOrEmpty() && !newText.isNullOrEmpty()) {
+            val newLines = newText.lines()
+            return buildString {
+                append("创建文件: ").append(path).append(" (+").append(newLines.size).append("/-0)\n")
+                newLines.take(120).forEach { line ->
+                    append('+').append(line).append('\n')
+                }
+            }.trimEnd()
+        }
+        if (oldText != null && newText != null) {
+            val oldLines = oldText.lines()
+            val newLines = newText.lines()
+            var prefix = 0
+            val minLen = minOf(oldLines.size, newLines.size)
+            while (prefix < minLen && oldLines[prefix] == newLines[prefix]) {
+                prefix++
+            }
+            var suffix = 0
+            while (suffix < (minLen - prefix) &&
+                oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+            ) {
+                suffix++
+            }
+            val removedSlice = oldLines.subList(prefix, oldLines.size - suffix)
+            val addedSlice = newLines.subList(prefix, newLines.size - suffix)
+            return buildString {
+                append("修改文件: ").append(path)
+                    .append(" (+").append(addedSlice.size)
+                    .append("/-").append(removedSlice.size).append(")\n")
+                if (removedSlice.isNotEmpty() || addedSlice.isNotEmpty()) {
+                    append("@@ L").append(prefix + 1).append(" @@\n")
+                    removedSlice.take(60).forEach { append('-').append(it).append('\n') }
+                    addedSlice.take(60).forEach { append('+').append(it).append('\n') }
+                }
+            }.trimEnd()
+        }
+        return "修改文件: $path"
+    }
+
+    private fun formatJsonPreview(elem: kotlinx.serialization.json.JsonElement): String {
+        val raw = when (elem) {
+            is kotlinx.serialization.json.JsonPrimitive -> elem.contentOrNull ?: elem.toString()
+            else -> elem.toString()
+        }
+        return if (raw.length > 2000) raw.take(2000) + "…" else raw
+    }
+
+    private fun parseSessionConfig(obj: JsonObject): SessionConfigState? {
+        var currentModelValue: String? = null
+        var currentModelName: String? = null
+        var availableModels = emptyList<ModelChoice>()
+        var currentThoughtLevel: String? = null
+        var availableThoughtLevels = emptyList<ModelChoice>()
+
+        val configOptions = obj["configOptions"] as? JsonArray
+        if (configOptions != null) {
+            for (elem in configOptions) {
+                val opt = elem as? JsonObject ?: continue
+                val id = opt["id"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val category = opt["category"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+                val currentVal = opt["currentValue"]?.jsonPrimitive?.contentOrNull
+                val choices = (opt["options"] as? JsonArray)?.mapNotNull { c ->
+                    val cObj = c as? JsonObject ?: return@mapNotNull null
+                    val v = cObj["value"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val n = cObj["name"]?.jsonPrimitive?.contentOrNull ?: v
+                    val g = cObj["group"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ModelChoice(value = v, name = n, group = g)
+                }.orEmpty()
+
+                when {
+                    id == "model" || category == "model" -> {
+                        if (currentVal != null) currentModelValue = currentVal
+                        if (choices.isNotEmpty()) availableModels = choices
+                        currentModelName = choices.firstOrNull { it.value == currentVal }?.name ?: currentVal
+                    }
+                    id == "thought_level" || category == "thought_level" -> {
+                        if (currentVal != null) currentThoughtLevel = currentVal
+                        if (choices.isNotEmpty()) availableThoughtLevels = choices
+                    }
+                }
+            }
+        }
+
+        if (availableModels.isEmpty() || currentModelValue == null) {
+            val modelsObj = obj["models"] as? JsonObject
+            if (modelsObj != null) {
+                val curId = modelsObj["currentModelId"]?.jsonPrimitive?.contentOrNull
+                val avail = (modelsObj["availableModels"] as? JsonArray)?.mapNotNull { m ->
+                    val mObj = m as? JsonObject ?: return@mapNotNull null
+                    val mid = mObj["modelId"]?.jsonPrimitive?.contentOrNull
+                        ?: mObj["id"]?.jsonPrimitive?.contentOrNull
+                        ?: return@mapNotNull null
+                    val mname = mObj["name"]?.jsonPrimitive?.contentOrNull ?: mid
+                    ModelChoice(value = mid, name = mname)
+                }.orEmpty()
+                if (availableModels.isEmpty() && avail.isNotEmpty()) {
+                    availableModels = avail
+                }
+                if (currentModelValue == null && curId != null) {
+                    currentModelValue = curId
+                    currentModelName = avail.firstOrNull { it.value == curId }?.name ?: curId
+                }
+            }
+        }
+
+        if (
+            currentModelValue == null &&
+            availableModels.isEmpty() &&
+            currentThoughtLevel == null &&
+            availableThoughtLevels.isEmpty()
+        ) {
+            return null
+        }
+
+        return SessionConfigState(
+            currentModelValue = currentModelValue,
+            currentModelName = currentModelName,
+            availableModels = availableModels,
+            currentThoughtLevel = currentThoughtLevel,
+            availableThoughtLevels = availableThoughtLevels
+        )
+    }
+
+    private fun extractDeltaText(frame: JsonObject): String? {
+        val params = frame["params"] as? JsonObject ?: return null
+        val update = params["update"] as? JsonObject ?: params
+        val updateKind = update["sessionUpdate"]?.jsonPrimitive?.contentOrNull
+        if (updateKind != null && updateKind != "agent_message_chunk") {
+            return null
+        }
+        val content = update["content"] as? JsonObject
+        return content?.get("text")?.jsonPrimitive?.contentOrNull
+            ?: update["delta"]?.jsonPrimitive?.contentOrNull
+            ?: update["text"]?.jsonPrimitive?.contentOrNull
+    }
+
+    private fun isValidResetIso(iso: String): Boolean {
+        val trimmed = iso.trim()
+        val year = trimmed.take(4).toIntOrNull() ?: return false
+        return year >= 2000
+    }
+}

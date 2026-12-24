@@ -1,0 +1,659 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/COMICFLY/agyd/protocol/daemon-ws.schema.json",
+  "title": "agyd Daemon Loopback WebSocket Protocol (v1)",
+  "description": "JSON message envelopes exchanged between the Android client (`app/`) and `agyd serve` over `ws://127.0.0.1:<port>` authenticated via 256-bit Bearer Token and Origin validation.",
+  "oneOf": [
+    { "$ref": "#/$defs/ClientMessage" },
+    { "$ref": "#/$defs/ServerMessage" }
+  ],
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Daemon WebSocket protocol major version (`daemon_protocol_version`)."
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch timestamp in milliseconds."
+    },
+    "SeqNumber": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Strictly monotonically increasing server event sequence number for replay and deduplication."
+    },
+    "RuntimeJson": {
+      "type": "object",
+      "description": "Schema of `/data/user/0/<package>/files/runtime.json` written atomically with mode 0o600.",
+      "additionalProperties": false,
+      "required": ["port", "token", "pid", "daemon_protocol_version"],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "token": {
+          "type": "string",
+          "minLength": 43,
+          "description": "256-bit random Bearer Token from /dev/urandom (hex or base64url)."
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "daemon_protocol_version": {
+          "$ref": "#/$defs/ProtocolVersion"
+        }
+      }
+    },
+    "TurnState": {
+      "type": "string",
+      "enum": ["idle", "running", "awaiting_approval", "cancelling"]
+    },
+    "ActiveTurnStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": { "$ref": "#/$defs/TurnState" },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "started_at_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "step_count": { "type": ["integer", "null"], "minimum": 0 },
+        "active_tool": { "type": ["string", "null"] },
+        "cancel_requested": { "type": "boolean", "default": false }
+      }
+    },
+    "RiskCategory": {
+      "type": "string",
+      "enum": [
+        "high_risk_package",
+        "dangerous_shell",
+        "privileged_action",
+        "policy_default"
+      ]
+    },
+    "RiskLevel": {
+      "type": "string",
+      "enum": ["medium", "high", "critical"]
+    },
+    "ApprovalOption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["option_id", "label"],
+      "properties": {
+        "option_id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "kind": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] }
+      }
+    },
+    "SessionPolicyMode": {
+      "type": "string",
+      "enum": ["ask", "auto", "full_su"],
+      "description": "Per-session approval policy mode (`ask` default, `auto` for regular interactions, explicit user-confirmed `full_su` for unrestricted session automation)."
+    },
+    "ApprovalPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "approval_id",
+        "tool_name",
+        "risk_category",
+        "risk_level",
+        "summary",
+        "requires_explicit_confirm",
+        "created_at_ms",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "approval_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "tool_name": { "type": "string", "minLength": 1 },
+        "risk_category": { "$ref": "#/$defs/RiskCategory" },
+        "risk_level": { "$ref": "#/$defs/RiskLevel" },
+        "summary": { "type": "string", "minLength": 1 },
+        "target_package": {
+          "type": ["string", "null"],
+          "description": "Target or foreground Android package name when applicable."
+        },
+        "argv": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "Structured program + arguments array (never a raw shell string)."
+        },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ApprovalOption" },
+          "default": []
+        },
+        "is_question": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when the agent is asking a structured user question (always prompts the user even in full_su mode)."
+        },
+        "requires_explicit_confirm": {
+          "type": "boolean",
+          "description": "True when hard Fail-Closed policy requires human confirmation in ask/auto modes."
+        },
+        "created_at_ms": { "$ref": "#/$defs/TimestampMs" },
+        "expires_at_ms": { "$ref": "#/$defs/TimestampMs" }
+      }
+    },
+    "ContextWindowUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "used_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "max_tokens": { "type": ["integer", "null"], "minimum": 1 },
+        "fill_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+      }
+    },
+    "TurnUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "turn_index": { "type": ["integer", "null"], "minimum": 1 },
+        "model": { "type": ["string", "null"] },
+        "uncached_input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_read_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_write_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "thinking_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "step_count": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "ModelUsageSubtotal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model"],
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "uncached_input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_read_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_write_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "thinking_tokens": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "SessionUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "uncached_input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_read_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_write_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "thinking_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "turn_count": { "type": ["integer", "null"], "minimum": 0 },
+        "step_count": { "type": ["integer", "null"], "minimum": 0 },
+        "cache_hit_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "by_model": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ModelUsageSubtotal" }
+        },
+        "turns": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TurnUsage" }
+        }
+      }
+    },
+    "ClientMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/ClientHello" },
+        { "$ref": "#/$defs/ReplayRequest" },
+        { "$ref": "#/$defs/ApprovalResponse" },
+        { "$ref": "#/$defs/EmergencyStopRequest" },
+        { "$ref": "#/$defs/Ping" },
+        { "$ref": "#/$defs/StatusRequest" },
+        { "$ref": "#/$defs/ExportDiagnosticsRequest" },
+        { "$ref": "#/$defs/McpConfigProbeRequest" },
+        { "$ref": "#/$defs/McpConfigApplyRequest" },
+        { "$ref": "#/$defs/PromptRequest" },
+        { "$ref": "#/$defs/SessionListRequest" },
+        { "$ref": "#/$defs/SessionLoadRequest" },
+        { "$ref": "#/$defs/SessionSetConfigRequest" },
+        { "$ref": "#/$defs/AccountUsageRequest" },
+        { "$ref": "#/$defs/SessionUsageRequest" },
+        { "$ref": "#/$defs/SetPolicyModeRequest" }
+      ]
+    },
+    "ClientHello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "daemon_protocol_version", "client_name", "client_version"],
+      "properties": {
+        "type": { "const": "client_hello" },
+        "daemon_protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "client_name": { "type": "string", "minLength": 1 },
+        "client_version": { "type": "string", "minLength": 1 },
+        "last_seen_seq": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Optional last processed sequence number to immediately trigger replay after handshake."
+        }
+      }
+    },
+    "ReplayRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "after_seq"],
+      "properties": {
+        "type": { "const": "replay_request" },
+        "after_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Request buffered events with seq > after_seq."
+        },
+        "max_events": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 500
+        }
+      }
+    },
+    "ApprovalResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "approval_id", "decision"],
+      "properties": {
+        "type": { "const": "approval_response" },
+        "approval_id": { "type": "string", "minLength": 1 },
+        "decision": {
+          "type": "string",
+          "enum": ["approve_once", "deny"]
+        },
+        "selected_option_id": { "type": ["string", "null"], "maxLength": 256 },
+        "reason": { "type": ["string", "null"], "maxLength": 512 }
+      }
+    },
+    "EmergencyStopRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "mode"],
+      "properties": {
+        "type": { "const": "emergency_stop" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "mode": {
+          "type": "string",
+          "enum": ["cancel_turn", "force_kill_process_group"],
+          "description": "`cancel_turn` sends ACP session/cancel and waits grace period; `force_kill_process_group` escalates to negative PGID SIGTERM -> SIGKILL."
+        },
+        "reason": { "type": ["string", "null"], "maxLength": 512 }
+      }
+    },
+    "Ping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestamp_ms"],
+      "properties": {
+        "type": { "const": "ping" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" }
+      }
+    },
+    "StatusRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "status_request" }
+      }
+    },
+    "ExportDiagnosticsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "export_diagnostics" },
+        "request_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "McpConfigProbeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "mcp_config_probe" },
+        "request_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "McpConfigApplyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "mcp_config_apply" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "target_path": { "type": ["string", "null"] }
+      }
+    },
+    "PromptRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "prompt" },
+        "session_id": { "type": ["string", "null"] },
+        "work_dir": { "type": ["string", "null"] },
+        "text": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "session_list" },
+        "request_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SessionLoadRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "session_id"],
+      "properties": {
+        "type": { "const": "session_load" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": "string", "minLength": 1 },
+        "work_dir": { "type": ["string", "null"] }
+      }
+    },
+    "SessionSetConfigRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id", "config_id", "value"],
+      "properties": {
+        "type": { "const": "session_set_config" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": ["string", "null"] },
+        "config_id": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" }
+      }
+    },
+    "AccountUsageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "account_usage" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "force_refresh": {
+          "type": "boolean",
+          "default": false,
+          "description": "Bypass 90 s TTL cache if outside the 10 s manual refresh debounce window."
+        }
+      }
+    },
+    "SessionUsageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "request_id"],
+      "properties": {
+        "type": { "const": "session_usage" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": ["string", "null"] }
+      }
+    },
+    "SetPolicyModeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "mode"],
+      "properties": {
+        "type": { "const": "set_policy_mode" },
+        "mode": { "$ref": "#/$defs/SessionPolicyMode" },
+        "session_id": { "type": ["string", "null"] }
+      }
+    },
+    "ServerMessage": {
+      "oneOf": [
+        { "$ref": "#/$defs/ServerHello" },
+        { "$ref": "#/$defs/StatusResponse" },
+        { "$ref": "#/$defs/ReplayBegin" },
+        { "$ref": "#/$defs/ReplayEnd" },
+        { "$ref": "#/$defs/TurnStatusEvent" },
+        { "$ref": "#/$defs/ApprovalRequestEvent" },
+        { "$ref": "#/$defs/ApprovalResolvedEvent" },
+        { "$ref": "#/$defs/EmergencyStopAckEvent" },
+        { "$ref": "#/$defs/ToolProgressEvent" },
+        { "$ref": "#/$defs/RpcResultEvent" },
+        { "$ref": "#/$defs/UsageUpdateEvent" },
+        { "$ref": "#/$defs/AcpFrameEvent" },
+        { "$ref": "#/$defs/ErrorMessage" },
+        { "$ref": "#/$defs/Pong" }
+      ]
+    },
+    "ServerHello": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "daemon_protocol_version",
+        "daemon_version",
+        "pid",
+        "active_turn",
+        "latest_seq",
+        "earliest_replay_seq",
+        "pending_approvals"
+      ],
+      "properties": {
+        "type": { "const": "server_hello" },
+        "daemon_protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
+        "daemon_version": { "type": "string", "minLength": 1 },
+        "agy_version": { "type": ["string", "null"] },
+        "pid": { "type": "integer", "minimum": 1 },
+        "active_turn": { "$ref": "#/$defs/ActiveTurnStatus" },
+        "latest_seq": { "type": "integer", "minimum": 0 },
+        "earliest_replay_seq": { "type": "integer", "minimum": 0 },
+        "pending_approvals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ApprovalPayload" }
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "replay": { "type": "boolean" },
+            "helper_dex_active": { "type": "boolean" },
+            "quota_query_enabled": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "ReplayBegin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "requested_after_seq",
+        "gap_detected",
+        "earliest_available_seq",
+        "event_count"
+      ],
+      "properties": {
+        "type": { "const": "replay_begin" },
+        "requested_after_seq": { "type": "integer", "minimum": 0 },
+        "gap_detected": {
+          "type": "boolean",
+          "description": "True if events after requested_after_seq were evicted from the daemon ring buffer; client should reconcile via native session/list."
+        },
+        "earliest_available_seq": { "type": "integer", "minimum": 0 },
+        "event_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ReplayEnd": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "last_replayed_seq", "live_seq"],
+      "properties": {
+        "type": { "const": "replay_end" },
+        "last_replayed_seq": { "type": "integer", "minimum": 0 },
+        "live_seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TurnStatusEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "active_turn"],
+      "properties": {
+        "type": { "const": "turn_status" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "active_turn": { "$ref": "#/$defs/ActiveTurnStatus" }
+      }
+    },
+    "ApprovalRequestEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "approval"],
+      "properties": {
+        "type": { "const": "approval_request" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "approval": { "$ref": "#/$defs/ApprovalPayload" }
+      }
+    },
+    "ApprovalResolvedEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "approval_id", "outcome"],
+      "properties": {
+        "type": { "const": "approval_resolved" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "approval_id": { "type": "string", "minLength": 1 },
+        "outcome": {
+          "type": "string",
+          "enum": ["approved", "denied", "expired", "cancelled"],
+          "description": "Fail-Closed: expired and cancelled always deny execution."
+        }
+      }
+    },
+    "EmergencyStopAckEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "request_id", "stage", "settled"],
+      "properties": {
+        "type": { "const": "emergency_stop_ack" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "acp_cancel_sent",
+            "grace_period_waiting",
+            "sigterm_pgid",
+            "sigkill_pgid",
+            "settled",
+            "no_active_turn"
+          ]
+        },
+        "settled": { "type": "boolean" },
+        "message": { "type": ["string", "null"] }
+      }
+    },
+    "UsageUpdateEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "source"],
+      "properties": {
+        "type": { "const": "usage_update" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "source": {
+          "type": "string",
+          "enum": ["acp_live", "transcript_reconciled"]
+        },
+        "context_window": { "$ref": "#/$defs/ContextWindowUsage" },
+        "turn_usage": { "$ref": "#/$defs/TurnUsage" },
+        "session_usage": { "$ref": "#/$defs/SessionUsage" }
+      }
+    },
+    "StatusResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "status"],
+      "properties": {
+        "type": { "const": "status_response" },
+        "status": { "type": "object" }
+      }
+    },
+    "ToolProgressEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "call_id", "tool_name", "stage"],
+      "properties": {
+        "type": { "const": "tool_progress" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "call_id": { "type": "string", "minLength": 1 },
+        "tool_name": { "type": "string", "minLength": 1 },
+        "stage": { "type": "string", "minLength": 1 },
+        "overlay": { "type": ["object", "null"] }
+      }
+    },
+    "RpcResultEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "request_id", "rpc", "ok", "payload"],
+      "properties": {
+        "type": { "const": "rpc_result" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "rpc": { "type": "string", "minLength": 1 },
+        "ok": { "type": "boolean" },
+        "payload": {}
+      }
+    },
+    "AcpFrameEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "seq", "timestamp_ms", "frame"],
+      "properties": {
+        "type": { "const": "acp_frame" },
+        "seq": { "$ref": "#/$defs/SeqNumber" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" },
+        "session_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "frame": {
+          "type": "object",
+          "description": "Tolerant passthrough JSON-RPC frame from `agy acp --stdio`."
+        }
+      }
+    },
+    "ErrorMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "code", "message", "recoverable"],
+      "properties": {
+        "type": { "const": "error" },
+        "request_id": { "type": ["string", "null"] },
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" },
+        "recoverable": { "type": "boolean" }
+      }
+    },
+    "Pong": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestamp_ms"],
+      "properties": {
+        "type": { "const": "pong" },
+        "timestamp_ms": { "$ref": "#/$defs/TimestampMs" }
+      }
+    }
+  }
+}

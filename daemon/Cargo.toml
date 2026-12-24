@@ -1,0 +1,40 @@
+[package]
+name = "agyd"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Root-only on-device Android daemon and MCP bridge for unmodified official Antigravity CLI (agy)"
+repository = "https://github.com/COMICFLY/agyd"
+readme = "README.md"
+
+[[bin]]
+name = "agyd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+quick-xml = "0.42"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "signal", "sync", "time", "fs"] }
+tokio-tungstenite = "0.30"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.image]
+opt-level = 3

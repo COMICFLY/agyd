@@ -1,0 +1,1097 @@
+package io.github.comicfly.agyd.state
+
+import io.github.comicfly.agyd.data.protocol.ActiveTurnStatus
+import io.github.comicfly.agyd.data.protocol.ApprovalPayload
+import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
+import io.github.comicfly.agyd.data.protocol.DaemonEvent
+import io.github.comicfly.agyd.data.protocol.InputOverlayEvent
+import io.github.comicfly.agyd.data.protocol.ModelChoice
+import io.github.comicfly.agyd.data.protocol.ModelUsageSubtotal
+import io.github.comicfly.agyd.data.protocol.ServerHello
+import io.github.comicfly.agyd.data.protocol.SessionConfigState
+import io.github.comicfly.agyd.data.protocol.SessionSummary
+import io.github.comicfly.agyd.data.protocol.SessionUsage
+import io.github.comicfly.agyd.data.protocol.SlashCommandInfo
+import io.github.comicfly.agyd.data.protocol.TodoStepItem
+import io.github.comicfly.agyd.data.protocol.TurnUsage
+import io.github.comicfly.agyd.data.remote.AntigravityRemoteClient
+import io.github.comicfly.agyd.data.remote.RemoteDiffLine
+import io.github.comicfly.agyd.data.remote.RemoteMessageStep
+import io.github.comicfly.agyd.data.remote.RemoteStepRole
+import io.github.comicfly.agyd.data.remote.RemoteStepsBatch
+import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
+import io.github.comicfly.agyd.ui.glass.CalloutKind
+import io.github.comicfly.agyd.ui.glass.MarkdownBlock
+import io.github.comicfly.agyd.ui.glass.TaskItemStatus
+import io.github.comicfly.agyd.ui.glass.parseMarkdownBlocks
+import io.github.comicfly.agyd.ui.screens.ArtifactPreviewKind
+import io.github.comicfly.agyd.ui.screens.ComposerTrigger
+import io.github.comicfly.agyd.ui.screens.DEFAULT_WORK_DIR_GROUP_KEY
+import io.github.comicfly.agyd.ui.screens.DisplayTimelineEntry
+import io.github.comicfly.agyd.ui.screens.applyComposerSuggestion
+import io.github.comicfly.agyd.ui.screens.artifactKindShortBadge
+import io.github.comicfly.agyd.ui.screens.buildDisplayTimelineEntries
+import io.github.comicfly.agyd.ui.screens.detectArtifactPreviewKind
+import io.github.comicfly.agyd.ui.screens.detectComposerTrigger
+import io.github.comicfly.agyd.ui.screens.formatProcessGroupSummary
+import io.github.comicfly.agyd.ui.screens.groupSessionsByWorkDir
+import io.github.comicfly.agyd.ui.screens.highlightCodeLines
+import io.github.comicfly.agyd.ui.screens.summarizeSystemNotice
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AgydReducerTest {
+
+    @Test
+    fun connectedAndApprovalLifecycleTransitionsWorkCleanly() {
+        var st = AgydUiState()
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.Connected(
+                ServerHello(
+                    daemonProtocolVersion = 1,
+                    daemonVersion = "0.1.0",
+                    agyVersion = "1.5.25",
+                    pid = 999,
+                    activeTurn = ActiveTurnStatus(state = "running", activeTool = "root_shell")
+                )
+            )
+        )
+        assertEquals(DaemonConnectionState.CONNECTED, st.connectionState)
+        assertEquals("1.5.25", st.agyVersion)
+        assertTrue(st.activeTurn.isActive)
+
+        val apr = ApprovalPayload(
+            approvalId = "apr-1",
+            toolName = "root_shell",
+            riskCategory = "dangerous_shell",
+            riskLevel = "critical",
+            summary = "pm uninstall",
+            requiresExplicitConfirm = true
+        )
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.ApprovalRequested(2, apr))
+        assertEquals(1, st.pendingApprovals.size)
+
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.ApprovalResolved(3, "apr-1", "denied"))
+        assertTrue(st.pendingApprovals.isEmpty())
+    }
+
+    @Test
+    fun toolCardsDefaultCollapseUiTreeAndAttachOverlayOntoLastScreenCapture() {
+        var st = AgydUiState()
+
+        // 1. ui_tree defaults to collapsed
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.ToolProgress(1, "c1", "ui_tree", "completed", null)
+        )
+        val uiCard = st.timeline.single() as ChatTimelineItem.ToolCard
+        assertTrue(uiCard.defaultCollapsed)
+        assertFalse(uiCard.expanded)
+        st = AgydReducer.toggleToolCard(st, uiCard.id)
+        assertTrue((st.timeline.single() as ChatTimelineItem.ToolCard).expanded)
+
+        // 2. screen_capture followed by input_action tap attaches overlay onto screenshot card
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.ToolOutput(
+                seq = 2,
+                callId = "c2",
+                toolName = "screen_capture",
+                content = "1440x3200 -> 486x1080",
+                imageBase64 = "AAAA",
+                origWidth = 1440,
+                origHeight = 3200,
+                scaledWidth = 486,
+                scaledHeight = 1080
+            )
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.ToolProgress(
+                seq = 3,
+                callId = "c3",
+                toolName = "input_action",
+                stage = "completed",
+                overlay = InputOverlayEvent(action = "tap", x = 720, y = 1600, normX = 0.5f, normY = 0.5f)
+            )
+        )
+        val shotCard = st.timeline.first { it is ChatTimelineItem.ToolCard && it.toolName == "screen_capture" } as ChatTimelineItem.ToolCard
+        assertEquals(1, shotCard.overlays.size)
+        assertEquals(0.5f, shotCard.overlays[0].normX)
+    }
+
+    @Test
+    fun streamingTextMergesIntoSingleCohesiveAssistantMessage() {
+        var st = AgydUiState()
+        st = AgydReducer.appendStreamedParagraphs(st, "\n\nFirst paragraph.\n\nSecond ")
+        st = AgydReducer.appendStreamedParagraphs(st, "paragraph continues.")
+        assertEquals(1, st.timeline.size)
+        val msg = st.timeline.single() as ChatTimelineItem.AssistantParagraph
+        assertEquals("First paragraph.\n\nSecond paragraph continues.", msg.text)
+        assertTrue(msg.isStreaming)
+    }
+
+    @Test
+    fun thinkingToolCallAndCompactionStatesReduceCleanly() {
+        var st = AgydUiState(activeTurn = ActiveTurnStatus(state = "running", sessionId = "s1"), currentSessionId = "s1")
+
+        // 1. Streaming thought chunks accumulate and switch modelPhase to THINKING
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.ThoughtDelta(1, "s1", "先分析需求，"))
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.ThoughtDelta(2, "s1", "再调用工具。"))
+        assertEquals(ModelActivityPhase.THINKING, st.modelPhase)
+        val think = st.timeline.single() as ChatTimelineItem.ThinkingBlock
+        assertEquals("先分析需求，再调用工具。", think.text)
+        assertTrue(think.isThinking)
+
+        // 2. ACP tool_call finalizes ThinkingBlock and adds collapsed ToolCard
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 3,
+                sessionId = "s1",
+                callId = "tc-1",
+                title = "Read MainActivity.kt",
+                kind = "read",
+                status = "in_progress",
+                inputSummary = "{\"path\":\"MainActivity.kt\"}",
+                locations = listOf("app/MainActivity.kt:10")
+            )
+        )
+        assertEquals(ModelActivityPhase.TOOL_CALLING, st.modelPhase)
+        assertFalse((st.timeline[0] as ChatTimelineItem.ThinkingBlock).isThinking)
+        val tc = st.timeline[1] as ChatTimelineItem.ToolCard
+        assertEquals("Read MainActivity.kt", tc.title)
+        assertEquals("in_progress", tc.stage)
+        assertFalse(tc.expanded)
+
+        // 3. ACP tool_call_update updates the same ToolCard in-place
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 4,
+                sessionId = "s1",
+                callId = "tc-1",
+                title = "",
+                status = "completed",
+                outputSummary = "package io.github.comicfly.agyd"
+            )
+        )
+        val tcDone = st.timeline[1] as ChatTimelineItem.ToolCard
+        assertEquals("completed", tcDone.stage)
+        assertEquals("package io.github.comicfly.agyd", tcDone.outputText)
+        assertEquals(ModelActivityPhase.WAITING, st.modelPhase)
+
+        // 4. Auto-compaction detection on large context token drop
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.UsageUpdated(5, ContextWindowUsage(80_000, 200_000, 0.40)))
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.UsageUpdated(6, ContextWindowUsage(22_000, 200_000, 0.11)))
+        val compact = st.timeline.last() as ChatTimelineItem.CompactionNotice
+        assertEquals(80_000L, compact.beforeTokens)
+        assertEquals(22_000L, compact.afterTokens)
+    }
+
+    @Test
+    fun markdownSplitterPreservesFencedCodeBlocksAndParserHandlesRichElements() {
+        val md = """
+            ### 标题
+
+            ```kotlin
+            fun a() = 1
+
+            fun b() = 2
+            ```
+
+            | 项 | 状态 |
+            | --- | --- |
+            | Markdown | 已适配 |
+
+            > 引用说明
+
+            - 列表 1
+            - 列表 2
+        """.trimIndent()
+
+        val parts = AgydReducer.splitMarkdownSafeParagraphs(md)
+        // The fenced code block with an internal blank line must stay intact as one paragraph!
+        assertTrue(parts.any { it.contains("fun a() = 1\n\nfun b() = 2") })
+
+        val blocks = parseMarkdownBlocks(md)
+        assertTrue(blocks.any { it is MarkdownBlock.Heading && it.level == 3 })
+        assertTrue(blocks.any { it is MarkdownBlock.CodeBlock && it.language == "kotlin" })
+        assertTrue(blocks.any { it is MarkdownBlock.Table && it.headers == listOf("项", "状态") })
+        assertTrue(blocks.any { it is MarkdownBlock.Blockquote })
+        assertTrue(blocks.any { it is MarkdownBlock.BulletList && it.items.size == 2 })
+    }
+
+    @Test
+    fun usageUpdateSeparatesContextWindowTurnUsageAndSessionUsageWithoutZeroFilling() {
+        var st = AgydUiState(currentSessionId = "s1")
+        val ctx = ContextWindowUsage(usedTokens = 12_000, maxTokens = 200_000, fillRatio = 0.06)
+        val turn = TurnUsage(
+            uncachedInputTokens = 1_500,
+            cacheReadTokens = 4_500,
+            cacheWriteTokens = null,
+            outputTokens = 600,
+            thinkingTokens = null,
+            stepCount = 2
+        )
+        val sess = SessionUsage(
+            uncachedInputTokens = 5_000,
+            cacheReadTokens = 15_000,
+            cacheWriteTokens = null,
+            outputTokens = 2_400,
+            thinkingTokens = 800,
+            turnCount = 3,
+            stepCount = 7,
+            cacheHitRatio = 0.75,
+            byModel = listOf(
+                ModelUsageSubtotal(
+                    model = "gemini-2.5-pro",
+                    uncachedInputTokens = 5_000,
+                    cacheReadTokens = 15_000,
+                    outputTokens = 2_400,
+                    thinkingTokens = 800
+                )
+            ),
+            turns = listOf(turn)
+        )
+
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.UsageUpdated(
+                seq = 10,
+                contextWindow = ctx,
+                turnUsage = turn,
+                sessionUsage = sess,
+                source = "transcript_reconciled"
+            )
+        )
+        assertEquals(12_000L, st.contextWindow?.usedTokens)
+        assertEquals(1_500L, st.turnUsage?.uncachedInputTokens)
+        assertEquals(6_600L, st.turnUsage?.reportedTotalTokens)
+        assertEquals(0.75, st.turnUsage?.cacheHitRatio ?: 0.0, 1e-6)
+        assertEquals(null, st.turnUsage?.cacheWriteTokens)
+        assertEquals(null, st.turnUsage?.thinkingTokens)
+        assertEquals(5_000L, st.sessionUsage?.uncachedInputTokens)
+        assertEquals(7L, st.sessionUsage?.stepCount)
+        assertEquals(23_200L, st.sessionUsage?.reportedTotalTokens)
+        assertEquals(0.75, st.sessionUsage?.cacheHitRatio ?: 0.0, 1e-6)
+        assertEquals(1, st.sessionUsage?.byModel?.size)
+        assertEquals(1, st.sessionUsage?.turns?.size)
+    }
+
+    @Test
+    fun markdownSpecialBlocksAndTodoChecklistEventsParseAndUpdateInPlace() {
+        val md = """
+            - [x] 已完成任务
+            - [/] 进行中任务
+            - [ ] 待处理任务
+            - [-] 已跳过任务
+
+            > [!WARNING]
+            > 请先备份配置文件
+
+            <details>
+            <summary>查看日志片段</summary>
+            正文内容
+            </details>
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(md)
+        val tasks = blocks.filterIsInstance<MarkdownBlock.TaskList>().single()
+        assertEquals(4, tasks.items.size)
+        assertEquals(TaskItemStatus.DONE, tasks.items[0].status)
+        assertEquals(TaskItemStatus.IN_PROGRESS, tasks.items[1].status)
+        assertEquals(TaskItemStatus.PENDING, tasks.items[2].status)
+        assertEquals(TaskItemStatus.CANCELLED, tasks.items[3].status)
+
+        val callout = blocks.filterIsInstance<MarkdownBlock.Callout>().single()
+        assertEquals(CalloutKind.WARNING, callout.kind)
+        assertTrue(callout.body.contains("请先备份配置文件"))
+
+        val details = blocks.filterIsInstance<MarkdownBlock.DetailsBlock>().single()
+        assertEquals("查看日志片段", details.summary)
+        assertEquals("正文内容", details.body)
+
+        // Native update_steps TodoChecklistCard updates in-place within the same turn
+        var st = AgydUiState(
+            currentSessionId = "s1",
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "s1"),
+            timeline = listOf(ChatTimelineItem.UserParagraph("u1", "列出 todo"))
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.TodoListUpdated(
+                seq = 1,
+                sessionId = "s1",
+                callId = "tc-1",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("步骤一", "in_progress"), TodoStepItem("步骤二", "pending"))
+            )
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.TodoListUpdated(
+                seq = 2,
+                sessionId = "s1",
+                callId = "tc-2",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("步骤一", "done"), TodoStepItem("步骤二", "in_progress"))
+            )
+        )
+        val cards = st.timeline.filterIsInstance<ChatTimelineItem.TodoChecklistCard>()
+        assertEquals(1, cards.size)
+        assertEquals("done", cards.single().steps[0].status)
+        assertEquals("in_progress", cards.single().steps[1].status)
+    }
+
+    @Test
+    fun usageAndTurnStatusAreIsolatedPerSessionAndNeverWipeNewSessionTimeline() {
+        val turnA = TurnUsage(turnIndex = 1, model = "gemini-4-neon-high", uncachedInputTokens = 10_000, cacheReadTokens = 20_000, outputTokens = 1_500, stepCount = 3)
+        val sessA = SessionUsage(uncachedInputTokens = 10_000, cacheReadTokens = 20_000, outputTokens = 1_500, turnCount = 1, stepCount = 3, turns = listOf(turnA))
+        val turnB = TurnUsage(turnIndex = 1, model = "claude-opus-5-5-high", uncachedInputTokens = 5_000, cacheReadTokens = 40_000, outputTokens = 800, stepCount = 2)
+        val sessB = SessionUsage(uncachedInputTokens = 5_000, cacheReadTokens = 40_000, outputTokens = 800, turnCount = 1, stepCount = 2, turns = listOf(turnB))
+
+        // 1. User is viewing session A; background usage_update for session B must NOT overwrite A's active usage.
+        var st = AgydUiState(
+            currentSessionId = "sess-A",
+            contextWindow = ContextWindowUsage(usedTokens = 48_000, maxTokens = 1_048_576, fillRatio = 0.045),
+            turnUsage = turnA,
+            sessionUsage = sessA,
+            sessionTimelines = mapOf("sess-A" to listOf(ChatTimelineItem.UserParagraph("uA", "hello A")))
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.UsageUpdated(
+                seq = 20,
+                contextWindow = ContextWindowUsage(usedTokens = 13_000, maxTokens = 1_048_576, fillRatio = 0.012),
+                turnUsage = turnB,
+                sessionUsage = sessB,
+                source = "transcript_reconciled",
+                sessionId = "sess-B"
+            )
+        )
+        assertEquals(48_000L, st.contextWindow?.usedTokens)
+        assertEquals(10_000L, st.sessionUsage?.uncachedInputTokens)
+        assertEquals(13_000L, st.sessionContextWindows["sess-B"]?.usedTokens)
+        assertEquals(5_000L, st.sessionUsages["sess-B"]?.uncachedInputTokens)
+
+        // 2. Background TurnStatusUpdated must NOT hijack an empty NewSession or wipe sess-A's cached timeline.
+        var newSessState = AgydUiState(
+            currentSessionId = null,
+            timeline = emptyList(),
+            sessionTimelines = mapOf("sess-A" to listOf(ChatTimelineItem.UserParagraph("uA", "hello A")))
+        )
+        newSessState = AgydReducer.reduceDaemonEvent(
+            newSessState,
+            DaemonEvent.TurnStatusUpdated(
+                seq = 21,
+                activeTurn = ActiveTurnStatus(state = "running", sessionId = "sess-A")
+            )
+        )
+        assertEquals(null, newSessState.currentSessionId)
+        assertTrue(newSessState.timeline.isEmpty())
+        assertEquals(1, newSessState.sessionTimelines["sess-A"]?.size)
+
+        // 3. When user sends a prompt in a brand-new session (currentSessionId == null && timeline has UserParagraph),
+        //    TurnStatusUpdated binds the new session ID and keeps the UserParagraph intact.
+        var freshPromptState = AgydUiState(
+            currentSessionId = null,
+            timeline = listOf(ChatTimelineItem.UserParagraph("uNew", "分析屏幕"))
+        )
+        freshPromptState = AgydReducer.reduceDaemonEvent(
+            freshPromptState,
+            DaemonEvent.TurnStatusUpdated(
+                seq = 22,
+                activeTurn = ActiveTurnStatus(state = "running", sessionId = "sess-NEW")
+            )
+        )
+        assertEquals("sess-NEW", freshPromptState.currentSessionId)
+        assertEquals(1, freshPromptState.timeline.count { it is ChatTimelineItem.UserParagraph })
+        assertEquals(1, freshPromptState.sessionTimelines["sess-NEW"]?.count { it is ChatTimelineItem.UserParagraph })
+    }
+
+    @Test
+    fun buildDisplayTimelineEntriesEmitsTurnUsageFooterForSingleTurnAndHeadlessTimelines() {
+        val turn1 = TurnUsage(
+            turnIndex = 1,
+            model = "gemini-4-neon-high",
+            uncachedInputTokens = 17_502,
+            cacheReadTokens = 25_179,
+            outputTokens = 2_353,
+            stepCount = 4
+        )
+        val sessUsage = SessionUsage(
+            uncachedInputTokens = 17_502,
+            cacheReadTokens = 25_179,
+            outputTokens = 2_353,
+            turnCount = 1,
+            stepCount = 4,
+            cacheHitRatio = 0.59,
+            turns = listOf(turn1)
+        )
+
+        // Case 1: Normal brand-new 1-turn conversation
+        val normalTimeline = listOf(
+            ChatTimelineItem.UserParagraph("u1", "截取当前屏幕"),
+            ChatTimelineItem.ToolCard("t1", "c1", "screen_capture", "completed"),
+            ChatTimelineItem.AssistantParagraph("a1", "界面包含 4 个区域。", isStreaming = false)
+        )
+        val normalEntries = buildDisplayTimelineEntries(
+            timeline = normalTimeline,
+            sessionUsage = sessUsage,
+            latestTurnUsage = turn1,
+            isTurnActive = false
+        )
+        val normalFooter = normalEntries.last() as DisplayTimelineEntry.TurnUsageFooter
+        assertEquals(1, normalFooter.turnNumber)
+        assertEquals(45_034L, normalFooter.usage.reportedTotalTokens)
+
+        // Case 2: Headless timeline (no UserParagraph in memory, e.g. reattached mid-turn) still renders tail footer
+        val headlessTimeline = listOf(
+            ChatTimelineItem.ToolCard("t1", "c1", "screen_capture", "completed"),
+            ChatTimelineItem.AssistantParagraph("a1", "界面包含 4 个区域。", isStreaming = false)
+        )
+        val headlessEntries = buildDisplayTimelineEntries(
+            timeline = headlessTimeline,
+            sessionUsage = sessUsage,
+            latestTurnUsage = turn1,
+            isTurnActive = false
+        )
+        val headlessFooter = headlessEntries.last() as DisplayTimelineEntry.TurnUsageFooter
+        assertEquals(1, headlessFooter.turnNumber)
+        assertEquals(45_034L, headlessFooter.usage.reportedTotalTokens)
+
+        // Case 3: While turn is still active, tail footer stays hidden until turn finishes
+        val activeEntries = buildDisplayTimelineEntries(
+            timeline = normalTimeline,
+            sessionUsage = sessUsage,
+            latestTurnUsage = turn1,
+            isTurnActive = true
+        )
+        assertTrue(activeEntries.none { it is DisplayTimelineEntry.TurnUsageFooter })
+    }
+
+    @Test
+    fun composerSlashAndMentionTriggersParseAndReplaceCleanly() {
+        val slash = detectComposerTrigger("/pl") as ComposerTrigger.Slash
+        assertEquals(0, slash.startIndex)
+        assertEquals("pl", slash.query)
+        assertEquals("/plan ", applyComposerSuggestion("/pl", slash, "plan"))
+
+        // Mid-sentence slash (e.g. file path) must NOT trigger slash command picker
+        assertEquals(null, detectComposerTrigger("查看 /sdcard/Download"))
+
+        // @ mention triggers anywhere after whitespace or at start
+        val mention = detectComposerTrigger("请分析 @src/Main") as ComposerTrigger.Mention
+        assertEquals(4, mention.startIndex)
+        assertEquals("src/Main", mention.query)
+        assertEquals("请分析 @src/MainActivity.kt ", applyComposerSuggestion("请分析 @src/Main", mention, "src/MainActivity.kt"))
+
+        // AvailableCommandsUpdated updates state commands cleanly
+        val st = AgydReducer.reduceDaemonEvent(
+            AgydUiState(),
+            DaemonEvent.AvailableCommandsUpdated(
+                sessionId = "s1",
+                commands = listOf(SlashCommandInfo("compact", "压缩上下文"))
+            )
+        )
+        assertEquals(1, st.availableCommands.size)
+        assertEquals("compact", st.availableCommands.single().name)
+    }
+
+    @Test
+    fun sessionsGroupByWorkDirWithDefaultAndNullMergedAndActiveFirst() {
+        val sessions = listOf(
+            SessionSummary("s1", "默认 1", null),
+            SessionSummary("s2", "默认 2", "/data/local/tmp/agyd/workspace/"),
+            SessionSummary("s3", "下载目录会话", "/sdcard/Download"),
+            SessionSummary("s4", "项目会话", "/data/local/tmp/agyd/projects")
+        )
+        val groups = groupSessionsByWorkDir(
+            sessions = sessions,
+            activeWorkDir = "/sdcard/Download"
+        )
+        assertEquals(3, groups.size)
+        // Active workspace appears first
+        assertEquals("/sdcard/Download", groups[0].groupKey)
+        assertEquals("Download", groups[0].displayName)
+        assertEquals(1, groups[0].sessions.size)
+
+        // Default & null/blank workDir merged into one "默认工作区" group
+        val defGroup = groups.first { it.groupKey == DEFAULT_WORK_DIR_GROUP_KEY }
+        assertEquals("默认工作区", defGroup.displayName)
+        assertEquals(2, defGroup.sessions.size)
+        assertTrue(defGroup.isDefault)
+    }
+
+    @Test
+    fun treeDocumentIdResolvesCommonAndroidStorageVolumes() {
+        assertEquals("/storage/emulated/0", RootRuntimeManager.resolveTreeDocumentIdToPath("primary:"))
+        assertEquals(
+            "/storage/emulated/0/Download/agyd-proj",
+            RootRuntimeManager.resolveTreeDocumentIdToPath("primary:Download/agyd-proj")
+        )
+        assertEquals(
+            "/storage/emulated/0/Documents/notes",
+            RootRuntimeManager.resolveTreeDocumentIdToPath("home:notes")
+        )
+        assertEquals(
+            "/data/local/tmp/agyd/workspace",
+            RootRuntimeManager.resolveTreeDocumentIdToPath("raw:/data/local/tmp/agyd/workspace")
+        )
+        assertEquals(
+            "/storage/1A2B-3C4D/code",
+            RootRuntimeManager.resolveTreeDocumentIdToPath("1A2B-3C4D:code")
+        )
+    }
+
+    @Test
+    fun backgroundModelProbePopulatesCatalogWithoutPollutingEmptyScreenOrPreferredModel() {
+        var st = AgydUiState(
+            currentSessionId = null,
+            backgroundModelProbeSessionId = "probe-sess-1",
+            sessionConfig = SessionConfigState(
+                currentModelValue = "claude-opus-4-6",
+                currentModelName = "claude-opus-4-6",
+                currentThoughtLevel = "high"
+            )
+        )
+
+        // Replay events from the background probe stay strictly isolated in sessionTimelines.
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.UserMessageReplay(1, "probe-sess-1", "old prompt"))
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.TextDelta(2, "probe-sess-1", "old reply"))
+        assertTrue(st.timeline.isEmpty())
+        assertEquals(null, st.currentSessionId)
+        assertEquals(2, st.sessionTimelines["probe-sess-1"]?.size)
+
+        // SessionConfigUpdated during background probe populates availableModels while preserving preferred model.
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.SessionConfigUpdated(
+                config = SessionConfigState(
+                    currentModelValue = "gemini-3-flash",
+                    currentModelName = "Gemini 3 Flash",
+                    availableModels = listOf(
+                        ModelChoice("gemini-3-flash", "Gemini 3 Flash"),
+                        ModelChoice("claude-opus-4-6", "Claude Opus 4.6")
+                    ),
+                    currentThoughtLevel = "low",
+                    availableThoughtLevels = listOf(
+                        ModelChoice("low", "Low"),
+                        ModelChoice("high", "High")
+                    )
+                ),
+                sessionId = null
+            )
+        )
+        assertEquals(2, st.sessionConfig.availableModels.size)
+        assertEquals(2, st.sessionConfig.availableThoughtLevels.size)
+        assertEquals("claude-opus-4-6", st.sessionConfig.currentModelValue)
+        assertEquals("Claude Opus 4.6", st.sessionConfig.currentModelName)
+        assertEquals("high", st.sessionConfig.currentThoughtLevel)
+
+        // SessionLoadCompleted clears the probe marker cleanly.
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.SessionLoadCompleted("probe-sess-1"))
+        assertEquals(null, st.backgroundModelProbeSessionId)
+        assertTrue(st.timeline.isEmpty())
+    }
+
+    @Test
+    fun buildDisplayTimelineEntriesMarksOnlyTrailingActiveProcessGroupAsActive() {
+        val activeSteps = listOf(
+            ChatTimelineItem.UserParagraph("u1", "检查设置页"),
+            ChatTimelineItem.ThinkingBlock("th1", "先读取文件", isThinking = false),
+            ChatTimelineItem.ToolCard("t1", "c1", "read_file", "in_progress")
+        )
+        val runningEntries = buildDisplayTimelineEntries(
+            timeline = activeSteps,
+            isTurnActive = true
+        )
+        val activeGroup = runningEntries.last() as DisplayTimelineEntry.ProcessGroup
+        assertTrue(activeGroup.isActiveGroup)
+        assertEquals(2, activeGroup.items.size)
+
+        // Once the final assistant reply arrives or the turn finishes, the process group auto-folds (isActiveGroup = false).
+        val finishedEntries = buildDisplayTimelineEntries(
+            timeline = activeSteps + ChatTimelineItem.AssistantParagraph("a1", "已检查完毕。", isStreaming = false),
+            isTurnActive = false
+        )
+        val foldedGroup = finishedEntries.filterIsInstance<DisplayTimelineEntry.ProcessGroup>().single()
+        assertFalse(foldedGroup.isActiveGroup)
+    }
+
+    @Test
+    fun localWriteFileAcpToolCallPopulatesCreateMetadataAndLineCount() {
+        var st = AgydUiState(
+            currentSessionId = "s-write",
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "s-write"),
+            timeline = listOf(ChatTimelineItem.UserParagraph("u1", "新建 ExtensionsScreen.kt"))
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 1,
+                sessionId = "s-write",
+                callId = "wf-1",
+                title = "write_file",
+                kind = "write",
+                status = "completed",
+                inputSummary = """{"Path":"d:/agyd/app/ExtensionsScreen.kt","ContentLineCount":240,"Content":"package demo\nfun ExtensionsScreen() {}"}""",
+                outputSummary = "Created file.",
+                locations = listOf("d:/agyd/app/ExtensionsScreen.kt")
+            )
+        )
+        val card = st.timeline.filterIsInstance<ChatTimelineItem.ToolCard>().single()
+        assertEquals("d:/agyd/app/ExtensionsScreen.kt", card.fileEditPath)
+        assertTrue(card.fileEditIsCreate)
+        assertEquals(240, card.fileEditAddedLines)
+        assertEquals(0, card.fileEditRemovedLines)
+        assertTrue(card.fileEditDiffLines.isNotEmpty())
+    }
+
+    @Test
+    fun buildDisplayTimelineEntriesEmitsTurnFileChangesSummaryBeforeUsageFooter() {
+        val turn1 = TurnUsage(
+            turnIndex = 1,
+            model = "gemini-4-neon-high",
+            uncachedInputTokens = 1_000,
+            cacheReadTokens = 5_000,
+            outputTokens = 500,
+            stepCount = 4
+        )
+        val timeline = listOf(
+            ChatTimelineItem.UserParagraph("u1", "新建并接入扩展页"),
+            ChatTimelineItem.ToolCard(
+                id = "t-create",
+                callId = "c1",
+                toolName = "新建 ExtensionsScreen.kt",
+                stage = "completed",
+                fileEditPath = "d:/agyd/app/ui/screens/ExtensionsScreen.kt",
+                fileEditIsCreate = true,
+                fileEditAddedLines = 320,
+                fileEditRemovedLines = 0
+            ),
+            ChatTimelineItem.ToolCard(
+                id = "t-edit-1",
+                callId = "c2",
+                toolName = "编辑 ChatScreen.kt",
+                stage = "completed",
+                fileEditPath = "d:/agyd/app/ui/screens/ChatScreen.kt",
+                fileEditIsCreate = false,
+                fileEditAddedLines = 15,
+                fileEditRemovedLines = 4
+            ),
+            ChatTimelineItem.ToolCard(
+                id = "t-edit-2",
+                callId = "c3",
+                toolName = "编辑 ChatScreen.kt",
+                stage = "completed",
+                fileEditPath = "d:/agyd/app/ui/screens/ChatScreen.kt",
+                fileEditIsCreate = false,
+                fileEditAddedLines = 10,
+                fileEditRemovedLines = 2
+            ),
+            ChatTimelineItem.AssistantParagraph("a1", "已完成新建和接入。", isStreaming = false)
+        )
+
+        val entries = buildDisplayTimelineEntries(
+            timeline = timeline,
+            latestTurnUsage = turn1,
+            isTurnActive = false
+        )
+        // File edit cards stay visible directly (never swallowed into ProcessGroup)
+        assertTrue(entries.none { it is DisplayTimelineEntry.ProcessGroup })
+        val summaryIdx = entries.indexOfLast { it is DisplayTimelineEntry.TurnFileChangesSummary }
+        val usageIdx = entries.indexOfLast { it is DisplayTimelineEntry.TurnUsageFooter }
+        assertTrue(summaryIdx >= 0)
+        assertTrue(usageIdx > summaryIdx)
+
+        val summary = entries[summaryIdx] as DisplayTimelineEntry.TurnFileChangesSummary
+        assertEquals(2, summary.files.size)
+        assertEquals("ExtensionsScreen.kt", summary.files[0].fileName)
+        assertTrue(summary.files[0].isCreate)
+        assertEquals(320, summary.files[0].addedLines)
+        assertEquals("ChatScreen.kt", summary.files[1].fileName)
+        assertFalse(summary.files[1].isCreate)
+        assertEquals(25, summary.files[1].addedLines)
+        assertEquals(6, summary.files[1].removedLines)
+        assertEquals(2, summary.files[1].editCount)
+
+        // Even without usage metrics, TurnFileChangesSummary is still emitted at end of turn
+        val noUsageEntries = buildDisplayTimelineEntries(
+            timeline = timeline,
+            sessionUsage = null,
+            latestTurnUsage = null,
+            isTurnActive = false
+        )
+        assertTrue(noUsageEntries.last() is DisplayTimelineEntry.TurnFileChangesSummary)
+    }
+
+    @Test
+    fun shellRunCommandFileCreateAndModifyAreDetectedAsFileEditCards() {
+        var st = AgydUiState(
+            currentSessionId = "s-shell",
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "s-shell"),
+            timeline = listOf(ChatTimelineItem.UserParagraph("u1", "创建 numbers.txt"))
+        )
+        // Turn 4 style: seq 1 100 > /data/local/tmp/agyd/workspace/numbers.txt && wc -l ...
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 1,
+                sessionId = "s-shell",
+                callId = "sh-1",
+                title = "Create numbers.txt with 1 to 100",
+                kind = "execute",
+                status = "completed",
+                inputSummary = """{"CommandLine":"seq 1 100 > /data/local/tmp/agyd/workspace/numbers.txt && wc -l /data/local/tmp/agyd/workspace/numbers.txt","toolSummary":"Create numbers.txt with 1 to 100"}""",
+                outputSummary = "Command exited with code 0.\n\nCommand output:\n100 /data/local/tmp/agyd/workspace/numbers.txt\n"
+            )
+        )
+        // Turn 5 style: tac ... > ...tmp && mv ...tmp .../numbers.txt
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 2,
+                sessionId = "s-shell",
+                callId = "sh-2",
+                title = "Reverse numbers in numbers.txt",
+                kind = "execute",
+                status = "completed",
+                inputSummary = """{"CommandLine":"tac /data/local/tmp/agyd/workspace/numbers.txt > /data/local/tmp/agyd/workspace/numbers.txt.tmp && mv /data/local/tmp/agyd/workspace/numbers.txt.tmp /data/local/tmp/agyd/workspace/numbers.txt","toolSummary":"Reverse numbers in numbers.txt"}""",
+                outputSummary = "Command exited with code 0."
+            )
+        )
+
+        val cards = st.timeline.filterIsInstance<ChatTimelineItem.ToolCard>()
+        assertEquals(2, cards.size)
+        assertEquals("/data/local/tmp/agyd/workspace/numbers.txt", cards[0].fileEditPath)
+        assertTrue(cards[0].fileEditIsCreate)
+        assertEquals(100, cards[0].fileEditAddedLines)
+        assertEquals("/data/local/tmp/agyd/workspace/numbers.txt", cards[1].fileEditPath)
+        assertFalse(cards[1].fileEditIsCreate)
+    }
+
+    @Test
+    fun assistantFileLinkMentionFallbackPopulatesTurnFileChangesSummary() {
+        val timeline = listOf(
+            ChatTimelineItem.UserParagraph("u1", "创建 numbers.txt"),
+            ChatTimelineItem.ToolCard("t1", "c1", "run_command", "completed"),
+            ChatTimelineItem.AssistantParagraph(
+                id = "a1",
+                text = "已创建文件 [numbers.txt](file:///data/local/tmp/agyd/workspace/numbers.txt)，其中包含 100 行。",
+                isStreaming = false
+            )
+        )
+        val entries = buildDisplayTimelineEntries(timeline = timeline, isTurnActive = false)
+        val summary = entries.filterIsInstance<DisplayTimelineEntry.TurnFileChangesSummary>().single()
+        assertEquals(1, summary.files.size)
+        assertEquals("/data/local/tmp/agyd/workspace/numbers.txt", summary.files[0].path)
+        assertEquals("numbers.txt", summary.files[0].fileName)
+        assertTrue(summary.files[0].isCreate)
+    }
+
+    @Test
+    fun remoteStepWindowMergesIncrementalTailAndPrependsOlderPagesWithoutDroppingSteps() {
+        val initialBatch = RemoteStepsBatch(
+            steps = listOf(
+                RemoteMessageStep(125, "USER_INPUT", "DONE", RemoteStepRole.USER, "older question"),
+                RemoteMessageStep(198, "PLANNER_RESPONSE", "RUNNING", RemoteStepRole.ASSISTANT, "partial...")
+            ),
+            pendingInteractions = emptyList(),
+            windowStartIndex = 120,
+            windowEndIndex = 200,
+            rawCount = 80
+        )
+        val afterInit = AgydReducer.mergeRemoteStepWindow(
+            existing = emptyMap(),
+            batch = initialBatch,
+            prevWindowStart = 0,
+            prevWindowEnd = 0
+        )
+        assertEquals(120, afterInit.windowStartIndex)
+        assertEquals(200, afterInit.windowEndIndex)
+        assertEquals(listOf(125, 198), afterInit.stepsByIndex.keys.toList())
+
+        // Incremental tail poll [197, 205) updates step 198 and appends 202 without losing 125
+        val tailBatch = RemoteStepsBatch(
+            steps = listOf(
+                RemoteMessageStep(198, "PLANNER_RESPONSE", "DONE", RemoteStepRole.ASSISTANT, "final answer"),
+                RemoteMessageStep(202, "USER_INPUT", "DONE", RemoteStepRole.USER, "follow-up")
+            ),
+            pendingInteractions = emptyList(),
+            windowStartIndex = 197,
+            windowEndIndex = 205,
+            rawCount = 8
+        )
+        val afterTail = AgydReducer.mergeRemoteStepWindow(
+            existing = afterInit.stepsByIndex,
+            batch = tailBatch,
+            prevWindowStart = afterInit.windowStartIndex,
+            prevWindowEnd = afterInit.windowEndIndex
+        )
+        assertTrue(afterTail.changed)
+        assertEquals(120, afterTail.windowStartIndex)
+        assertEquals(205, afterTail.windowEndIndex)
+        assertEquals("final answer", afterTail.stepsByIndex[198]?.text)
+        assertEquals(listOf(125, 198, 202), afterTail.stepsByIndex.keys.toList())
+
+        // Prepending older page [60, 120) lowers windowStartIndex to 60 and keeps tail intact
+        val olderBatch = RemoteStepsBatch(
+            steps = listOf(
+                RemoteMessageStep(70, "USER_INPUT", "DONE", RemoteStepRole.USER, "very first msg")
+            ),
+            pendingInteractions = emptyList(),
+            windowStartIndex = 60,
+            windowEndIndex = 120,
+            rawCount = 60
+        )
+        val afterOlder = AgydReducer.mergeRemoteStepWindow(
+            existing = afterTail.stepsByIndex,
+            batch = olderBatch,
+            prevWindowStart = afterTail.windowStartIndex,
+            prevWindowEnd = afterTail.windowEndIndex
+        )
+        assertEquals(60, afterOlder.windowStartIndex)
+        assertEquals(205, afterOlder.windowEndIndex)
+        assertEquals(listOf(70, 125, 198, 202), afterOlder.stepsByIndex.keys.toList())
+    }
+
+    @Test
+    fun processGroupSummaryFormatsOfficialSevenFamilyGrammar() {
+        val pureThink = formatProcessGroupSummary(
+            thinkingBlocks = listOf(ChatTimelineItem.ThinkingBlock("th1", "abc", isThinking = false, durationMs = 3_500L)),
+            toolCards = emptyList(),
+            runningThinking = null,
+            runningTool = null,
+            hasFailedTool = false,
+            hasWaitingTool = false,
+            totalDurationMs = 3_500L,
+            totalStepCount = 1
+        )
+        assertEquals("已思考 3.5s", pureThink)
+
+        val readCards = listOf(
+            ChatTimelineItem.ToolCard("t1", "c1", "read_file", "completed", kind = "read"),
+            ChatTimelineItem.ToolCard("t2", "c2", "read_file", "completed", kind = "read"),
+            ChatTimelineItem.ToolCard("t3", "c3", "read_file", "completed", kind = "read")
+        )
+        val singleFamily = formatProcessGroupSummary(
+            thinkingBlocks = emptyList(),
+            toolCards = readCards,
+            runningThinking = null,
+            runningTool = null,
+            hasFailedTool = false,
+            hasWaitingTool = false,
+            totalDurationMs = 2_400L,
+            totalStepCount = 3
+        )
+        assertEquals("读取文件等 3 项 · 2.4s", singleFamily)
+
+        val mixedCards = listOf(
+            ChatTimelineItem.ToolCard("t1", "c1", "read_file", "completed", kind = "read"),
+            ChatTimelineItem.ToolCard("t2", "c2", "run_command", "failed", kind = "execute"),
+            ChatTimelineItem.ToolCard("t3", "c3", "search_web", "completed", kind = "search")
+        )
+        val multiFamily = formatProcessGroupSummary(
+            thinkingBlocks = emptyList(),
+            toolCards = mixedCards,
+            runningThinking = null,
+            runningTool = null,
+            hasFailedTool = true,
+            hasWaitingTool = false,
+            totalDurationMs = 5_000L,
+            totalStepCount = 3
+        )
+        assertTrue(multiFamily.contains("读取文件"))
+        assertTrue(multiFamily.contains("执行命令"))
+        assertTrue(multiFamily.endsWith("· 含失败"))
+    }
+
+    @Test
+    fun artifactKindAndPythonMultilineSyntaxHighlighterHandlePyAndMarkdown() {
+        assertEquals(ArtifactPreviewKind.CODE, detectArtifactPreviewKind("/data/local/tmp/script.py:42"))
+        assertEquals("PY", artifactKindShortBadge("/data/local/tmp/script.py:42"))
+        assertEquals(ArtifactPreviewKind.MARKDOWN, detectArtifactPreviewKind("README.md#L10-L20"))
+        assertEquals(ArtifactPreviewKind.HTML, detectArtifactPreviewKind("index.html"))
+        assertEquals(ArtifactPreviewKind.IMAGE, detectArtifactPreviewKind("shot.png"))
+
+        val pyLines = listOf(
+            "@dataclass",
+            "def greet(name: str) -> str:",
+            "    \"\"\"Multi-line",
+            "    docstring with def keyword inside\"\"\"",
+            "    return f\"hello {name}\"  # comment"
+        )
+        val highlighted = highlightCodeLines(pyLines, "demo.py", isDark = true, searchQuery = "hello")
+        assertEquals(5, highlighted.size)
+        // Line 0: decorator @dataclass highlighted
+        assertTrue(highlighted[0].spanStyles.isNotEmpty())
+        // Line 3: inside triple-quoted docstring, styled as string/italic (not keyword)
+        assertTrue(highlighted[3].spanStyles.isNotEmpty())
+        // Line 4: keyword + f-string + comment + search highlight
+        assertTrue(highlighted[4].spanStyles.size >= 3)
+    }
+
+    @Test
+    fun remoteReadFileDecodesProto3Base64PythonContentAndPreservesPlainText() {
+        val pySource = "#!/usr/bin/env python3\ndef main():\n    print(\"你好 agyd\")\n"
+        val b64 = java.util.Base64.getEncoder().encodeToString(pySource.toByteArray(Charsets.UTF_8))
+        val decoded = AntigravityRemoteClient.decodeRemoteFilePayload(rawContent = b64)
+        assertFalse(decoded.isBinary)
+        assertEquals(pySource, decoded.text)
+
+        // Plain unencoded text (including 4-char word "pass") must remain untouched
+        val plain = AntigravityRemoteClient.decodeRemoteFilePayload(rawContent = "pass")
+        assertFalse(plain.isBinary)
+        assertEquals("pass", plain.text)
+
+        // Binary PNG bytes encoded as base64 must decode to image bytes
+        val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00)
+        val pngB64 = java.util.Base64.getEncoder().encodeToString(pngHeader)
+        val imgRes = AntigravityRemoteClient.decodeRemoteFilePayload(rawContent = pngB64, isImage = true)
+        assertTrue(imgRes.isBinary)
+        assertEquals(pngHeader.size, imgRes.bytes?.size)
+    }
+
+    @Test
+    fun localEditFilePreservesAddedAndRemovedLineCountsAcrossToolCallUpdates() {
+        var st = AgydUiState(
+            currentSessionId = "s-edit",
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "s-edit"),
+            timeline = listOf(ChatTimelineItem.UserParagraph("u1", "修改代码"))
+        )
+        // Initial tool_call with precomputed AddedLines/RemovedLines (simulating large truncated edit)
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 1,
+                sessionId = "s-edit",
+                callId = "ef-1",
+                title = "edit_file",
+                kind = "edit",
+                status = "in_progress",
+                inputSummary = """{"Path":"/data/local/tmp/agyd/workspace/app.py","AddedLines":18,"RemovedLines":5}""",
+                locations = listOf("/data/local/tmp/agyd/workspace/app.py")
+            )
+        )
+        // Completion update without repeating inputSummary must NOT wipe out +18/-5
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.AcpToolCall(
+                seq = 2,
+                sessionId = "s-edit",
+                callId = "ef-1",
+                title = "edit_file",
+                kind = "edit",
+                status = "completed",
+                outputSummary = "Applied 2 edits."
+            )
+        )
+        val card = st.timeline.filterIsInstance<ChatTimelineItem.ToolCard>().single()
+        assertEquals("/data/local/tmp/agyd/workspace/app.py", card.fileEditPath)
+        assertEquals(18, card.fileEditAddedLines)
+        assertEquals(5, card.fileEditRemovedLines)
+    }
+
+    @Test
+    fun remoteDiffParsersExtractAddedAndRemovedLinesFromUnifiedAndOldNewDiffs() {
+        val unified = """
+            --- a/src/demo.py
+            +++ b/src/demo.py
+            @@ -1,3 +1,4 @@
+             def main():
+            -    print("old")
+            +    print("new1")
+            +    print("new2")
+        """.trimIndent()
+        val out1 = mutableListOf<RemoteDiffLine>()
+        val (a1, r1) = AntigravityRemoteClient.parseUnifiedDiffText(unified, out1)
+        assertEquals(2, a1)
+        assertEquals(1, r1)
+        assertEquals(listOf("hunk", "context", "removed", "added", "added"), out1.map { it.kind })
+        assertEquals("    print(\"old\")", out1[2].text)
+        assertEquals("    print(\"new1\")", out1[3].text)
+
+        val out2 = mutableListOf<RemoteDiffLine>()
+        val (a2, r2) = AntigravityRemoteClient.computeLineDiff(
+            oldText = "line1\noldA\noldB\nline4",
+            newText = "line1\nnewA\nline4",
+            outLines = out2
+        )
+        assertEquals(1, a2)
+        assertEquals(2, r2)
+        assertEquals(2, out2.count { it.kind == "removed" })
+        assertEquals(1, out2.count { it.kind == "added" })
+
+        val multiGit = """
+            diff --git a/a.kt b/a.kt
+            --- a/a.kt
+            +++ b/a.kt
+            @@ -1 +1 @@
+            -val x = 1
+            +val x = 2
+            diff --git a/b.py b/b.py
+            new file mode 100644
+            --- /dev/null
+            +++ b/b.py
+            @@ -0,0 +1,2 @@
+            +print("hi")
+            +print("bye")
+        """.trimIndent()
+        val parsedFiles = AntigravityRemoteClient.parseMultiFileGitDiff(multiGit)
+        assertEquals(2, parsedFiles.size)
+        assertEquals("a.kt", parsedFiles[0].path)
+        assertEquals(1, parsedFiles[0].addedLines)
+        assertEquals(1, parsedFiles[0].removedLines)
+        assertEquals("b.py", parsedFiles[1].path)
+        assertTrue(parsedFiles[1].isCreate)
+        assertEquals(2, parsedFiles[1].addedLines)
+    }
+
+    @Test
+    fun consecutiveErrorNoticesGroupTogetherAndSummarizeCleanly() {
+        val timeline = listOf(
+            ChatTimelineItem.UserParagraph("u1", "继续"),
+            ChatTimelineItem.SystemNotice("e1", "断线重连中（第 1/3 次）：upstream timeout", isError = true),
+            ChatTimelineItem.SystemNotice("e2", "断线重连中（第 2/3 次）：{\"error\":{\"message\":\"connection reset\"}}", isError = true),
+            ChatTimelineItem.AssistantParagraph("a1", "已恢复", isStreaming = false)
+        )
+        val entries = buildDisplayTimelineEntries(timeline = timeline, isTurnActive = false)
+        val errGroups = entries.filterIsInstance<DisplayTimelineEntry.SystemNoticeGroup>()
+        assertEquals(1, errGroups.size)
+        assertEquals(2, errGroups.single().items.size)
+        assertTrue(errGroups.single().isError)
+
+        val (badge1, summary1) = summarizeSystemNotice("断线重连中（第 2/3 次）：upstream EOF\nstack line 2", isError = true)
+        assertEquals("断线重连", badge1)
+        assertTrue(summary1.contains("第 2/3 次"))
+        assertFalse(summary1.contains("stack line 2"))
+
+        val (badge2, summary2) = summarizeSystemNotice("""{"error":{"code":500,"message":"Internal upstream failure"}}""", isError = true)
+        assertEquals("错误", badge2)
+        assertEquals("Internal upstream failure", summary2)
+    }
+
+    @Test
+    fun semVerComparisonAndSha256SumsParsingHandleReleaseUpdates() {
+        assertTrue(RootRuntimeManager.isVersionNewer("v0.2.0", "0.1.0-debug"))
+        assertTrue(RootRuntimeManager.isVersionNewer("1.5.30", "1.5.29"))
+        assertFalse(RootRuntimeManager.isVersionNewer("v0.1.0", "0.1.0-debug"))
+        assertFalse(RootRuntimeManager.isVersionNewer("1.5.25", "1.5.29"))
+        assertTrue(RootRuntimeManager.isVersionNewer("1.5.29", null))
+
+        val sums = """
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  agyd-v0.2.0-aarch64-linux-musl
+            bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *agyd-v0.2.0-arm64-v8a.apk
+        """.trimIndent()
+        assertEquals(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            RootRuntimeManager.parseSha256Sums(sums, "agyd-v0.2.0-arm64-v8a.apk")
+        )
+        assertEquals(null, RootRuntimeManager.parseSha256Sums(sums, "other.apk"))
+    }
+}

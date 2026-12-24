@@ -1,0 +1,50 @@
+# Secrets, signing material, and sensitive runtime/debug artifacts (NEVER COMMIT)
+key.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+.env
+.env.*
+runtime.json
+.runtime.json.tmp
+acp_wire.log
+*.wire.log
+local.properties
+
+# Rust / Cargo
+/daemon/target/
+**/target/
+**/*.rs.bk
+
+# Android / Gradle
+/app/.gradle/
+/app/build/
+/app/*/build/
+/app/.cxx/
+/app/captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Helper (Phase 2)
+/helper/build/
+/helper/out/
+
+# Release / packaging outputs
+/dist/
+/app/app/src/main/assets/bin/agyd
+SHA256SUMS.txt
+*.zip
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local developer handoff / scratch notes
+HANDOFF.md

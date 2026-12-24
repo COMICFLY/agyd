@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/COMICFLY/agyd/protocol/mcp-tools.schema.json",
+  "title": "agyd Phase 1 MCP Tools Schema",
+  "description": "Input parameter schemas for the 7 Phase 1 on-device Android MCP tools bridged by `agyd mcp --sock <path>` -> `mcp.sock` (default `/data/local/tmp/agyd/run/mcp.sock`) -> `agyd serve`. All tools execute via argv arrays (no shell string concatenation) and are subject to Fail-Closed high-risk interception in `agyd serve`.",
+  "oneOf": [
+    { "$ref": "#/$defs/ScreenCaptureCall" },
+    { "$ref": "#/$defs/UiTreeCall" },
+    { "$ref": "#/$defs/InputActionCall" },
+    { "$ref": "#/$defs/InputUnicodeCall" },
+    { "$ref": "#/$defs/AppControlCall" },
+    { "$ref": "#/$defs/ReadNotificationsCall" },
+    { "$ref": "#/$defs/RootShellCall" }
+  ],
+  "$defs": {
+    "ScreenCaptureCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "screen_capture" },
+        "arguments": {
+          "type": "object",
+          "description": "Capture display via `screencap -p`, scale proportionally to `max_long_edge` (720-1080, default 1080), encode JPEG (default quality 70), and return image bytes plus original/scaled dimensions.",
+          "additionalProperties": false,
+          "properties": {
+            "max_long_edge": {
+              "type": "integer",
+              "minimum": 720,
+              "maximum": 1080,
+              "default": 1080
+            },
+            "jpeg_quality": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 95,
+              "default": 70
+            },
+            "display_id": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          }
+        }
+      }
+    },
+    "UiTreeCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "ui_tree" },
+        "arguments": {
+          "type": "object",
+          "description": "Dump Android UI XML via `uiautomator dump /dev/tty`, stream-parse with `quick-xml`, prune invisible and empty non-clickable containers, and return compact JSON with bounds and center [x, y].",
+          "additionalProperties": false,
+          "properties": {
+            "max_nodes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 300
+            },
+            "include_invisible": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        }
+      }
+    },
+    "InputActionCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "input_action" },
+        "arguments": {
+          "type": "object",
+          "description": "Dispatch Android touch/swipe/keyevent gestures and emit normalized coordinate overlays over `app_ws`.",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["tap", "long_press", "swipe", "keyevent"]
+            },
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "start_x": { "type": "integer", "minimum": 0 },
+            "start_y": { "type": "integer", "minimum": 0 },
+            "end_x": { "type": "integer", "minimum": 0 },
+            "end_y": { "type": "integer", "minimum": 0 },
+            "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
+            "keycode": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "long_press": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "InputUnicodeCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "input_unicode" },
+        "arguments": {
+          "type": "object",
+          "description": "Input Unicode/CJK text via `cmd clipboard` + `input keyevent 279` (paste), with optional fallback IME switching (never uses ASCII-only `input text`).",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
+            "fallback_ime": { "type": "string", "minLength": 1 },
+            "paste_delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 80 }
+          }
+        }
+      }
+    },
+    "AppControlCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "app_control" },
+        "arguments": {
+          "type": "object",
+          "description": "Launch an app/activity, force-stop a package, list installed packages, or inspect `current_focus` foreground package and activity.",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["launch", "force_stop", "list_packages", "current_focus"]
+            },
+            "package_name": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$"
+            },
+            "activity": { "type": "string", "minLength": 1 },
+            "filter": {
+              "type": "string",
+              "enum": ["all", "third_party", "system"],
+              "default": "third_party"
+            },
+            "query": { "type": "string", "maxLength": 128 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+          }
+        }
+      }
+    },
+    "ReadNotificationsCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "read_notifications" },
+        "arguments": {
+          "type": "object",
+          "description": "Read active notifications via `dumpsys notification --noredact` with structured trimming and entry caps.",
+          "additionalProperties": false,
+          "properties": {
+            "max_entries": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+            "package_filter": { "type": "string", "maxLength": 128 },
+            "max_text_chars": { "type": "integer", "minimum": 32, "maximum": 2000, "default": 240 }
+          }
+        }
+      }
+    },
+    "RootShellCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "root_shell" },
+        "arguments": {
+          "type": "object",
+          "description": "Execute a controlled root command via explicit `program` + `args` array (zero shell string concatenation), mandatory policy gate, timeout, and 16 KiB inline cap with isolated spill files.",
+          "additionalProperties": false,
+          "required": ["program"],
+          "properties": {
+            "program": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "args": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 4096 },
+              "maxItems": 64,
+              "default": []
+            },
+            "cwd": { "type": "string", "minLength": 1, "maxLength": 1024 },
+            "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 60000, "default": 15000 }
+          }
+        }
+      }
+    }
+  }
+}

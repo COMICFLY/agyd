@@ -1,0 +1,99 @@
+name: Bug Report
+description: Report a bug in agyd (Root-only arm64-v8a Android daemon / client)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue with `agyd`.
+        - `agyd` supports **Rooted `arm64-v8a` Android 12+ (API 31+)** devices with unmodified official `agy >= 1.5.25` only.
+        - **Security Warning**: Do **NOT** report security vulnerabilities here (use GitHub Private Vulnerability Reporting in `SECURITY.md`). Never paste Bearer tokens, `runtime.json`, OAuth credentials, or unredacted `acp_wire.log` files.
+
+  - type: input
+    id: android_api
+    attributes:
+      label: Android Version & API Level
+      description: Minimum supported version is Android 12 (API 31).
+      placeholder: "e.g., Android 15 (API 35)"
+    validations:
+      required: true
+
+  - type: input
+    id: kernel_info
+    attributes:
+      label: Kernel Architecture (Bits) & Version
+      description: Output of `uname -m && uname -r` (confirm 64-bit arm64 / aarch64).
+      placeholder: "e.g., aarch64 (64-bit), 6.1.75-android14-11"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root_manager
+    attributes:
+      label: Root Manager
+      description: Select the Root solution installed on your device.
+      options:
+        - Magisk
+        - KernelSU
+        - KernelSU Next
+        - APatch
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: root_manager_version
+    attributes:
+      label: Root Manager Version
+      placeholder: "e.g., Magisk 28.1 / KernelSU 1.0.5"
+    validations:
+      required: true
+
+  - type: input
+    id: agy_version
+    attributes:
+      label: Official `agy` CLI Version
+      description: Output of `agy --version` (minimum supported version is 1.5.25).
+      placeholder: "e.g., 1.5.25"
+    validations:
+      required: true
+
+  - type: input
+    id: agyd_version
+    attributes:
+      label: "`agyd` Daemon & App Version"
+      placeholder: "e.g., v0.1.0 (commit abc1234)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description & Steps to Reproduce
+      description: Describe what happened, what you expected, and exact steps to reproduce.
+      placeholder: |
+        1. Start `agyd serve` ...
+        2. Trigger ...
+        3. Observed error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs (Optional)
+      description: Paste ONLY redacted logs. Remove Bearer tokens, `runtime.json`, API keys, personal paths, and sensitive screenshots.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Pre-Submission Verification & Log Sanitization
+      options:
+        - label: I confirm all logs and text above have been sanitized (no Bearer tokens, `runtime.json`, OAuth/API keys, personal paths, or unredacted `acp_wire.log` contents).
+          required: true
+        - label: I confirm this occurs on a Rooted `arm64-v8a` device running unmodified official `agy >= 1.5.25` (not PRoot, rootless, or a patched binary).
+          required: true

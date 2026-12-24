@@ -1,0 +1,261 @@
+package io.github.comicfly.agyd.ui
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.FileProvider
+import java.io.File
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.unit.IntOffset
+import io.github.comicfly.agyd.AgydApplication
+import io.github.comicfly.agyd.runtime.DaemonKeepAliveService
+import io.github.comicfly.agyd.state.AgydEffect
+import io.github.comicfly.agyd.state.AgydIntent
+import io.github.comicfly.agyd.state.AgydViewModel
+import io.github.comicfly.agyd.state.AppDestination
+import io.github.comicfly.agyd.ui.glass.GlassTierResolver
+import io.github.comicfly.agyd.ui.screens.ChatScreen
+import io.github.comicfly.agyd.ui.screens.ExtensionsScreen
+import io.github.comicfly.agyd.ui.screens.OnboardingScreen
+import io.github.comicfly.agyd.ui.screens.SettingsScreen
+import io.github.comicfly.agyd.ui.theme.AgydTheme
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var vm: AgydViewModel
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        vm = (application as AgydApplication).container.viewModel
+
+        setContent {
+            val state by vm.state.collectAsState()
+            val prefs = state.preferences
+
+            val glassPolicy = remember(
+                prefs.glassTierOverride,
+                prefs.powerSaveDegrade,
+                prefs.topBarProgressiveBlur,
+                prefs.glassRefractionEnabled
+            ) {
+                GlassTierResolver.resolveForContext(
+                    context = this,
+                    powerSaveDegradeEnabled = prefs.powerSaveDegrade,
+                    override = prefs.glassTierOverride,
+                    topBarProgressiveBlur = prefs.topBarProgressiveBlur,
+                    glassRefractionEnabled = prefs.glassRefractionEnabled
+                )
+            }
+
+            LaunchedEffect(Unit) {
+                vm.effects.collect { effect ->
+                    when (effect) {
+                        is AgydEffect.OpenCustomTab -> openCustomTab(effect.url)
+                        is AgydEffect.ToggleKeepAliveService -> {
+                            if (effect.enabled) {
+                                DaemonKeepAliveService.start(this@MainActivity)
+                            } else {
+                                DaemonKeepAliveService.stop(this@MainActivity)
+                            }
+                        }
+                        is AgydEffect.ShareDiagnostics -> shareRedactedDiagnostics(effect.jsonPayload)
+                        is AgydEffect.InstallApkFile -> installApkFile(effect.filePath)
+                    }
+                }
+            }
+
+            BackHandler(
+                enabled = state.destination == AppDestination.SETTINGS ||
+                    state.destination == AppDestination.EXTENSIONS ||
+                    (state.destination == AppDestination.ONBOARDING && prefs.onboardingCompleted)
+            ) {
+                vm.dispatch(AgydIntent.Navigate(AppDestination.CHAT))
+            }
+
+            AgydTheme {
+                AnimatedContent(
+                    targetState = state.destination,
+                    transitionSpec = {
+                        val slideSpring = spring<IntOffset>(
+                            dampingRatio = 0.88f,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                        val exitTween = tween<IntOffset>(
+                            durationMillis = 240,
+                            easing = FastOutSlowInEasing
+                        )
+                        when {
+                            targetState == AppDestination.SETTINGS ||
+                                targetState == AppDestination.EXTENSIONS ||
+                                targetState == AppDestination.REMOTE_WEB -> {
+                                (slideInHorizontally(slideSpring) { (it * 0.30f).toInt() } +
+                                    scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.96f) +
+                                    fadeIn(tween(220))) togetherWith
+                                    (slideOutHorizontally(exitTween) { -(it * 0.12f).toInt() } +
+                                        scaleOut(tween(240), targetScale = 0.97f) +
+                                        fadeOut(tween(180)))
+                            }
+                            (initialState == AppDestination.SETTINGS ||
+                                initialState == AppDestination.EXTENSIONS ||
+                                initialState == AppDestination.REMOTE_WEB) &&
+                                targetState == AppDestination.CHAT -> {
+                                (slideInHorizontally(slideSpring) { -(it * 0.12f).toInt() } +
+                                    scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.97f) +
+                                    fadeIn(tween(220))) togetherWith
+                                    (slideOutHorizontally(exitTween) { (it * 0.30f).toInt() } +
+                                        scaleOut(tween(220), targetScale = 0.96f) +
+                                        fadeOut(tween(180)))
+                            }
+                            targetState == AppDestination.ONBOARDING -> {
+                                (slideInVertically(slideSpring) { (it * 0.10f).toInt() } +
+                                    fadeIn(tween(240))) togetherWith
+                                    fadeOut(tween(180))
+                            }
+                            else -> {
+                                fadeIn(tween(240)) togetherWith
+                                    (slideOutVertically(exitTween) { (it * 0.08f).toInt() } +
+                                        fadeOut(tween(180)))
+                            }
+                        }
+                    },
+                    label = "agyd-destination-transition"
+                ) { destination ->
+                    when (destination) {
+                        AppDestination.ONBOARDING -> OnboardingScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
+                        AppDestination.CHAT, AppDestination.REMOTE_WEB -> ChatScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
+                        AppDestination.SETTINGS -> SettingsScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch,
+                            onOpenBatteryWhitelist = ::openBatteryOptimizationWhitelist,
+                            onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded
+                        )
+                        AppDestination.EXTENSIONS -> ExtensionsScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::vm.isInitialized) {
+            vm.dispatch(AgydIntent.EnsureConnected)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::vm.isInitialized) {
+            vm.dispatch(AgydIntent.OnAppBackgrounded)
+        }
+    }
+
+    private fun openCustomTab(url: String) {
+        val uri = Uri.parse(url)
+        val launched = runCatching {
+            val customTabs = CustomTabsIntent.Builder().build()
+            customTabs.launchUrl(this, uri)
+        }
+        if (launched.isFailure) {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatteryOptimizationWhitelist() {
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        val launched = runCatching { startActivity(intent) }
+        if (launched.isFailure) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }
+
+    private fun shareRedactedDiagnostics(jsonPayload: String) {
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_SUBJECT, "agyd redacted diagnostics")
+            putExtra(Intent.EXTRA_TEXT, jsonPayload)
+        }
+        startActivity(Intent.createChooser(share, getString(io.github.comicfly.agyd.R.string.share_diagnostics_chooser)))
+    }
+
+    private fun installApkFile(filePath: String) {
+        val apkFile = File(filePath)
+        if (!apkFile.exists()) {
+            Toast.makeText(this, "安装包不存在，请重新下载", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "请先允许「安装未知应用」权限，然后再次点击安装", Toast.LENGTH_LONG).show()
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            runCatching { startActivity(permIntent) }
+            return
+        }
+        val contentUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(installIntent) }.onFailure { err ->
+            Toast.makeText(this, "无法拉起系统安装器：${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+}

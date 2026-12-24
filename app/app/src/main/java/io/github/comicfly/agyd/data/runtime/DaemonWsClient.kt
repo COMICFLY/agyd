@@ -568,9 +568,25 @@ class DaemonWsClient(
                             ?: update["cached_tokens"]?.jsonPrimitive?.longOrNull
                             ?: update["cacheReadTokens"]?.jsonPrimitive?.longOrNull
                             ?: update["cache_read_tokens"]?.jsonPrimitive?.longOrNull
+                            ?: update["cachedReadTokens"]?.jsonPrimitive?.longOrNull
                         val total = update["totalTokens"]?.jsonPrimitive?.longOrNull
                             ?: update["total_tokens"]?.jsonPrimitive?.longOrNull
-                        if (used != null || size != null || cached != null || total != null) {
+                        val (parsedGroups, parsedBreakdownTotal) = run {
+                            val top = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient
+                                .parseTokenBreakdownJsonString(update.toString())
+                            if (top.first.isNotEmpty()) {
+                                top
+                            } else {
+                                val agMeta = (update["_meta"] as? JsonObject)?.get("antigravity") as? JsonObject
+                                if (agMeta != null) {
+                                    io.github.comicfly.agyd.data.remote.AntigravityRemoteClient
+                                        .parseTokenBreakdownJsonString(agMeta.toString())
+                                } else {
+                                    emptyList<io.github.comicfly.agyd.data.protocol.ContextTokenGroup>() to null
+                                }
+                            }
+                        }
+                        if (used != null || size != null || cached != null || total != null || parsedGroups.isNotEmpty()) {
                             val ratio = if (used != null && size != null && size > 0L) {
                                 used.toDouble() / size.toDouble()
                             } else {
@@ -584,7 +600,9 @@ class DaemonWsClient(
                                         maxTokens = size,
                                         fillRatio = ratio,
                                         cachedTokens = cached,
-                                        totalTokens = total
+                                        totalTokens = total,
+                                        tokenGroups = parsedGroups,
+                                        breakdownTotalTokens = parsedBreakdownTotal
                                     ),
                                     source = "acp_live",
                                     sessionId = sid

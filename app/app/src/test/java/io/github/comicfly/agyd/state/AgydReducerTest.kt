@@ -3,6 +3,7 @@ package io.github.comicfly.agyd.state
 import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
 import io.github.comicfly.agyd.data.protocol.ActiveTurnStatus
 import io.github.comicfly.agyd.data.protocol.ApprovalPayload
+import io.github.comicfly.agyd.data.protocol.ContextTokenGroup
 import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
 import io.github.comicfly.agyd.data.protocol.DaemonEvent
 import io.github.comicfly.agyd.data.protocol.InputOverlayEvent
@@ -41,6 +42,7 @@ import io.github.comicfly.agyd.ui.screens.summarizeSystemNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1341,5 +1343,57 @@ class AgydReducerTest {
         assertEquals("系统提示词", baseGroups[0].name)
         assertEquals("内置工具", baseGroups[1].name)
         assertEquals("技能", baseGroups[2].name)
+    }
+
+    @Test
+    fun usageUpdatedPreservesTokenGroupsAndGuardsCompactedCachedTokens() {
+        val initial = AgydUiState(
+            currentSessionId = "s-local",
+            contextWindow = ContextWindowUsage(
+                usedTokens = 434_449L,
+                maxTokens = 1_048_576L,
+                fillRatio = 434_449.0 / 1_048_576.0,
+                cachedTokens = 429_286L,
+                tokenGroups = listOf(
+                    ContextTokenGroup(type = "CHAT_MESSAGES", name = "对话消息", numTokens = 400_000L)
+                ),
+                breakdownTotalTokens = 434_449L
+            )
+        )
+
+        // Subsequent live usage_update without tokenGroups keeps previous groups when window grows.
+        val grown = AgydReducer.reduceDaemonEvent(
+            initial,
+            DaemonEvent.UsageUpdated(
+                seq = 10L,
+                contextWindow = ContextWindowUsage(
+                    usedTokens = 440_000L,
+                    maxTokens = 1_048_576L,
+                    fillRatio = 440_000.0 / 1_048_576.0
+                ),
+                source = "acp_live",
+                sessionId = "s-local"
+            )
+        )
+        assertEquals(440_000L, grown.contextWindow?.usedTokens)
+        assertEquals(429_286L, grown.contextWindow?.cachedTokens)
+        assertEquals(1, grown.contextWindow?.tokenGroups?.size)
+
+        // Compaction shrinks window below previous cachedTokens -> stale cachedTokens must clear.
+        val compacted = AgydReducer.reduceDaemonEvent(
+            grown,
+            DaemonEvent.UsageUpdated(
+                seq = 11L,
+                contextWindow = ContextWindowUsage(
+                    usedTokens = 120_000L,
+                    maxTokens = 1_048_576L,
+                    fillRatio = 120_000.0 / 1_048_576.0
+                ),
+                source = "acp_live",
+                sessionId = "s-local"
+            )
+        )
+        assertEquals(120_000L, compacted.contextWindow?.usedTokens)
+        assertNull(compacted.contextWindow?.cachedTokens)
     }
 }

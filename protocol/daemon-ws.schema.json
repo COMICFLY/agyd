@@ -143,13 +143,43 @@
         "expires_at_ms": { "$ref": "#/$defs/TimestampMs" }
       }
     },
+    "ContextTokenChild": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "num_tokens"],
+      "properties": {
+        "name": { "type": "string" },
+        "num_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ContextTokenGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "name", "num_tokens"],
+      "properties": {
+        "type": { "type": "string" },
+        "name": { "type": "string" },
+        "num_tokens": { "type": "integer", "minimum": 0 },
+        "source": { "type": ["string", "null"] },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContextTokenChild" }
+        }
+      }
+    },
     "ContextWindowUsage": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "used_tokens": { "type": ["integer", "null"], "minimum": 0 },
         "max_tokens": { "type": ["integer", "null"], "minimum": 1 },
-        "fill_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+        "fill_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "cached_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "token_groups": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContextTokenGroup" }
+        },
+        "breakdown_total_tokens": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
     "TurnUsage": {

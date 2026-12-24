@@ -646,13 +646,21 @@ object AgydReducer {
             val mergedCtx = when {
                 incCtx == null -> prevCtx
                 prevCtx == null -> incCtx
-                else -> incCtx.copy(
-                    usedTokens = incCtx.usedTokens ?: prevCtx.usedTokens,
-                    maxTokens = incCtx.maxTokens ?: prevCtx.maxTokens,
-                    fillRatio = incCtx.fillRatio ?: prevCtx.fillRatio,
-                    cachedTokens = incCtx.cachedTokens ?: prevCtx.cachedTokens,
-                    totalTokens = incCtx.totalTokens ?: prevCtx.totalTokens
-                )
+                else -> {
+                    val nextUsedTokens = incCtx.usedTokens ?: prevCtx.usedTokens
+                    val prevCachedSafe = prevCtx.cachedTokens?.takeIf { c ->
+                        nextUsedTokens == null || c <= nextUsedTokens
+                    }
+                    incCtx.copy(
+                        usedTokens = nextUsedTokens,
+                        maxTokens = incCtx.maxTokens ?: prevCtx.maxTokens,
+                        fillRatio = incCtx.fillRatio ?: prevCtx.fillRatio,
+                        cachedTokens = incCtx.cachedTokens ?: prevCachedSafe,
+                        totalTokens = incCtx.totalTokens ?: prevCtx.totalTokens,
+                        tokenGroups = incCtx.tokenGroups.ifEmpty { prevCtx.tokenGroups },
+                        breakdownTotalTokens = incCtx.breakdownTotalTokens ?: prevCtx.breakdownTotalTokens
+                    )
+                }
             }
             val prevTurnDur = (if (isCurrent) state.turnUsage else state.sessionTurnUsages[targetSid])?.durationMs
             val durMapForSid = targetSid?.let { state.localTurnDurationsMs[it] }.orEmpty()

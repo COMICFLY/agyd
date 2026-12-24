@@ -1604,9 +1604,22 @@ object AntigravityRemoteClient {
 
     suspend fun getTokenBaseBreakdown(
         instanceUuid: String,
-        workspaceUri: String? = null
+        workspaceUri: String? = null,
+        requestedModel: String? = null
     ): Result<Pair<List<ContextTokenGroup>, Long?>> {
         val req = JSONObject()
+        if (!requestedModel.isNullOrBlank()) {
+            req.put(
+                "cascadeConfig",
+                JSONObject().put(
+                    "plannerConfig",
+                    JSONObject().put(
+                        "requestedModel",
+                        JSONObject().put("model", requestedModel)
+                    )
+                )
+            )
+        }
         if (!workspaceUri.isNullOrBlank()) {
             req.put("workspaceUris", JSONArray().put(workspaceUri))
         }
@@ -1759,25 +1772,34 @@ object AntigravityRemoteClient {
                 }
             }
 
-            // Fallback: if contextWindowMetadata omitted tokenBreakdown, fetch official base breakdown via GetTokenBase
-            if (lastTokenGroups.isEmpty() && lastCwUsed != null && lastCwUsed > 0L) {
-                val basePair = getTokenBaseBreakdown(instanceUuid, workspaceUri).getOrNull()
+            // Fallback: if contextWindowMetadata omitted tokenBreakdown (or only reported CHAT_MESSAGES),
+            // fetch official instruction/customization breakdown via GetTokenBase.
+            val missingInstructionCategories = lastTokenGroups.isEmpty() ||
+                lastTokenGroups.none { it.type != "CHAT_MESSAGES" }
+            if (missingInstructionCategories && lastCwUsed != null && lastCwUsed > 0L) {
+                val basePair = getTokenBaseBreakdown(
+                    instanceUuid = instanceUuid,
+                    workspaceUri = workspaceUri,
+                    requestedModel = lastModelValue
+                ).getOrNull()
                 val baseGroups = basePair?.first.orEmpty()
                 if (baseGroups.isNotEmpty()) {
-                    val hasChat = baseGroups.any { it.type == "CHAT_MESSAGES" }
-                    val instrSum = baseGroups.filterNot { it.type == "CHAT_MESSAGES" }.sumOf { it.numTokens }
-                    val combined = if (!hasChat && lastCwUsed > instrSum) {
-                        (baseGroups + ContextTokenGroup(
+                    val existingChat = lastTokenGroups.firstOrNull { it.type == "CHAT_MESSAGES" }
+                    val baseNonChat = baseGroups.filterNot { it.type == "CHAT_MESSAGES" }
+                    val baseHasChat = baseGroups.any { it.type == "CHAT_MESSAGES" }
+                    val instrSum = baseNonChat.sumOf { it.numTokens }
+                    val combined = when {
+                        existingChat != null -> (baseNonChat + existingChat).sortedByDescending { it.numTokens }
+                        !baseHasChat && lastCwUsed > instrSum -> (baseGroups + ContextTokenGroup(
                             type = "CHAT_MESSAGES",
                             name = "对话消息",
                             numTokens = lastCwUsed - instrSum,
                             source = "USER"
                         )).sortedByDescending { it.numTokens }
-                    } else {
-                        baseGroups
+                        else -> baseGroups
                     }
                     lastTokenGroups = combined
-                    lastBreakdownTotal = lastCwUsed
+                    lastBreakdownTotal = maxOf(lastCwUsed, combined.sumOf { it.numTokens })
                 }
             }
 

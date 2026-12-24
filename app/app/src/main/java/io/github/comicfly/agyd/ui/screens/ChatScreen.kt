@@ -7651,7 +7651,7 @@ private fun ContextBreakdownCard(
                         add(
                             io.github.comicfly.agyd.data.protocol.ContextTokenGroup(
                                 type = "UNCACHED",
-                                name = "未缓存输入",
+                                name = "新增 / 未缓存",
                                 numTokens = uncached
                             )
                         )
@@ -7865,6 +7865,21 @@ private fun ContextBreakdownCard(
                         maxLines = 1
                     )
                 }
+            }
+
+            if (tokenGroups.isEmpty()) {
+                val hasCacheSplit = cachedTokens != null && usedTokens != null && cachedTokens > 0L && cachedTokens <= usedTokens
+                Text(
+                    text = if (hasCacheSplit) {
+                        "当前模式仅展示已缓存与新增占用，暂不提供系统提示词、工具等分类明细。"
+                    } else {
+                        "当前模式仅上报上下文总占用，暂不提供按类别细分明细。"
+                    },
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    color = muted.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(top = 2.dp)
+                )
             }
         }
     }

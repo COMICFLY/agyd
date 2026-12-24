@@ -23,6 +23,7 @@ use crate::policy::{ActionDescriptor, ApprovalOutcome, PolicyEngine, unix_now_ms
 use crate::usage::{
     ContextWindowUsage, QuotaCache, TranscriptUsageStore, TurnUsage,
     extract_context_window_from_value, extract_step_usage_from_value,
+    extract_turn_usage_from_acp_meta, merge_turn_usage,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -1368,8 +1369,8 @@ async fn handle_ws_action(
                 .flatten();
 
                 if let Some((sid, snap)) = reconciled {
-                    let merged_ctx = snap.context_window.clone().or(live_ctx);
-                    let merged_turn = snap.turn_usage.clone().or(live_turn);
+                    let merged_ctx = snap.merge_context_window(live_ctx);
+                    let merged_turn = merge_turn_usage(snap.turn_usage.clone(), live_turn);
                     hub_clone.publish_usage_update_full(
                         Some(sid.clone()),
                         None,
@@ -1559,7 +1560,26 @@ async fn handle_agy_event(
                                 if let (Some(s), Some(c)) = (&sid, &ctx) {
                                     acp_state.latest_context_windows.insert(s.clone(), c.clone());
                                 }
-                                if let Some(step) = extract_step_usage_from_value(update) {
+                                if let Some(turn_meta) = extract_turn_usage_from_acp_meta(update) {
+                                    if sid.is_some() && acp_state.live_turn_session_id != sid {
+                                        acp_state.live_turn_session_id = sid.clone();
+                                        acp_state.live_turn_usage = TurnUsage::default();
+                                    }
+                                    let prev_steps =
+                                        acp_state.live_turn_usage.step_count.unwrap_or(0);
+                                    acp_state.live_turn_usage = TurnUsage {
+                                        turn_index: acp_state.live_turn_usage.turn_index,
+                                        model: turn_meta
+                                            .model
+                                            .or_else(|| acp_state.live_turn_usage.model.clone()),
+                                        uncached_input_tokens: turn_meta.uncached_input_tokens,
+                                        cache_read_tokens: turn_meta.cache_read_tokens,
+                                        cache_write_tokens: turn_meta.cache_write_tokens,
+                                        output_tokens: turn_meta.output_tokens,
+                                        thinking_tokens: turn_meta.thinking_tokens,
+                                        step_count: Some(prev_steps.saturating_add(1)),
+                                    };
+                                } else if let Some(step) = extract_step_usage_from_value(update) {
                                     if sid.is_some() && acp_state.live_turn_session_id != sid {
                                         acp_state.live_turn_session_id = sid.clone();
                                         acp_state.live_turn_usage = TurnUsage::default();
@@ -1806,14 +1826,13 @@ async fn handle_agy_event(
                                         == Some(session_id.as_str())
                                         && !acp_state.live_turn_usage.is_empty())
                                     .then(|| acp_state.live_turn_usage.clone());
-                                    if live_turn.is_none()
-                                        && let Some(ref val) = parsed_result
+                                    if let Some(ref val) = parsed_result
                                         && let Some(step) = extract_step_usage_from_value(val)
                                     {
-                                        let mut fallback = TurnUsage::default();
-                                        fallback.add_step(&step);
-                                        if !fallback.is_empty() {
-                                            live_turn = Some(fallback);
+                                        let mut result_turn = TurnUsage::default();
+                                        result_turn.add_step(&step);
+                                        if !result_turn.is_empty() {
+                                            live_turn = merge_turn_usage(live_turn, Some(result_turn));
                                         }
                                     }
                                     tokio::spawn(async move {
@@ -1840,12 +1859,15 @@ async fn handle_agy_event(
                                             }
                                         }
                                         if let Some(snap) = reconciled {
+                                            let merged_ctx = snap.merge_context_window(live_ctx);
+                                            let merged_turn =
+                                                merge_turn_usage(snap.turn_usage.clone(), live_turn);
                                             hub_clone.publish_usage_update_full(
                                                 Some(snap.session_id),
                                                 None,
                                                 "transcript_reconciled",
-                                                snap.context_window.or(live_ctx),
-                                                snap.turn_usage.or(live_turn),
+                                                merged_ctx,
+                                                merged_turn,
                                                 Some(snap.session_usage),
                                             );
                                         } else if live_ctx.is_some() || live_turn.is_some() {
@@ -1912,6 +1934,10 @@ async fn handle_agy_event(
                                         let store = Arc::clone(usage_store);
                                         let hub_clone = Arc::clone(hub);
                                         let sid_clone = session_id.clone();
+                                        let live_ctx = acp_state
+                                            .latest_context_windows
+                                            .get(&session_id)
+                                            .cloned();
                                         tokio::spawn(async move {
                                             let reconciled = tokio::task::spawn_blocking(move || {
                                                 store.get_session_usage(&home_dir, &sid_clone)
@@ -1920,11 +1946,13 @@ async fn handle_agy_event(
                                             .ok()
                                             .flatten();
                                             if let Some(snap) = reconciled {
+                                                let merged_ctx =
+                                                    snap.merge_context_window(live_ctx);
                                                 hub_clone.publish_usage_update_full(
                                                     Some(snap.session_id),
                                                     None,
                                                     "transcript_reconciled",
-                                                    snap.context_window,
+                                                    merged_ctx,
                                                     snap.turn_usage,
                                                     Some(snap.session_usage),
                                                 );

@@ -22,12 +22,38 @@ pub const QUOTA_MANUAL_DEBOUNCE: Duration = Duration::from_secs(10);
 /// Guard cap per JSONL line while scanning `transcript_full.jsonl`.
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Child entry within a context window token breakdown category.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextTokenChild {
+    pub name: String,
+    pub num_tokens: u64,
+}
+
+/// Top-level category within an official context window token breakdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextTokenGroup {
+    #[serde(rename = "type")]
+    pub group_type: String,
+    pub name: String,
+    pub num_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ContextTokenChild>,
+}
+
 /// Instantaneous context window fill (strictly distinct from cumulative session tokens).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextWindowUsage {
     pub used_tokens: Option<u64>,
     pub max_tokens: Option<u64>,
     pub fill_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_groups: Vec<ContextTokenGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown_total_tokens: Option<u64>,
 }
 
 impl ContextWindowUsage {
@@ -40,11 +66,18 @@ impl ContextWindowUsage {
             used_tokens,
             max_tokens,
             fill_ratio,
+            cached_tokens: None,
+            token_groups: Vec::new(),
+            breakdown_total_tokens: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.used_tokens.is_none() && self.max_tokens.is_none() && self.fill_ratio.is_none()
+        self.used_tokens.is_none()
+            && self.max_tokens.is_none()
+            && self.fill_ratio.is_none()
+            && self.cached_tokens.is_none()
+            && self.token_groups.is_empty()
     }
 }
 
@@ -157,6 +190,104 @@ pub struct TranscriptUsageSnapshot {
     pub context_window: Option<ContextWindowUsage>,
     pub turn_usage: Option<TurnUsage>,
     pub session_usage: SessionUsage,
+    /// Official `cache_read_tokens` from the latest single model step (NOT cumulative).
+    #[serde(skip)]
+    pub latest_step_cache_read_tokens: Option<u64>,
+    /// Official prompt token footprint (`uncached_input + cache_read`) of the latest single model step,
+    /// used solely to ensure stale pre-compaction cache counts are never attached to a compacted window.
+    #[serde(skip)]
+    pub latest_step_prompt_tokens: Option<u64>,
+}
+
+impl TranscriptUsageSnapshot {
+    /// Merge an authoritative live ACP `context_window` with transcript-reconciled context metadata.
+    /// Never fabricates `used_tokens` or `max_tokens`; only enriches `cached_tokens` from the
+    /// latest single model step when consistent with the current window size.
+    pub fn merge_context_window(
+        &self,
+        live_ctx: Option<ContextWindowUsage>,
+    ) -> Option<ContextWindowUsage> {
+        let mut merged = match (live_ctx, self.context_window.clone()) {
+            (Some(live), Some(tctx)) => ContextWindowUsage {
+                used_tokens: live.used_tokens.or(tctx.used_tokens),
+                max_tokens: live.max_tokens.or(tctx.max_tokens),
+                fill_ratio: live.fill_ratio.or(tctx.fill_ratio),
+                cached_tokens: live.cached_tokens.or(tctx.cached_tokens),
+                token_groups: if !live.token_groups.is_empty() {
+                    live.token_groups
+                } else {
+                    tctx.token_groups
+                },
+                breakdown_total_tokens: live.breakdown_total_tokens.or(tctx.breakdown_total_tokens),
+            },
+            (Some(live), None) => live,
+            (None, Some(tctx)) => tctx,
+            (None, None) => return None,
+        };
+
+        if merged.fill_ratio.is_none()
+            && let (Some(used), Some(max)) = (merged.used_tokens, merged.max_tokens)
+            && max > 0
+        {
+            merged.fill_ratio = Some((used as f64 / max as f64).clamp(0.0, 1.0));
+        }
+
+        if merged.cached_tokens.is_none()
+            && let (Some(used), Some(step_cached)) =
+                (merged.used_tokens, self.latest_step_cache_read_tokens)
+            && step_cached <= used
+        {
+            let stale_after_compaction = self
+                .latest_step_prompt_tokens
+                .is_some_and(|prompt_total| prompt_total > used.saturating_add(4096));
+            if !stale_after_compaction {
+                merged.cached_tokens = Some(step_cached);
+            }
+        }
+
+        if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        }
+    }
+}
+
+/// Merge reconciled `turn_usage` from `transcript_full.jsonl` with live ACP `turnUsage` metadata,
+/// preserving official fields that `transcript_full.jsonl` omits (e.g. `thinking_tokens`, `cache_write_tokens`).
+pub fn merge_turn_usage(
+    transcript_turn: Option<TurnUsage>,
+    live_turn: Option<TurnUsage>,
+) -> Option<TurnUsage> {
+    match (transcript_turn, live_turn) {
+        (Some(mut t), Some(live)) => {
+            if t.model.is_none() {
+                t.model = live.model;
+            }
+            if t.uncached_input_tokens.is_none() {
+                t.uncached_input_tokens = live.uncached_input_tokens;
+            }
+            if t.cache_read_tokens.is_none() {
+                t.cache_read_tokens = live.cache_read_tokens;
+            }
+            if t.cache_write_tokens.is_none() {
+                t.cache_write_tokens = live.cache_write_tokens;
+            }
+            if t.output_tokens.is_none() {
+                t.output_tokens = live.output_tokens;
+            }
+            if t.thinking_tokens.is_none() {
+                t.thinking_tokens = live.thinking_tokens;
+            }
+            if t.step_count.is_none() {
+                t.step_count = live.step_count;
+            }
+            Some(t)
+        }
+        (Some(t), None) => Some(t),
+        (None, Some(live)) => Some(live),
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -279,6 +410,8 @@ pub fn parse_transcript_jsonl_reader<R: BufRead>(
     let mut current_turn: Option<TurnUsage> = None;
     let mut last_non_empty_turn: Option<TurnUsage> = None;
     let mut latest_ctx: Option<ContextWindowUsage> = None;
+    let mut latest_step_cache_read: Option<u64> = None;
+    let mut latest_step_prompt_tokens: Option<u64> = None;
 
     let mut total_uncached: Option<u64> = None;
     let mut total_cache_read: Option<u64> = None;
@@ -328,6 +461,20 @@ pub fn parse_transcript_jsonl_reader<R: BufRead>(
         }
 
         if let Some(sample) = extract_step_usage_from_value(&val) {
+            latest_step_cache_read = sample.cache_read_tokens;
+            latest_step_prompt_tokens = match (sample.uncached_input_tokens, sample.cache_read_tokens) {
+                (Some(u), Some(c)) => Some(u.saturating_add(c)),
+                (Some(u), None) => Some(u),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some(ref mut ctx) = latest_ctx
+                && ctx.cached_tokens.is_none()
+                && let (Some(used), Some(cached)) = (ctx.used_tokens, sample.cache_read_tokens)
+                && cached <= used
+            {
+                ctx.cached_tokens = Some(cached);
+            }
             if !any_turn_seen {
                 turn_count = 1;
                 any_turn_seen = true;
@@ -397,6 +544,8 @@ pub fn parse_transcript_jsonl_reader<R: BufRead>(
         context_window: latest_ctx,
         turn_usage: latest_turn,
         session_usage,
+        latest_step_cache_read_tokens: latest_step_cache_read,
+        latest_step_prompt_tokens,
     })
 }
 
@@ -484,7 +633,8 @@ fn is_user_turn_boundary(val: &Value) -> bool {
     false
 }
 
-/// Extract instantaneous context window metrics (`used_tokens`, `max_tokens`, `fill_ratio`).
+/// Extract instantaneous context window metrics (`used_tokens`, `max_tokens`, `fill_ratio`,
+/// optional `cached_tokens`, and optional official `token_groups` breakdown if reported by ACP).
 pub fn extract_context_window_from_value(val: &Value) -> Option<ContextWindowUsage> {
     let ctx_obj = val
         .get("context_window")
@@ -500,8 +650,202 @@ pub fn extract_context_window_from_value(val: &Value) -> Option<ContextWindowUsa
         ctx_obj,
         &["max_tokens", "maxTokens", "size", "window_size", "context_limit"],
     );
-    let ctx = ContextWindowUsage::from_counts(used, max);
+    let cached = get_u64_any(
+        ctx_obj,
+        &[
+            "cached_tokens",
+            "cachedTokens",
+            "cache_read_tokens",
+            "cacheReadTokens",
+            "cachedReadTokens",
+        ],
+    );
+    let (token_groups, breakdown_total_tokens) = extract_token_breakdown_from_value(ctx_obj);
+
+    let mut ctx = ContextWindowUsage::from_counts(used, max);
+    ctx.cached_tokens = cached;
+    ctx.token_groups = token_groups;
+    ctx.breakdown_total_tokens = breakdown_total_tokens;
     if ctx.is_empty() { None } else { Some(ctx) }
+}
+
+/// Extract official cumulative turn usage from `agy` ACP `usage_update._meta.antigravity.turnUsage`.
+/// Note: this payload is ALREADY cumulative across steps within the current turn (do not `add_step`).
+pub fn extract_turn_usage_from_acp_meta(val: &Value) -> Option<StepTokenSample> {
+    let ag = val.get("_meta").and_then(|m| m.get("antigravity"))?;
+    let tu = ag
+        .get("turnUsage")
+        .or_else(|| ag.get("turn_usage"))?;
+    parse_usage_object(val, tu)
+}
+
+fn normalize_token_group_type(raw: Option<&Value>) -> String {
+    if let Some(s) = raw.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let u = s.to_ascii_uppercase();
+        return if u.contains("SYSTEM_PROMPT") || u == "1" {
+            "SYSTEM_PROMPT"
+        } else if u.contains("MCP_TOOLS") || u == "4" {
+            "MCP_TOOLS"
+        } else if u.contains("TOOLS") || u == "2" {
+            "TOOLS"
+        } else if u.contains("RULES") || u == "3" {
+            "RULES"
+        } else if u.contains("SKILLS") || u == "5" {
+            "SKILLS"
+        } else if u.contains("SUBAGENTS") || u == "6" {
+            "SUBAGENTS"
+        } else if u.contains("CHAT_MESSAGES") || u == "7" {
+            "CHAT_MESSAGES"
+        } else if u.contains("WORKFLOWS") || u == "8" {
+            "WORKFLOWS"
+        } else if u.contains("PLUGINS") || u == "9" {
+            "PLUGINS"
+        } else if u.contains("FLOWS") || u == "10" {
+            "FLOWS"
+        } else {
+            "OTHER"
+        }
+        .to_string();
+    }
+    match raw.and_then(Value::as_u64) {
+        Some(1) => "SYSTEM_PROMPT",
+        Some(2) => "TOOLS",
+        Some(3) => "RULES",
+        Some(4) => "MCP_TOOLS",
+        Some(5) => "SKILLS",
+        Some(6) => "SUBAGENTS",
+        Some(7) => "CHAT_MESSAGES",
+        Some(8) => "WORKFLOWS",
+        Some(9) => "PLUGINS",
+        Some(10) => "FLOWS",
+        _ => "OTHER",
+    }
+    .to_string()
+}
+
+fn collect_token_children(arr: &[Value], prefix: &str, out: &mut Vec<ContextTokenChild>) {
+    for elem in arr {
+        let Some(obj) = elem.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let full_name = if !prefix.is_empty() && !name.is_empty() {
+            format!("{prefix} / {name}")
+        } else if !name.is_empty() {
+            name.to_string()
+        } else {
+            prefix.to_string()
+        };
+        let num = get_u64_any(elem, &["num_tokens", "numTokens"]).unwrap_or(0);
+        if let Some(sub) = obj.get("children").and_then(Value::as_array)
+            && !sub.is_empty()
+        {
+            let before = out.len();
+            collect_token_children(sub, &full_name, out);
+            if out.len() == before && num > 0 && !full_name.is_empty() {
+                out.push(ContextTokenChild {
+                    name: full_name,
+                    num_tokens: num,
+                });
+            }
+        } else if num > 0 && !full_name.is_empty() {
+            out.push(ContextTokenChild {
+                name: full_name,
+                num_tokens: num,
+            });
+        }
+    }
+}
+
+fn extract_token_breakdown_from_value(val: &Value) -> (Vec<ContextTokenGroup>, Option<u64>) {
+    let ag_meta = val.get("_meta").and_then(|m| m.get("antigravity"));
+    let breakdown_obj = val
+        .get("token_breakdown")
+        .or_else(|| val.get("tokenBreakdown"))
+        .or_else(|| {
+            ag_meta.and_then(|a| {
+                a.get("token_breakdown")
+                    .or_else(|| a.get("tokenBreakdown"))
+                    .or_else(|| a.get("contextWindowMetadata").and_then(|c| c.get("tokenBreakdown")))
+            })
+        });
+
+    let groups_arr = breakdown_obj
+        .and_then(|b| b.get("groups"))
+        .and_then(Value::as_array)
+        .or_else(|| val.get("token_groups").and_then(Value::as_array))
+        .or_else(|| val.get("tokenGroups").and_then(Value::as_array))
+        .or_else(|| {
+            ag_meta.and_then(|a| {
+                a.get("token_groups")
+                    .or_else(|| a.get("tokenGroups"))
+                    .and_then(Value::as_array)
+            })
+        });
+
+    let Some(arr) = groups_arr else {
+        return (Vec::new(), None);
+    };
+
+    let mut groups = Vec::new();
+    for elem in arr {
+        if !elem.is_object() {
+            continue;
+        }
+        let group_type = normalize_token_group_type(elem.get("type"));
+        let raw_name = get_str_any(elem, &["name"]).unwrap_or_default();
+        let num = get_u64_any(elem, &["num_tokens", "numTokens"]).unwrap_or(0);
+        let mut children = Vec::new();
+        if let Some(ch_arr) = elem.get("children").and_then(Value::as_array) {
+            collect_token_children(ch_arr, "", &mut children);
+        }
+        let effective_tokens = if num > 0 {
+            num
+        } else {
+            children.iter().map(|c| c.num_tokens).sum()
+        };
+        if effective_tokens == 0 {
+            continue;
+        }
+        let label = match group_type.as_str() {
+            "CHAT_MESSAGES" => "对话消息".to_string(),
+            "SYSTEM_PROMPT" => "系统提示词".to_string(),
+            "TOOLS" => "内置工具".to_string(),
+            "MCP_TOOLS" => "MCP 工具".to_string(),
+            "RULES" => "规则".to_string(),
+            "SKILLS" => "技能".to_string(),
+            "PLUGINS" => "插件".to_string(),
+            "SUBAGENTS" => "子代理".to_string(),
+            "WORKFLOWS" => "工作流".to_string(),
+            "FLOWS" => "流程".to_string(),
+            _ => {
+                if raw_name.is_empty() {
+                    "其他".to_string()
+                } else {
+                    raw_name
+                }
+            }
+        };
+        groups.push(ContextTokenGroup {
+            group_type,
+            name: label,
+            num_tokens: effective_tokens,
+            source: get_str_any(elem, &["source"]),
+            children,
+        });
+    }
+    groups.sort_by(|a, b| b.num_tokens.cmp(&a.num_tokens));
+    let reported_total = breakdown_obj
+        .and_then(|b| get_u64_any(b, &["total_tokens", "totalTokens"]))
+        .or_else(|| {
+            let sum: u64 = groups.iter().map(|g| g.num_tokens).sum();
+            (sum > 0).then_some(sum)
+        });
+    (groups, reported_total)
 }
 
 /// Extract per-step token usage from an ACP notification/result or transcript JSONL line.
@@ -530,11 +874,16 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
                 || val.get("output_tokens").is_some()
                 || val.get("thinking_tokens").is_some()
                 || val.get("thought_tokens").is_some()
+                || val.get("thoughtTokens").is_some()
                 || val.get("promptTokenCount").is_some()
                 || val.get("candidatesTokenCount").is_some();
             (is_usage_update || has_top_level_tokens).then_some(val)
         })?;
 
+    parse_usage_object(val, usage_obj)
+}
+
+fn parse_usage_object(val: &Value, usage_obj: &Value) -> Option<StepTokenSample> {
     let model = get_str_any(
         val,
         &["model", "modelVersion", "model_version", "modelName", "model_name"],
@@ -567,6 +916,8 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
         &[
             "cache_read_tokens",
             "cacheReadTokens",
+            "cached_read_tokens",
+            "cachedReadTokens",
             "cache_read_input_tokens",
             "cacheReadInputTokens",
             "cachedContentTokenCount",
@@ -581,6 +932,8 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
         &[
             "cache_write_tokens",
             "cacheWriteTokens",
+            "cached_write_tokens",
+            "cachedWriteTokens",
             "cache_creation_input_tokens",
             "cacheCreationInputTokens",
             "cache_write_input_tokens",
@@ -629,6 +982,7 @@ pub fn extract_step_usage_from_value(val: &Value) -> Option<StepTokenSample> {
             "reasoning_tokens",
             "reasoningTokens",
             "thought_tokens",
+            "thoughtTokens",
         ],
     );
 
@@ -1160,5 +1514,110 @@ mod tests {
         assert!(res.ok);
         assert_eq!(res.payload["supported"], false);
         assert_eq!(res.payload["auth_mode"], "gemini_api_key");
+    }
+
+    #[test]
+    fn merge_context_window_enriches_official_cached_tokens_and_guards_compaction() {
+        let sample = concat!(
+            r#"{"step_index":331,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}"#, "\n",
+            r#"{"step_index":333,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":429508,"cache_read_tokens":0,"output_tokens":150}"#, "\n",
+            r#"{"step_index":335,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","input_tokens":4793,"cache_read_tokens":429286,"output_tokens":370}"#, "\n"
+        );
+        let mut cursor = Cursor::new(sample.as_bytes());
+        let snap = parse_transcript_jsonl_reader(&mut cursor, "s-live").expect("parse");
+        assert_eq!(snap.latest_step_cache_read_tokens, Some(429_286));
+        assert_eq!(snap.latest_step_prompt_tokens, Some(434_079));
+
+        // Live ACP usage_update reports exact used=434449, size=1048576 without cached_tokens.
+        let live_ctx = ContextWindowUsage::from_counts(Some(434_449), Some(1_048_576));
+        let merged = snap.merge_context_window(Some(live_ctx)).expect("merged ctx");
+        assert_eq!(merged.used_tokens, Some(434_449));
+        assert_eq!(merged.max_tokens, Some(1_048_576));
+        assert_eq!(merged.cached_tokens, Some(429_286));
+
+        // After auto-compaction (window shrinks to 120k), stale pre-compaction cache must NOT attach.
+        let compacted_ctx = ContextWindowUsage::from_counts(Some(120_000), Some(1_048_576));
+        let merged_compacted = snap
+            .merge_context_window(Some(compacted_ctx))
+            .expect("compacted ctx");
+        assert_eq!(merged_compacted.cached_tokens, None);
+    }
+
+    #[test]
+    fn acp_meta_turn_usage_and_token_breakdown_are_extracted_cleanly() {
+        let frame = json!({
+            "sessionUpdate": "usage_update",
+            "used": 434449,
+            "size": 1048576,
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {
+                        "cachedReadTokens": 429286,
+                        "cachedWriteTokens": 0,
+                        "inputTokens": 434301,
+                        "outputTokens": 520,
+                        "thoughtTokens": 354,
+                        "totalTokens": 864107
+                    },
+                    "tokenBreakdown": {
+                        "totalTokens": 434449,
+                        "groups": [
+                            { "name": "Chat", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 400000 },
+                            { "name": "System", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 20000 },
+                            {
+                                "name": "MCP",
+                                "type": "TOKEN_TYPE_MCP_TOOLS",
+                                "numTokens": 14449,
+                                "children": [
+                                    { "name": "agyd", "numTokens": 14449 }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let ctx = extract_context_window_from_value(&frame).expect("ctx");
+        assert_eq!(ctx.used_tokens, Some(434_449));
+        assert_eq!(ctx.max_tokens, Some(1_048_576));
+        assert_eq!(ctx.token_groups.len(), 3);
+        assert_eq!(ctx.token_groups[0].group_type, "CHAT_MESSAGES");
+        assert_eq!(ctx.token_groups[0].name, "对话消息");
+        assert_eq!(ctx.token_groups[2].children[0].name, "agyd");
+        assert_eq!(ctx.breakdown_total_tokens, Some(434_449));
+
+        let meta_turn = extract_turn_usage_from_acp_meta(&frame).expect("meta turn");
+        assert_eq!(meta_turn.uncached_input_tokens, Some(434_301));
+        assert_eq!(meta_turn.cache_read_tokens, Some(429_286));
+        assert_eq!(meta_turn.cache_write_tokens, Some(0));
+        assert_eq!(meta_turn.output_tokens, Some(520));
+        assert_eq!(meta_turn.thinking_tokens, Some(354));
+
+        let transcript_turn = TurnUsage {
+            turn_index: Some(26),
+            model: Some("gemini-4-neon-high".into()),
+            uncached_input_tokens: Some(434_301),
+            cache_read_tokens: Some(429_286),
+            cache_write_tokens: None,
+            output_tokens: Some(520),
+            thinking_tokens: None,
+            step_count: Some(2),
+        };
+        let live_turn = TurnUsage {
+            turn_index: None,
+            model: None,
+            uncached_input_tokens: meta_turn.uncached_input_tokens,
+            cache_read_tokens: meta_turn.cache_read_tokens,
+            cache_write_tokens: meta_turn.cache_write_tokens,
+            output_tokens: meta_turn.output_tokens,
+            thinking_tokens: meta_turn.thinking_tokens,
+            step_count: Some(2),
+        };
+        let reconciled = merge_turn_usage(Some(transcript_turn), Some(live_turn)).expect("merged");
+        assert_eq!(reconciled.turn_index, Some(26));
+        assert_eq!(reconciled.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(reconciled.thinking_tokens, Some(354));
+        assert_eq!(reconciled.cache_write_tokens, Some(0));
     }
 }

@@ -1266,4 +1266,80 @@ class AgydReducerTest {
         assertFalse(withInline.containsKey("uri"))
         assertEquals("UERGREFUQQ==", withInline["inlineData"])
     }
+
+    @Test
+    fun contextWindowTokenBreakdownParsesGroupsAndChildren() {
+        val cwMetaJson = """
+            {
+              "estimatedTokensUsed": 160000,
+              "maxContextTokens": 1000000,
+              "tokenBreakdown": {
+                "totalTokens": 160000,
+                "groups": [
+                  {
+                    "name": "Chat Messages",
+                    "type": "TOKEN_TYPE_CHAT_MESSAGES",
+                    "numTokens": 120000
+                  },
+                  {
+                    "name": "System Prompt",
+                    "type": "TOKEN_TYPE_SYSTEM_PROMPT",
+                    "numTokens": 18000
+                  },
+                  {
+                    "name": "MCP Tools",
+                    "type": 4,
+                    "numTokens": 14000,
+                    "children": [
+                      {"name": "github", "numTokens": 9000},
+                      {"name": "playwright", "numTokens": 5000}
+                    ]
+                  },
+                  {
+                    "name": "Rules",
+                    "type": "TOKEN_TYPE_RULES",
+                    "numTokens": 8000,
+                    "children": [
+                      {"name": "AGENTS.md", "numTokens": 8000}
+                    ]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val (groups, total) = AntigravityRemoteClient.parseTokenBreakdownJsonString(cwMetaJson)
+        assertEquals(160000L, total)
+        assertEquals(4, groups.size)
+        assertEquals("CHAT_MESSAGES", groups[0].type)
+        assertEquals("对话消息", groups[0].name)
+        assertEquals(120000L, groups[0].numTokens)
+        val mcp = groups.first { it.type == "MCP_TOOLS" }
+        assertEquals("MCP 工具", mcp.name)
+        assertEquals(2, mcp.children.size)
+        assertEquals("github", mcp.children[0].name)
+        assertEquals(9000L, mcp.children[0].numTokens)
+
+        // Also test GetTokenBaseResponse merging tokenBase + customizationTokenBase
+        val tokenBaseJson = """
+            {
+              "tokenBase": {
+                "totalTokens": 25000,
+                "groups": [
+                  {"name": "System", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 15000},
+                  {"name": "Built-in Tools", "type": "TOKEN_TYPE_TOOLS", "numTokens": 10000}
+                ]
+              },
+              "customizationTokenBase": {
+                "groups": [
+                  {"name": "Skills", "type": "TOKEN_TYPE_SKILLS", "numTokens": 4500}
+                ]
+              }
+            }
+        """.trimIndent()
+        val (baseGroups, _) = AntigravityRemoteClient.parseTokenBreakdownJsonString(tokenBaseJson)
+        assertEquals(3, baseGroups.size)
+        assertEquals("系统提示词", baseGroups[0].name)
+        assertEquals("内置工具", baseGroups[1].name)
+        assertEquals("技能", baseGroups[2].name)
+    }
 }

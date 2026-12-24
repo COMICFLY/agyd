@@ -124,6 +124,23 @@ data class ServerHello(
 )
 
 @Serializable
+data class ContextTokenChild(
+    val name: String,
+    @SerialName("num_tokens")
+    val numTokens: Long
+)
+
+@Serializable
+data class ContextTokenGroup(
+    val type: String,
+    val name: String,
+    @SerialName("num_tokens")
+    val numTokens: Long,
+    val source: String? = null,
+    val children: List<ContextTokenChild> = emptyList()
+)
+
+@Serializable
 data class ContextWindowUsage(
     @SerialName("used_tokens")
     val usedTokens: Long? = null,
@@ -134,7 +151,11 @@ data class ContextWindowUsage(
     @SerialName("cached_tokens")
     val cachedTokens: Long? = null,
     @SerialName("total_tokens")
-    val totalTokens: Long? = null
+    val totalTokens: Long? = null,
+    @SerialName("token_groups")
+    val tokenGroups: List<ContextTokenGroup> = emptyList(),
+    @SerialName("breakdown_total_tokens")
+    val breakdownTotalTokens: Long? = null
 )
 
 @Serializable

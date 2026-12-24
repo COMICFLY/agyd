@@ -70,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -7706,6 +7707,19 @@ private fun ContextWindowDetailDialog(
                         )
                     }
 
+                    // 1b. Context Window Content Breakdown (multi-segment bar + expandable categories)
+                    val tokenGroups = contextWindow?.tokenGroups.orEmpty().filter { it.numTokens > 0L }
+                    if (tokenGroups.isNotEmpty() || (used != null && max != null && max > 0L)) {
+                        ContextBreakdownCard(
+                            tokenGroups = tokenGroups,
+                            usedTokens = used,
+                            maxTokens = max,
+                            cachedTokens = contextWindow?.cachedTokens,
+                            remainingTokens = remaining,
+                            cardBg = cardBg
+                        )
+                    }
+
                     // 2. Latest Turn Usage (aggregated across tool-loop steps; null stays "—")
                     Column(
                         modifier = Modifier
@@ -7794,14 +7808,16 @@ private fun ContextWindowDetailDialog(
                                 fontWeight = FontWeight.Medium,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                             )
-                            byModel.forEach { m ->
-                                val inText = m.uncachedInputTokens?.let { formatTokenCount(it) } ?: "—"
-                                val cacheText = m.cacheReadTokens?.let { formatTokenCount(it) } ?: "—"
-                                val outText = m.outputTokens?.let { formatTokenCount(it) } ?: "—"
-                                ContextDetailMetricRow(
-                                    label = m.model,
-                                    value = "入 $inText · 缓 $cacheText · 出 $outText"
-                                )
+                            byModel.forEachIndexed { idx, m ->
+                                if (idx > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(0.5.dp)
+                                            .background(MiuixTheme.colorScheme.outline.copy(alpha = 0.14f))
+                                    )
+                                }
+                                ModelSubtotalBreakdownRow(subtotal = m)
                             }
                         }
                     }
@@ -7817,6 +7833,378 @@ private fun ContextWindowDetailDialog(
     }
 }
 
+private fun contextCategoryColor(typeKey: String): Color = when (typeKey.uppercase()) {
+    "CHAT_MESSAGES" -> Color(0xFF3B82F6) // Blue
+    "SYSTEM_PROMPT" -> Color(0xFF8B5CF6) // Violet
+    "TOOLS" -> Color(0xFF14B8A6)         // Teal
+    "MCP_TOOLS" -> Color(0xFFF59E0B)     // Amber
+    "RULES" -> Color(0xFFF43F5E)         // Rose
+    "SKILLS" -> Color(0xFF10B981)        // Emerald
+    "PLUGINS" -> Color(0xFF6366F1)       // Indigo
+    "SUBAGENTS" -> Color(0xFF06B6D4)     // Cyan
+    "WORKFLOWS", "FLOWS" -> Color(0xFFF97316) // Orange
+    "CACHED" -> Color(0xFF34D399)        // Green
+    "UNCACHED" -> Color(0xFF60A5FA)      // Sky Blue
+    else -> Color(0xFF94A3B8)            // Slate
+}
+
+private fun formatBreakdownPercent(tokens: Long, denom: Long): String {
+    if (denom <= 0L || tokens <= 0L) return "0%"
+    val pct = tokens.toDouble() * 100.0 / denom.toDouble()
+    return when {
+        pct < 0.1 -> "<0.1%"
+        pct < 10.0 -> String.format(java.util.Locale.US, "%.1f%%", pct)
+        else -> "${pct.roundToInt()}%"
+    }
+}
+
+@Composable
+private fun ContextBreakdownCard(
+    tokenGroups: List<io.github.comicfly.agyd.data.protocol.ContextTokenGroup>,
+    usedTokens: Long?,
+    maxTokens: Long?,
+    cachedTokens: Long?,
+    remainingTokens: Long?,
+    cardBg: Color
+) {
+    val isDark = LocalAgydDarkTheme.current
+    val trackBg = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
+    val onSurface = MiuixTheme.colorScheme.onSurface
+    val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
+
+    // Build unified display segments: prefer official category groups, fallback to official cached/uncached split
+    val effectiveGroups = remember(tokenGroups, usedTokens, cachedTokens) {
+        if (tokenGroups.isNotEmpty()) {
+            tokenGroups
+        } else if (usedTokens != null && usedTokens > 0L) {
+            val cached = cachedTokens?.coerceIn(0L, usedTokens)
+            if (cached != null && cached > 0L) {
+                val uncached = (usedTokens - cached).coerceAtLeast(0L)
+                buildList {
+                    add(
+                        io.github.comicfly.agyd.data.protocol.ContextTokenGroup(
+                            type = "CACHED",
+                            name = "已缓存上下文",
+                            numTokens = cached
+                        )
+                    )
+                    if (uncached > 0L) {
+                        add(
+                            io.github.comicfly.agyd.data.protocol.ContextTokenGroup(
+                                type = "UNCACHED",
+                                name = "未缓存输入",
+                                numTokens = uncached
+                            )
+                        )
+                    }
+                }
+            } else {
+                listOf(
+                    io.github.comicfly.agyd.data.protocol.ContextTokenGroup(
+                        type = "CHAT_MESSAGES",
+                        name = "已占用上下文",
+                        numTokens = usedTokens
+                    )
+                )
+            }
+        } else {
+            emptyList()
+        }
+    }
+
+    val groupsSum = effectiveGroups.sumOf { it.numTokens }
+    val denom = when {
+        maxTokens != null && maxTokens > 0L -> maxOf(maxTokens, groupsSum)
+        usedTokens != null && usedTokens > 0L -> maxOf(usedTokens, groupsSum)
+        else -> groupsSum.coerceAtLeast(1L)
+    }
+    val freeSlice = if (maxTokens != null && maxTokens > 0L) {
+        (remainingTokens ?: (maxTokens - groupsSum)).coerceAtLeast(0L)
+    } else null
+
+    val expandedKeys = remember { mutableStateMapOf<String, Boolean>() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(cardBg)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "上下文内容占比",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.primary
+            )
+            Text(
+                text = if (maxTokens != null && maxTokens > 0L) {
+                    "基于 ${formatTokenCount(maxTokens)} 窗口"
+                } else {
+                    "基于已用 ${formatTokenCount(denom)}"
+                },
+                fontSize = 10.5.sp,
+                color = muted
+            )
+        }
+
+        // Multi-segment stacked bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(9.dp)
+                .clip(CircleShape)
+                .background(trackBg),
+            horizontalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            effectiveGroups.forEach { grp ->
+                val frac = (grp.numTokens.toFloat() / denom.toFloat()).coerceIn(0f, 1f)
+                if (frac >= 0.004f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(frac)
+                            .fillMaxHeight()
+                            .background(contextCategoryColor(grp.type))
+                    )
+                }
+            }
+            if (freeSlice != null && freeSlice > 0L) {
+                val freeFrac = (freeSlice.toFloat() / denom.toFloat()).coerceIn(0f, 1f)
+                if (freeFrac >= 0.004f) {
+                    Spacer(modifier = Modifier.weight(freeFrac))
+                }
+            }
+        }
+
+        // Category rows with expandable children
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            effectiveGroups.forEach { grp ->
+                val color = contextCategoryColor(grp.type)
+                val rowKey = "${grp.type}:${grp.name}"
+                val hasChildren = grp.children.isNotEmpty()
+                val isExpanded = expandedKeys[rowKey] == true
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .let { mod ->
+                                if (hasChildren) {
+                                    mod.clickable { expandedKeys[rowKey] = !isExpanded }
+                                } else mod
+                            }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                        )
+                        Text(
+                            text = grp.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (hasChildren) {
+                            Text(
+                                text = if (isExpanded) "▾" else "▸",
+                                fontSize = 11.sp,
+                                color = muted
+                            )
+                        }
+                        Text(
+                            text = "${formatTokenCount(grp.numTokens)}  (${formatBreakdownPercent(grp.numTokens, denom)})",
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium,
+                            color = onSurface.copy(alpha = 0.88f),
+                            maxLines = 1
+                        )
+                    }
+                    if (hasChildren && isExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, top = 1.dp, bottom = 2.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            grp.children.take(12).forEach { child ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = child.name,
+                                        fontSize = 11.sp,
+                                        color = muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${formatTokenCount(child.numTokens)} · ${formatBreakdownPercent(child.numTokens, denom)}",
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = muted,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (grp.children.size > 12) {
+                                Text(
+                                    text = "… 其余 ${grp.children.size - 12} 项",
+                                    fontSize = 10.5.sp,
+                                    color = muted.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (freeSlice != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(trackBg)
+                            .border(0.75.dp, muted.copy(alpha = 0.45f), CircleShape)
+                    )
+                    Text(
+                        text = "剩余可用",
+                        fontSize = 12.sp,
+                        color = muted,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "${formatTokenCount(freeSlice)}  (${formatBreakdownPercent(freeSlice, denom)})",
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = muted,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelSubtotalBreakdownRow(
+    subtotal: io.github.comicfly.agyd.data.protocol.ModelUsageSubtotal
+) {
+    val onSurface = MiuixTheme.colorScheme.onSurface
+    val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val inText = subtotal.uncachedInputTokens?.let { formatTokenCount(it) } ?: "—"
+    val cacheText = subtotal.cacheReadTokens?.let { formatTokenCount(it) } ?: "—"
+    val outText = subtotal.outputTokens?.let { formatTokenCount(it) } ?: "—"
+    val thinkText = subtotal.thinkingTokens?.takeIf { it > 0L }?.let { formatTokenCount(it) }
+    val totalTokens = listOfNotNull(
+        subtotal.uncachedInputTokens,
+        subtotal.cacheReadTokens,
+        subtotal.cacheWriteTokens,
+        subtotal.outputTokens,
+        subtotal.thinkingTokens
+    ).takeIf { it.isNotEmpty() }?.sum()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ModelBrandIcon(
+                modelIdOrName = subtotal.model,
+                size = 14.dp
+            )
+            Text(
+                text = subtotal.model,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (totalTokens != null) {
+                Text(
+                    text = formatTokenCount(totalTokens),
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.primary,
+                    maxLines = 1
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "↑ $inText",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = muted,
+                maxLines = 1
+            )
+            Text(
+                text = "缓 $cacheText",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = muted,
+                maxLines = 1
+            )
+            Text(
+                text = "↓ $outText",
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = muted,
+                maxLines = 1
+            )
+            if (thinkText != null) {
+                Text(
+                    text = "思 $thinkText",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = muted,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun ContextDetailMetricRow(
     label: String,
@@ -7824,19 +8212,24 @@ private fun ContextDetailMetricRow(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
             fontSize = 12.5.sp,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
         )
         Text(
             text = value,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
-            color = MiuixTheme.colorScheme.onSurface
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

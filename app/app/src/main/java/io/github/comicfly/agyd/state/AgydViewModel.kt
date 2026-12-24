@@ -3767,7 +3767,11 @@ class AgydViewModel(
             remoteUsageJob?.cancel()
         }
         remoteUsageJob = scope.launch {
-            AntigravityRemoteClient.getSessionUsage(instanceUuid, cascadeId)
+            val wsUri = _state.value.remoteSessions
+                .firstOrNull { it.cascadeId == cascadeId }
+                ?.workspaceUri
+                ?.takeIf { it.isNotBlank() }
+            AntigravityRemoteClient.getSessionUsage(instanceUuid, cascadeId, workspaceUri = wsUri)
                 .onSuccess { snap ->
                     _state.update { cur ->
                         if (cur.remoteSelectedInstanceUuid != instanceUuid ||
@@ -3807,8 +3811,17 @@ class AgydViewModel(
                                     snap.latestTurnStartedAtMs
                                 else -> System.currentTimeMillis()
                             }
+                            val mergedCw = when {
+                                snap.contextWindow == null -> cur.remoteContextWindow
+                                snap.contextWindow.tokenGroups.isEmpty() && cur.remoteContextWindow?.tokenGroups?.isNotEmpty() == true ->
+                                    snap.contextWindow.copy(
+                                        tokenGroups = cur.remoteContextWindow.tokenGroups,
+                                        breakdownTotalTokens = cur.remoteContextWindow.breakdownTotalTokens
+                                    )
+                                else -> snap.contextWindow
+                            }
                             cur.copy(
-                                remoteContextWindow = snap.contextWindow ?: cur.remoteContextWindow,
+                                remoteContextWindow = mergedCw,
                                 remoteTurnUsage = snap.turnUsage ?: cur.remoteTurnUsage,
                                 remoteSessionUsage = snap.sessionUsage ?: cur.remoteSessionUsage,
                                 remoteSessionConfig = updatedConfig,

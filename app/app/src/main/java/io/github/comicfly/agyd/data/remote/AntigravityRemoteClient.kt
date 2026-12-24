@@ -10,6 +10,8 @@ import io.github.comicfly.agyd.data.protocol.AccountQuotaGroup
 import io.github.comicfly.agyd.data.protocol.AccountQuotaState
 import io.github.comicfly.agyd.data.protocol.ApprovalOption
 import io.github.comicfly.agyd.data.protocol.ApprovalPayload
+import io.github.comicfly.agyd.data.protocol.ContextTokenChild
+import io.github.comicfly.agyd.data.protocol.ContextTokenGroup
 import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
 import io.github.comicfly.agyd.data.protocol.ModelChoice
 import io.github.comicfly.agyd.data.protocol.ModelUsageSubtotal
@@ -1442,9 +1444,181 @@ object AntigravityRemoteClient {
         }
     }
 
+    private fun normalizeTokenTypeKey(rawType: String?, rawNum: Long?): String {
+        val t = rawType?.trim()?.uppercase().orEmpty()
+        if (t.isNotEmpty()) {
+            return when {
+                t.contains("SYSTEM_PROMPT") || t == "1" -> "SYSTEM_PROMPT"
+                t.contains("MCP_TOOLS") || t == "4" -> "MCP_TOOLS"
+                t.contains("TOOLS") || t == "2" -> "TOOLS"
+                t.contains("RULES") || t == "3" -> "RULES"
+                t.contains("SKILLS") || t == "5" -> "SKILLS"
+                t.contains("SUBAGENTS") || t == "6" -> "SUBAGENTS"
+                t.contains("CHAT_MESSAGES") || t == "7" -> "CHAT_MESSAGES"
+                t.contains("WORKFLOWS") || t == "8" -> "WORKFLOWS"
+                t.contains("PLUGINS") || t == "9" -> "PLUGINS"
+                t.contains("FLOWS") || t == "10" -> "FLOWS"
+                else -> "OTHER"
+            }
+        }
+        return when (rawNum) {
+            1L -> "SYSTEM_PROMPT"
+            2L -> "TOOLS"
+            3L -> "RULES"
+            4L -> "MCP_TOOLS"
+            5L -> "SKILLS"
+            6L -> "SUBAGENTS"
+            7L -> "CHAT_MESSAGES"
+            8L -> "WORKFLOWS"
+            9L -> "PLUGINS"
+            10L -> "FLOWS"
+            else -> "OTHER"
+        }
+    }
+
+    private fun tokenTypeLabelZh(typeKey: String, rawName: String): String = when (typeKey) {
+        "CHAT_MESSAGES" -> "对话消息"
+        "SYSTEM_PROMPT" -> "系统提示词"
+        "TOOLS" -> "内置工具"
+        "MCP_TOOLS" -> "MCP 工具"
+        "RULES" -> "规则"
+        "SKILLS" -> "技能"
+        "PLUGINS" -> "插件"
+        "SUBAGENTS" -> "子代理"
+        "WORKFLOWS" -> "工作流"
+        "FLOWS" -> "流程"
+        else -> rawName.ifBlank { "其他" }
+    }
+
+    private fun collectTokenChildren(arr: JsonArray?, prefix: String = "", out: MutableList<ContextTokenChild>) {
+        if (arr == null) return
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val name = obj.str("name")
+            val fullName = if (prefix.isNotBlank() && name.isNotBlank()) "$prefix / $name" else name.ifBlank { prefix }
+            val num = (obj["numTokens"] as? JsonPrimitive)?.longOrNull
+                ?: (obj["num_tokens"] as? JsonPrimitive)?.longOrNull
+                ?: 0L
+            val sub = obj.arr("children")
+            if (sub != null && sub.isNotEmpty()) {
+                val subBefore = out.size
+                collectTokenChildren(sub, fullName, out)
+                if (out.size == subBefore && num > 0L && fullName.isNotBlank()) {
+                    out += ContextTokenChild(name = fullName, numTokens = num)
+                }
+            } else if (num > 0L && fullName.isNotBlank()) {
+                out += ContextTokenChild(name = fullName, numTokens = num)
+            }
+        }
+    }
+
+    internal fun parseTokenBreakdownJsonString(rawJson: String): Pair<List<ContextTokenGroup>, Long?> {
+        val root = runCatching { AgydJson.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            ?: return emptyList<ContextTokenGroup>() to null
+
+        val groupArrays = mutableListOf<JsonArray>()
+        var reportedTotal: Long? = null
+
+        fun addBreakdownObj(obj: JsonObject?) {
+            if (obj == null) return
+            obj.arr("groups")?.takeIf { it.isNotEmpty() }?.let { groupArrays += it }
+            val tot = (obj["totalTokens"] as? JsonPrimitive)?.longOrNull
+                ?: (obj["total_tokens"] as? JsonPrimitive)?.longOrNull
+            if (tot != null && tot > 0L) {
+                reportedTotal = maxOf(reportedTotal ?: 0L, tot)
+            }
+        }
+
+        // Support ContextWindowMetadata, TokenBreakdown, ContextWindowUsage, and GetTokenBaseResponse shapes
+        addBreakdownObj(root.obj("tokenBreakdown") ?: root.obj("token_breakdown"))
+        addBreakdownObj(root.obj("tokenBase") ?: root.obj("token_base"))
+        addBreakdownObj(root.obj("customizationTokenBase") ?: root.obj("customization_token_base"))
+        root.arr("tokenGroups")?.takeIf { it.isNotEmpty() }?.let { groupArrays += it }
+        root.arr("token_groups")?.takeIf { it.isNotEmpty() }?.let { groupArrays += it }
+        if (groupArrays.isEmpty()) {
+            addBreakdownObj(root)
+        }
+        if (groupArrays.isEmpty()) return emptyList<ContextTokenGroup>() to reportedTotal
+
+        data class GroupAcc(
+            val type: String,
+            val name: String,
+            var numTokens: Long = 0L,
+            var source: String? = null,
+            val children: MutableList<ContextTokenChild> = mutableListOf()
+        )
+
+        val merged = linkedMapOf<String, GroupAcc>()
+        for (arr in groupArrays) {
+            for (el in arr) {
+                val g = el as? JsonObject ?: continue
+                val rawName = g.str("name")
+                val typePrim = g["type"] as? JsonPrimitive
+                val typeKey = normalizeTokenTypeKey(typePrim?.contentOrNull, typePrim?.longOrNull)
+                val num = (g["numTokens"] as? JsonPrimitive)?.longOrNull
+                    ?: (g["num_tokens"] as? JsonPrimitive)?.longOrNull
+                    ?: 0L
+                val childList = mutableListOf<ContextTokenChild>()
+                collectTokenChildren(g.arr("children"), "", childList)
+                val effectiveTokens = if (num > 0L) num else childList.sumOf { it.numTokens }
+                if (effectiveTokens <= 0L) continue
+
+                val key = if (typeKey == "OTHER") "OTHER:${rawName.lowercase()}" else typeKey
+                val label = tokenTypeLabelZh(typeKey, rawName)
+                val src = g.str("source").takeIf { it.isNotBlank() }
+                val existing = merged[key]
+                if (existing == null) {
+                    val acc = GroupAcc(type = typeKey, name = label, numTokens = effectiveTokens, source = src)
+                    acc.children.addAll(childList)
+                    merged[key] = acc
+                } else {
+                    // When merging tokenBase + customizationTokenBase, avoid double-counting identical categories
+                    if (effectiveTokens > existing.numTokens) {
+                        existing.numTokens = effectiveTokens
+                    }
+                    if (existing.children.isEmpty() && childList.isNotEmpty()) {
+                        existing.children.addAll(childList)
+                    }
+                }
+            }
+        }
+
+        val result = merged.values
+            .map { acc ->
+                ContextTokenGroup(
+                    type = acc.type,
+                    name = acc.name,
+                    numTokens = acc.numTokens,
+                    source = acc.source,
+                    children = acc.children
+                        .groupBy { it.name }
+                        .map { (n, list) -> ContextTokenChild(name = n, numTokens = list.maxOf { it.numTokens }) }
+                        .sortedByDescending { it.numTokens }
+                )
+            }
+            .sortedByDescending { it.numTokens }
+
+        val sumTokens = result.sumOf { it.numTokens }.takeIf { it > 0L }
+        return result to (reportedTotal ?: sumTokens)
+    }
+
+    suspend fun getTokenBaseBreakdown(
+        instanceUuid: String,
+        workspaceUri: String? = null
+    ): Result<Pair<List<ContextTokenGroup>, Long?>> {
+        val req = JSONObject()
+        if (!workspaceUri.isNullOrBlank()) {
+            req.put("workspaceUris", JSONArray().put(workspaceUri))
+        }
+        return proxyJsonRpc(instanceUuid, "GetTokenBase", req).mapCatching { json ->
+            parseTokenBreakdownJsonString(json.toString())
+        }
+    }
+
     suspend fun getSessionUsage(
         instanceUuid: String,
-        cascadeId: String
+        cascadeId: String,
+        workspaceUri: String? = null
     ): Result<RemoteSessionUsageSnapshot> {
         val req = JSONObject()
             .put("cascadeId", cascadeId)
@@ -1496,6 +1670,8 @@ object AntigravityRemoteClient {
             var lastCwUsed: Long? = null
             var lastCwMax: Long? = null
             var lastCwCached: Long? = null
+            var lastTokenGroups: List<ContextTokenGroup> = emptyList()
+            var lastBreakdownTotal: Long? = null
 
             for (i in 0 until list.length()) {
                 val entry = list.optJSONObject(i) ?: continue
@@ -1573,6 +1749,36 @@ object AntigravityRemoteClient {
                 if (stepUsed != null) lastCwUsed = stepUsed
                 if (maxCtx != null) lastCwMax = maxCtx
                 if (cacheRead != null) lastCwCached = cacheRead
+
+                if (cwMeta != null && (cwMeta.has("tokenBreakdown") || cwMeta.has("tokenGroups"))) {
+                    val (groups, tot) = parseTokenBreakdownJsonString(cwMeta.toString())
+                    if (groups.isNotEmpty()) {
+                        lastTokenGroups = groups
+                        lastBreakdownTotal = tot
+                    }
+                }
+            }
+
+            // Fallback: if contextWindowMetadata omitted tokenBreakdown, fetch official base breakdown via GetTokenBase
+            if (lastTokenGroups.isEmpty() && lastCwUsed != null && lastCwUsed > 0L) {
+                val basePair = getTokenBaseBreakdown(instanceUuid, workspaceUri).getOrNull()
+                val baseGroups = basePair?.first.orEmpty()
+                if (baseGroups.isNotEmpty()) {
+                    val hasChat = baseGroups.any { it.type == "CHAT_MESSAGES" }
+                    val instrSum = baseGroups.filterNot { it.type == "CHAT_MESSAGES" }.sumOf { it.numTokens }
+                    val combined = if (!hasChat && lastCwUsed > instrSum) {
+                        (baseGroups + ContextTokenGroup(
+                            type = "CHAT_MESSAGES",
+                            name = "对话消息",
+                            numTokens = lastCwUsed - instrSum,
+                            source = "USER"
+                        )).sortedByDescending { it.numTokens }
+                    } else {
+                        baseGroups
+                    }
+                    lastTokenGroups = combined
+                    lastBreakdownTotal = lastCwUsed
+                }
             }
 
             var totalSessionDurationMs = 0L
@@ -1632,7 +1838,7 @@ object AntigravityRemoteClient {
                 )
             } else null
 
-            val contextWindow = if (lastCwUsed != null || lastCwMax != null || lastCwCached != null) {
+            val contextWindow = if (lastCwUsed != null || lastCwMax != null || lastCwCached != null || lastTokenGroups.isNotEmpty()) {
                 val fill = if (lastCwUsed != null && lastCwMax != null && lastCwMax > 0L) {
                     (lastCwUsed.toDouble() / lastCwMax.toDouble()).coerceIn(0.0, 1.0)
                 } else null
@@ -1641,7 +1847,9 @@ object AntigravityRemoteClient {
                     maxTokens = lastCwMax,
                     fillRatio = fill,
                     cachedTokens = lastCwCached,
-                    totalTokens = lastCwUsed
+                    totalTokens = lastCwUsed,
+                    tokenGroups = lastTokenGroups,
+                    breakdownTotalTokens = lastBreakdownTotal
                 )
             } else null
 

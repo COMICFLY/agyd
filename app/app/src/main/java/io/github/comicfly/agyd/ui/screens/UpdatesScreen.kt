@@ -115,15 +115,15 @@ fun UpdatesScreen(
                 )
 
                 // 2. Startup check & channel settings
-                AgydSectionLabel(text = "启动检查与更新通道")
+                AgydSectionLabel(text = "更新设置")
                 AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SwitchPreference(
-                            title = "每次启动自动检查更新",
+                            title = "启动时自动检查更新",
                             summary = if (prefs.autoCheckUpdatesOnLaunch) {
-                                "冷启动时按下方选定通道静默检查 agyd 本体与官方 agy 更新"
+                                "打开应用时自动检查新版本"
                             } else {
-                                "已关闭 · 仅在进入本页点击检查时请求网络"
+                                "仅在手动点击检查时检测更新"
                             },
                             checked = prefs.autoCheckUpdatesOnLaunch,
                             onCheckedChange = { onIntent(AgydIntent.SetAutoCheckUpdatesOnLaunch(it)) }
@@ -144,21 +144,21 @@ fun UpdatesScreen(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             ChannelSelectorBlock(
-                                title = "agyd 软件本体更新通道",
-                                subtitle = "来自 COMICFLY/agyd GitHub Releases，支持断点续传与本地缓存复用",
+                                title = "软件更新通道",
+                                subtitle = null,
                                 selected = prefs.updateChannel,
-                                stableLabel = "正式版 (Stable)",
-                                prereleaseLabel = "测试版 (CI)",
+                                stableLabel = "正式版",
+                                prereleaseLabel = "测试版",
                                 enabled = !state.isCheckingUpdates && !state.isDownloadingAppUpdate,
                                 onSelect = { onIntent(AgydIntent.SetUpdateChannel(it)) }
                             )
 
                             ChannelSelectorBlock(
-                                title = "官方 agy CLI 更新通道",
-                                subtitle = "来自 google-antigravity/antigravity-cli，强制校验官方 SHA-256",
+                                title = "agy 更新通道",
+                                subtitle = null,
                                 selected = prefs.agyUpdateChannel,
-                                stableLabel = "正式版 (Stable)",
-                                prereleaseLabel = "预发行版 (Pre)",
+                                stableLabel = "正式版",
+                                prereleaseLabel = "预览版",
                                 enabled = !state.isCheckingUpdates && !state.isUpdatingAgy && !state.isDownloadingAgy,
                                 onSelect = { onIntent(AgydIntent.SetAgyUpdateChannel(it)) }
                             )
@@ -167,7 +167,7 @@ fun UpdatesScreen(
                 }
 
                 // 3. agyd App Update Card
-                AgydSectionLabel(text = "软件本体（agyd）")
+                AgydSectionLabel(text = "软件本体")
                 AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                     Column(
                         modifier = Modifier
@@ -182,14 +182,14 @@ fun UpdatesScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "agyd Android 客户端",
+                                    text = "agyd",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
                                     color = onSurface
                                 )
                                 Text(
                                     text = buildString {
-                                        append("当前 v${BuildConfig.VERSION_NAME}")
+                                        append("v${BuildConfig.VERSION_NAME}")
                                         appInfo?.latestVersion?.let { latest ->
                                             append("  →  ")
                                             append(if (latest.startsWith("v", true)) latest else "v$latest")
@@ -206,9 +206,7 @@ fun UpdatesScreen(
                             val (statusLabel, statusTint) = when {
                                 state.isCheckingUpdates && appInfo == null -> "检查中…" to primary
                                 appInfo?.error != null -> "未获取到" to muted
-                                appInfo?.hasUpdate == true && appInfo.isPrerelease -> "新 CI 预览" to primary
-                                appInfo?.hasUpdate == true -> "发现新版本" to primary
-                                appInfo?.isPrerelease == true -> "已是最新 CI" to okColor
+                                appInfo?.hasUpdate == true -> "有新版本" to primary
                                 appInfo != null -> "已是最新" to okColor
                                 else -> "待检查" to muted
                             }
@@ -217,13 +215,13 @@ fun UpdatesScreen(
 
                         if (!appInfo?.cachedFilePath.isNullOrBlank()) {
                             CacheHintBanner(
-                                text = "本地已有完整校验安装包（直接安装，无需重复下载；授权返回后也会自动续装）",
+                                text = "安装包已下载完成，点击即可安装",
                                 tint = okColor
                             )
                         } else if ((appInfo?.partialBytes ?: 0L) > 0L && !state.isDownloadingAppUpdate) {
                             val mb = (appInfo?.partialBytes ?: 0L) / (1024.0 * 1024.0)
                             CacheHintBanner(
-                                text = "本地已断点缓存 %.1f MB，点击将自动从断点继续下载".format(mb),
+                                text = "已下载 %.1f MB，点击继续下载".format(mb),
                                 tint = primary
                             )
                         }
@@ -258,8 +256,8 @@ fun UpdatesScreen(
                             if (appInfo?.hasUpdate == true || hasCachedApk || hasPartialApk) {
                                 val primaryText = when {
                                     state.isDownloadingAppUpdate -> "下载中…"
-                                    hasCachedApk -> "直接安装（已缓存）"
-                                    hasPartialApk -> "继续断点下载"
+                                    hasCachedApk -> "立即安装"
+                                    hasPartialApk -> "继续下载"
                                     else -> "下载并安装"
                                 }
                                 AgydPrimaryButton(
@@ -270,7 +268,7 @@ fun UpdatesScreen(
                                 )
                             }
                             AgydSecondaryButton(
-                                text = "Release 页面",
+                                text = "查看版本详情",
                                 onClick = {
                                     onIntent(
                                         AgydIntent.OpenExternalUrl(
@@ -288,13 +286,13 @@ fun UpdatesScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 AgydSecondaryButton(
-                                    text = "清理缓存",
+                                    text = "清除安装包",
                                     enabled = !state.isDownloadingAppUpdate,
                                     onClick = { onIntent(AgydIntent.ClearAppUpdateCache) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 AgydSecondaryButton(
-                                    text = "强制重下",
+                                    text = "重新下载",
                                     enabled = !state.isDownloadingAppUpdate && !appInfo?.apkDownloadUrl.isNullOrBlank(),
                                     onClick = { onIntent(AgydIntent.DownloadAndInstallAppUpdate(forceRedownload = true)) },
                                     modifier = Modifier.weight(1f)
@@ -305,7 +303,7 @@ fun UpdatesScreen(
                 }
 
                 // 4. Official agy CLI Update Card
-                AgydSectionLabel(text = "官方 Antigravity CLI（agy）")
+                AgydSectionLabel(text = "官方 agy")
                 AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                     Column(
                         modifier = Modifier
@@ -320,14 +318,13 @@ fun UpdatesScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "官方 agy CLI（arm64）",
+                                    text = "agy",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 15.sp,
                                     color = onSurface
                                 )
                                 Text(
                                     text = buildString {
-                                        append("当前 ")
                                         append(state.agyVersion?.takeIf { it.isNotBlank() } ?: "未安装")
                                         agyInfo?.latestVersion?.let { latest ->
                                             append("  →  ")
@@ -345,31 +342,22 @@ fun UpdatesScreen(
                             val (agyStatusLabel, agyStatusTint) = when {
                                 state.isCheckingUpdates && agyInfo == null -> "检查中…" to primary
                                 agyInfo?.error != null -> "检查失败" to AgydColors.RiskCritical
-                                agyInfo?.hasUpdate == true -> "发现新版本" to primary
+                                agyInfo?.hasUpdate == true -> "有新版本" to primary
                                 agyInfo != null -> "已是最新" to okColor
                                 else -> "待检查" to muted
                             }
                             StatusPillBadge(label = agyStatusLabel, tint = agyStatusTint)
                         }
 
-                        Text(
-                            text = buildString {
-                                append("官方源：google-antigravity/antigravity-cli")
-                                agyInfo?.assetName?.let { append(" · $it") }
-                            },
-                            fontSize = 11.sp,
-                            color = muted.copy(alpha = 0.85f)
-                        )
-
                         if (!agyInfo?.cachedFilePath.isNullOrBlank()) {
                             CacheHintBanner(
-                                text = "本地已缓存官方安装包（SHA-256 校验通过），点击直接解压更新免重下",
+                                text = "安装包已下载完成，点击即可安装",
                                 tint = okColor
                             )
                         } else if ((agyInfo?.partialBytes ?: 0L) > 0L && !state.isUpdatingAgy) {
                             val mb = (agyInfo?.partialBytes ?: 0L) / (1024.0 * 1024.0)
                             CacheHintBanner(
-                                text = "本地已断点缓存 %.1f MB，点击将自动续传剩余部分".format(mb),
+                                text = "已下载 %.1f MB，点击继续下载".format(mb),
                                 tint = primary
                             )
                         }
@@ -399,11 +387,11 @@ fun UpdatesScreen(
                             val canUpdateAgy = !state.isUpdatingAgy && !state.isDownloadingAgy && !state.isCheckingUpdates
                             val btnText = when {
                                 state.isUpdatingAgy -> "更新中…"
-                                hasCachedAgy -> "直接安装（已缓存）"
-                                hasPartialAgy -> "继续断点下载"
-                                agyInfo?.hasUpdate == true -> "一键更新 agy"
-                                state.agyVersion.isNullOrBlank() -> "下载官方 agy"
-                                else -> "重装最新版"
+                                hasCachedAgy -> "立即安装"
+                                hasPartialAgy -> "继续下载"
+                                agyInfo?.hasUpdate == true -> "更新"
+                                state.agyVersion.isNullOrBlank() -> "下载安装"
+                                else -> "重新安装"
                             }
                             if (agyInfo?.hasUpdate == true || state.agyVersion.isNullOrBlank() || hasCachedAgy || hasPartialAgy) {
                                 AgydPrimaryButton(
@@ -421,7 +409,7 @@ fun UpdatesScreen(
                                 )
                             }
                             AgydSecondaryButton(
-                                text = "官方 Release",
+                                text = "查看版本详情",
                                 onClick = {
                                     onIntent(
                                         AgydIntent.OpenExternalUrl(
@@ -439,13 +427,13 @@ fun UpdatesScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 AgydSecondaryButton(
-                                    text = "清理缓存",
+                                    text = "清除安装包",
                                     enabled = !state.isUpdatingAgy,
                                     onClick = { onIntent(AgydIntent.ClearAgyUpdateCache) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 AgydSecondaryButton(
-                                    text = "强制重下",
+                                    text = "重新下载",
                                     enabled = !state.isUpdatingAgy && !state.isCheckingUpdates,
                                     onClick = { onIntent(AgydIntent.UpdateOfficialAgy(forceRedownload = true)) },
                                     modifier = Modifier.weight(1f)
@@ -554,9 +542,9 @@ private fun UpdatesHeroCard(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     text = when {
-                        isChecking -> "正在检查最新发行版…"
-                        hasAnyUpdate -> "发现可用更新"
-                        else -> "版本状态正常"
+                        isChecking -> "正在检查更新…"
+                        hasAnyUpdate -> "发现新版本"
+                        else -> "已是最新版本"
                     },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -594,7 +582,7 @@ private fun UpdatesHeroCard(
 @Composable
 private fun ChannelSelectorBlock(
     title: String,
-    subtitle: String,
+    subtitle: String?,
     selected: UpdateChannel,
     stableLabel: String,
     prereleaseLabel: String,
@@ -613,11 +601,13 @@ private fun ChannelSelectorBlock(
             fontWeight = FontWeight.SemiBold,
             color = onSurface
         )
-        Text(
-            text = subtitle,
-            fontSize = 11.sp,
-            color = muted
-        )
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = muted
+            )
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -236,7 +236,7 @@ fun ExtensionsScreen(
                                         )
                                     }
                                     AgydPrimaryButton(
-                                        text = "保存至官方 agy mcp_config.json",
+                                        text = "添加 MCP 服务",
                                         enabled = mcpNameInput.isNotBlank() && mcpTargetInput.isNotBlank(),
                                         height = 40.dp,
                                         onClick = {
@@ -264,9 +264,9 @@ fun ExtensionsScreen(
                             AgydSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = if (state.isLoadingExtensions) {
-                                        "正在读取官方 agy MCP 配置…"
+                                        "正在加载 MCP 工具…"
                                     } else {
-                                        "暂未检测到 MCP 服务，点击「同步内置 agyd MCP」可注册本机 7 项 Root 操控工具。"
+                                        "暂未添加 MCP 工具，点击上方按钮可启用内置设备工具。"
                                     },
                                     fontSize = 13.sp,
                                     lineHeight = 19.sp,
@@ -472,9 +472,9 @@ fun ExtensionsScreen(
                             AgydSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = if (state.isLoadingExtensions) {
-                                        "正在查询官方 agy plugin list…"
+                                        "正在加载插件…"
                                     } else {
-                                        "尚未安装第三方插件。支持通过官方 `agy plugin install` 安装插件包（捆绑 Skills、MCP 与 Rules）。"
+                                        "尚未安装插件，可在上方输入名称安装。"
                                     },
                                     fontSize = 13.sp,
                                     lineHeight = 19.sp,

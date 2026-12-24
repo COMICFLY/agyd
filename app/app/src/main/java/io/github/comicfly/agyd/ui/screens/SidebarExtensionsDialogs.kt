@@ -170,7 +170,7 @@ internal fun WorkDirManagerDialog(
         }
         val norm = normalizeWorkDirPath(trimmed)
         if (norm == normTmp || norm.startsWith("$normTmp/") || normTmp.startsWith("$norm/")) {
-            inputError = "不能与临时目录 TMPDIR（$normTmp）重合或嵌套"
+            inputError = "不能与临时目录（$normTmp）重合"
             return
         }
         inputError = null
@@ -673,13 +673,13 @@ internal fun SidebarExtensionsDialog(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "扩展与工具（官方 agy 对齐）",
+                        text = "扩展与工具",
                         fontSize = 16.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = onSurface
                     )
                     Text(
-                        text = "直接读写官方 agy CLI 配置与发现的工具清单",
+                        text = "管理 MCP 工具、插件与技能",
                         fontSize = 11.5.sp,
                         color = muted
                     )
@@ -835,7 +835,7 @@ internal fun SidebarExtensionsDialog(
                                 )
                             }
                             AgydPrimaryButton(
-                                text = "保存至官方 agy mcp_config.json",
+                                text = "添加 MCP 服务",
                                 enabled = mcpNameInput.isNotBlank() && mcpTargetInput.isNotBlank(),
                                 height = 38.dp,
                                 onClick = {
@@ -852,7 +852,7 @@ internal fun SidebarExtensionsDialog(
 
                     if (mcpServers.isEmpty()) {
                         Text(
-                            text = if (isLoading) "正在读取官方 agy MCP 配置…" else "暂未检测到 MCP 服务，点击「同步内置 agyd MCP」可注册本机 7 项 Root 操控工具。",
+                            text = if (isLoading) "正在加载 MCP 工具…" else "暂未添加 MCP 工具，点击上方按钮可启用内置设备工具。",
                             fontSize = 12.5.sp,
                             lineHeight = 18.sp,
                             color = muted,
@@ -1048,7 +1048,7 @@ internal fun SidebarExtensionsDialog(
 
                     if (installedPlugins.isEmpty()) {
                         Text(
-                            text = if (isLoading) "正在查询官方 agy plugin list…" else "尚未安装第三方插件。支持通过官方 `agy plugin install` 安装插件包（捆绑 Skills、MCP 与 Rules）。",
+                            text = if (isLoading) "正在加载插件…" else "尚未安装插件，可在上方输入名称安装。",
                             fontSize = 12.5.sp,
                             lineHeight = 18.sp,
                             color = muted,

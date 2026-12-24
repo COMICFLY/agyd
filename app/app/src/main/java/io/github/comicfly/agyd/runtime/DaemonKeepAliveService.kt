@@ -80,7 +80,7 @@ class DaemonKeepAliveService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannels()
-        val initial = buildKeepAliveNotification("agyd Root 守护已就绪", "守护进程运行中 · 正在连接…")
+        val initial = buildKeepAliveNotification("agyd", "正在连接…")
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(
                 NOTIFICATION_ID,
@@ -144,18 +144,18 @@ class DaemonKeepAliveService : Service() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val keepAlive = NotificationChannel(
             KEEPALIVE_CHANNEL_ID,
-            "agyd 后台守护保活",
+            "后台保活",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "保持 agyd 客户端与 Root 守护进程在后台稳定运行"
+            description = "保持 agyd 在后台稳定运行"
             setShowBadge(false)
         }
         val liveFocus = NotificationChannel(
             LIVE_CHANNEL_ID,
-            "agyd 实时状态与焦点通知",
+            "实时状态通知",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "实时展示 AI 思考、工具执行进度、一键急停与高危审批操作"
+            description = "显示任务进度、一键停止与快捷确认"
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
@@ -319,15 +319,15 @@ class DaemonKeepAliveService : Service() {
 
         val keepAliveSummary = when {
             st.pendingApprovals.isNotEmpty() ->
-                "待审批：${st.pendingApprovals.first().toolName}"
+                "待确认：${st.pendingApprovals.first().toolName}"
             st.activeTurn.isActive ->
                 "正在运行 · $modelLabel"
             st.connectionState == DaemonConnectionState.CONNECTED ->
-                "守护进程在线 · $modelLabel"
+                "已连接 · $modelLabel"
             st.connectionState == DaemonConnectionState.CONNECTING ->
-                "正在重连 agyd 守护进程…"
+                "正在重连…"
             else ->
-                "等待连接 agyd 守护进程"
+                "等待连接"
         }
 
         if (!liveEnabled) {

@@ -4571,7 +4571,7 @@ private fun ApprovalModePickerDialog(
             Triple(
                 RiskPolicyMode.AUTO_INTERACTIVE,
                 "自动放行常规操作",
-                "常规交互自动批准；高危黑名单与 root_shell 仍需手动确认。"
+                "常规操作自动允许，敏感应用与高危命令仍需确认。"
             ),
             Triple(
                 RiskPolicyMode.FULL_SU,
@@ -6610,7 +6610,7 @@ private fun ModelSelectorPopover(
                         text = when {
                             isLoadingModels -> "正在加载可用模型列表…"
                             hasActiveSession -> "当前会话尚未返回模型列表，请稍候重试。"
-                            else -> "尚未同步到可用模型，请确保守护已连接或发送首条消息。"
+                            else -> "暂无可用模型，请等待连接完成或发送消息。"
                         },
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -7419,14 +7419,14 @@ private fun AccountUsageDialog(
                             ) {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        text = "无订阅额度池（API Key 模式）",
+                                        text = "无订阅额度（API Key 模式）",
                                         fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MiuixTheme.colorScheme.onSurface
                                     )
                                     Text(
                                         text = quota.description
-                                            ?: "当前为 GEMINI_API_KEY 认证模式，计费与配额由 API Key 所属项目单独管理，已跳过官方订阅额度轮询。",
+                                            ?: "当前使用自定义 API Key，配额由 API Key 所属项目单独计费。",
                                         fontSize = 12.sp,
                                         lineHeight = 17.sp,
                                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -7569,13 +7569,8 @@ private fun AccountUsageDialog(
                                     }
                                 }
 
-                                val cacheNote = when {
-                                    quota.debounced -> "（10 秒防抖保护中，展示最近缓存）"
-                                    quota.cached -> "（命中 90 秒内存缓存）"
-                                    else -> "（刚刚实时刷新）"
-                                }
                                 Text(
-                                    text = "同组模型共享每周与 5 小时额度，消耗按 Token 成本计算。数据由官方 agy usage --json 返回$cacheNote。",
+                                    text = "同组模型共享每周与 5 小时额度。",
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.85f),
@@ -7674,7 +7669,7 @@ private fun ContextWindowDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Text(
-                            text = "当前上下文窗口（瞬时）",
+                            text = "当前上下文窗口",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary
@@ -7714,7 +7709,7 @@ private fun ContextWindowDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Text(
-                            text = "本轮用量（单轮工具循环聚合）",
+                            text = "本轮用量",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary
@@ -7751,7 +7746,7 @@ private fun ContextWindowDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Text(
-                            text = "会话累计（原生 transcript 对账）",
+                            text = "会话累计",
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary
@@ -7803,14 +7798,6 @@ private fun ContextWindowDetailDialog(
                             }
                         }
                     }
-
-                    Text(
-                        text = "未上报字段保持为「—」，不以 0 填充或估算；上下文窗口占用与会话累计 Token 严格分口径展示。",
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.85f),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
 
                 AgydSecondaryButton(
@@ -8456,7 +8443,7 @@ private fun SubagentOutputDialog(
                     ) {
                         if (isLoading && timeline.isEmpty()) {
                             Text(
-                                text = "正在通过 ACP 加载 Subagent 完整输出…",
+                                text = "正在加载任务输出…",
                                 fontSize = 13.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 modifier = Modifier.padding(vertical = 20.dp)
@@ -8556,9 +8543,9 @@ private fun SubagentOutputDialog(
                         } else {
                             Text(
                                 text = if (!conversationId.isNullOrBlank()) {
-                                    "Subagent 暂无可显示的文本输出，可能仍在后台运行或尚未产生回复。可点击右上角 ↻ 刷新。"
+                                    "任务暂无文本输出，可能仍在运行中，可点击右上角刷新。"
                                 } else {
-                                    "未检测到 Subagent 的独立会话 ID，以下为工具返回的原始输出："
+                                    "以下为工具返回的原始输出："
                                 },
                                 fontSize = 12.5.sp,
                                 lineHeight = 18.sp,
@@ -8778,19 +8765,19 @@ private fun EmptySessionWelcomeView(
     }
     val statusText = when (connectionState) {
         DaemonConnectionState.CONNECTED -> buildString {
-            append("守护在线")
+            append("已连接")
             agyVersion?.takeIf { it.isNotBlank() }?.let { append(" · agy v$it") }
         }
-        DaemonConnectionState.CONNECTING -> "正在连接本机守护…"
-        DaemonConnectionState.DISCONNECTED -> "守护未连接 · 点击检查环境"
+        DaemonConnectionState.CONNECTING -> "正在连接…"
+        DaemonConnectionState.DISCONNECTED -> "未连接 · 点击检查环境"
     }
 
     val quickPrompts = remember {
         listOf(
-            "检查设备与 Root 状态" to "使用 root_shell 查看当前 Android 版本、内核信息与 Root 权限状态",
-            "分析当前屏幕界面" to "截取当前屏幕并结合 ui_tree 简述界面上的关键元素",
-            "查看工作目录结构" to "列出当前工作目录的文件结构并说明主要内容",
-            "制定执行待办清单" to "根据我的目标拆解步骤，并用任务清单列出执行计划"
+            "查看设备状态" to "查看当前设备的系统版本、内核与运行状态",
+            "分析当前屏幕" to "截取当前屏幕并简述界面上的主要内容",
+            "查看工作目录" to "列出当前工作目录的文件结构并说明主要内容",
+            "制定任务清单" to "根据我的目标拆解步骤，列出执行计划"
         )
     }
 
@@ -8847,7 +8834,7 @@ private fun EmptySessionWelcomeView(
             }
 
             Text(
-                text = "本机 Root 脱机托管官方 agy，会话与用量均以原生落盘记录为单一事实源。",
+                text = "在手机本地运行 Antigravity，随时开始对话或操控设备。",
                 fontSize = 13.5.sp,
                 lineHeight = 20.sp,
                 color = muted
@@ -8990,14 +8977,14 @@ private fun RemoteEmptyStateCard(
                         )
                         Text(
                             text = when {
-                                !hasCredentials -> "登录 Google 账号获取凭据后，直接在本页复用输入框控制远程电脑上的 Antigravity。"
+                                !hasCredentials -> "登录 Google 账号后，可远程控制电脑上的 Antigravity。"
                                 selectedInstance != null -> {
                                     val statusLabel = if (selectedInstance.isOnline) "在线" else "离线"
                                     val ver = selectedInstance.version.takeIf { it.isNotBlank() }?.let { " · v$it" }.orEmpty()
-                                    "状态：$statusLabel$ver · 直接在下方输入框发消息即可开始远程任务，或打开侧栏切换会话。"
+                                    "$statusLabel$ver · 在下方发消息即可开始任务"
                                 }
-                                isLoading -> "正在通过官方 API 拉取已绑定的远程主机和会话列表…"
-                                instanceCount == 0 -> "已登录 Google 凭据，但暂未发现远程主机。请确认电脑端 Antigravity 已登录同一账号并启用 Remote Control。"
+                                isLoading -> "正在连接远程主机…"
+                                instanceCount == 0 -> "暂未发现远程主机，请确认电脑端 Antigravity 已登录同一账号并开启远程控制。"
                                 else -> "请在侧栏选择远程主机。"
                             },
                             fontSize = 12.5.sp,

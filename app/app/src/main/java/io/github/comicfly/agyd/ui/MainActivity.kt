@@ -263,7 +263,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!packageManager.canRequestPackageInstalls()) {
             pendingInstallApkPath = filePath
-            Toast.makeText(this, "请允许「安装未知应用」权限，返回后将自动继续安装", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "请允许「安装未知应用」权限", Toast.LENGTH_LONG).show()
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:$packageName")
@@ -278,7 +278,7 @@ class MainActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { startActivity(installIntent) }.onFailure { err ->
-            Toast.makeText(this, "无法拉起系统安装器：${err.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "无法打开安装界面：${err.message}", Toast.LENGTH_LONG).show()
         }
     }
 }

@@ -83,15 +83,15 @@ fun SettingsScreen(
         "全 su 权限（免审批，高危）"
     )
     val glassOptions = listOf(
-        "自动（省电时自动降级）",
-        "高档（AGSL 液态折射）",
-        "中档（系统模糊）",
-        "低档（关闭实时模糊）"
+        "自动",
+        "高画质",
+        "标准",
+        "省电（关闭模糊）"
     )
     val effectiveTierLabel = when (glassPolicy.effectiveTier) {
-        GlassTier.HIGH -> "高档"
-        GlassTier.MEDIUM -> "中档"
-        GlassTier.LOW -> "低档"
+        GlassTier.HIGH -> "高画质"
+        GlassTier.MEDIUM -> "标准"
+        GlassTier.LOW -> "省电"
     }
 
     // Keep Miuix Scaffold (with no topBar) so OverlayDropdownPreference has an active Miuix popupHost.
@@ -120,12 +120,11 @@ fun SettingsScreen(
                 AgydSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                     Column {
                         SwitchPreference(
-                            title = "后台常驻保活",
+                            title = "后台保活",
                             summary = if (prefs.backgroundKeepAliveEnabled) {
-                                state.keepAliveStatus
-                                    ?: "开启前台保活与 Root 进程保护；可在状态栏通知直接点击「结束保活」"
+                                state.keepAliveStatus ?: "保持后台稳定运行，可在通知栏随时关闭"
                             } else {
-                                "已关闭 · 不驻留状态栏通知，后台不额外加固进程"
+                                "已关闭"
                             },
                             checked = prefs.backgroundKeepAliveEnabled,
                             onCheckedChange = { enabled ->
@@ -134,11 +133,11 @@ fun SettingsScreen(
                             }
                         )
                         SwitchPreference(
-                            title = "实时焦点通知",
+                            title = "实时状态通知",
                             summary = if (prefs.backgroundKeepAliveEnabled) {
-                                "执行任务时在状态栏展示思考/工具进度、一键急停与行内审批"
+                                "在状态栏显示运行进度、一键停止与快捷确认"
                             } else {
-                                "开启「后台常驻保活」后生效"
+                                "开启「后台保活」后生效"
                             },
                             checked = prefs.liveNotificationEnabled,
                             enabled = prefs.backgroundKeepAliveEnabled,
@@ -148,8 +147,8 @@ fun SettingsScreen(
                             }
                         )
                         ArrowPreference(
-                            title = "系统电池优化白名单",
-                            summary = "前往系统设置允许后台无限制运行与后台联网",
+                            title = "电池优化白名单",
+                            summary = "允许后台无限制运行",
                             onClick = onOpenBatteryWhitelist
                         )
                     }
@@ -193,17 +192,14 @@ fun SettingsScreen(
                             summary = listOf(prefs.httpProxy, prefs.httpsProxy, prefs.allProxy)
                                 .filter { it.isNotBlank() }
                                 .joinToString(" · ")
-                                .ifBlank { "直连（127.0.0.1 / localhost 始终绕过）" },
+                                .ifBlank { "直连" },
                             onClick = { showProxyDialog = true }
                         )
                         ArrowPreference(
-                            title = "运行环境与账号",
+                            title = "环境与账号",
                             summary = buildString {
-                                append("agyd ")
-                                append(state.daemonVersion?.takeIf { it.isNotBlank() } ?: "—")
-                                append(" · agy ")
-                                append(state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测")
-                                append(" · 点击重新配置或登录")
+                                append("agyd v${BuildConfig.VERSION_NAME}")
+                                state.agyVersion?.takeIf { it.isNotBlank() }?.let { append(" · agy $it") }
                             },
                             onClick = { onIntent(AgydIntent.Navigate(AppDestination.ONBOARDING)) }
                         )
@@ -243,15 +239,15 @@ fun SettingsScreen(
                 AgydSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                     Column {
                         SwitchPreference(
-                            title = "协议抓包日志（acp_wire.log）",
-                            summary = "默认关闭；仅排查异常时临时开启（0600 写入 TMPDIR）",
+                            title = "调试日志",
+                            summary = "默认关闭，仅排查问题时开启",
                             checked = prefs.enableWireLog,
                             onCheckedChange = { onIntent(AgydIntent.SetWireLog(it)) }
                         )
                         ArrowPreference(
-                            title = "更新中心与更新通道",
+                            title = "检查更新",
                             summary = when {
-                                state.isCheckingUpdates -> "正在检查软件本体与官方 agy 更新…"
+                                state.isCheckingUpdates -> "正在检查更新…"
                                 state.appUpdateInfo?.hasUpdate == true || state.agyUpdateInfo?.hasUpdate == true -> {
                                     val parts = buildList {
                                         if (state.appUpdateInfo?.hasUpdate == true) {
@@ -261,26 +257,22 @@ fun SettingsScreen(
                                             add("agy ${state.agyUpdateInfo.latestVersion}")
                                         }
                                     }
-                                    "发现新版本：${parts.joinToString(" · ")}"
+                                    "有新版本：${parts.joinToString(" · ")}"
                                 }
-                                else -> {
-                                    val appCh = if (prefs.updateChannel == UpdateChannel.PRERELEASE) "CI" else "正式"
-                                    val agyCh = if (prefs.agyUpdateChannel == UpdateChannel.PRERELEASE) "Pre" else "正式"
-                                    "本体($appCh) v${BuildConfig.VERSION_NAME} · agy($agyCh) ${state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测"}"
-                                }
+                                else -> "v${BuildConfig.VERSION_NAME}"
                             },
                             onClick = {
                                 onIntent(AgydIntent.Navigate(AppDestination.UPDATES))
                             }
                         )
                         ArrowPreference(
-                            title = "导出脱敏诊断包",
-                            summary = "自动剔除图片、Token、授权码、API Key 与通知原文",
+                            title = "导出诊断信息",
+                            summary = "自动隐藏敏感信息，便于反馈问题",
                             onClick = { onIntent(AgydIntent.ExportDiagnostics) }
                         )
                         ArrowPreference(
                             title = "关于 agyd",
-                            summary = "v${BuildConfig.VERSION_NAME} · GPL-3.0-only · 非官方第三方客户端",
+                            summary = "v${BuildConfig.VERSION_NAME} · 非官方客户端",
                             onClick = { showAboutDialog = true }
                         )
                     }
@@ -324,7 +316,7 @@ fun SettingsScreen(
                     color = Color(0xFFEF4444)
                 )
                 Text(
-                    text = "开启「全 su 权限」后，Agent 执行的所有操作（包括 root_shell、系统文件修改、应用卸载及高危命令）都将自动放行，不再弹出审批确认。\n\n误操作可能导致数据丢失、应用损坏或系统无法启动。请仅在完全信任当前任务时开启。",
+                    text = "开启「全 su 权限」后，所有操作（包括高危系统命令、文件修改与应用管理）都将自动执行，不再弹窗确认。\n\n误操作可能导致数据丢失或系统异常，请谨慎开启。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MiuixTheme.colorScheme.onSurface

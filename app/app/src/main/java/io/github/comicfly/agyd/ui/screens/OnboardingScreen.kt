@@ -118,7 +118,7 @@ fun OnboardingScreen(
                     else -> NodeStatus.IDLE
                 },
                 rootMeta = when {
-                    rootReady -> if (state.rootCheck.supportsMountMaster) "UID 0 · su -mm" else "UID 0 · su"
+                    rootReady -> "已授权"
                     rootFailed -> "未授权"
                     else -> "待检测"
                 },
@@ -128,11 +128,10 @@ fun OnboardingScreen(
                     else -> NodeStatus.IDLE
                 },
                 daemonMeta = when {
-                    state.connectionState == DaemonConnectionState.CONNECTED ->
-                        "v${state.daemonVersion ?: BuildConfig.VERSION_NAME} · 在线"
-                    daemonReady -> state.deployResult?.sha256?.take(8) ?: "已释放"
-                    daemonFailed -> "释放异常"
-                    else -> "待释放"
+                    state.connectionState == DaemonConnectionState.CONNECTED -> "在线"
+                    daemonReady -> "已就绪"
+                    daemonFailed -> "异常"
+                    else -> "待安装"
                 },
                 agyStatus = when {
                     state.isDownloadingAgy -> NodeStatus.ACTIVE
@@ -141,10 +140,10 @@ fun OnboardingScreen(
                     else -> NodeStatus.IDLE
                 },
                 agyMeta = when {
-                    state.isDownloadingAgy -> downloadPct?.let { "下载 $it%" } ?: "拉取中"
+                    state.isDownloadingAgy -> downloadPct?.let { "下载 $it%" } ?: "下载中"
                     agyReady -> "v${state.agyProbe.version ?: state.agyVersion ?: "1.5+"}"
                     agyFailed -> "未安装"
-                    else -> "≥ 1.5.25"
+                    else -> "未安装"
                 },
                 readyCount = readySteps
             )
@@ -162,11 +161,11 @@ fun OnboardingScreen(
                             rootFailed -> TaskItemStatus.FAILED
                             else -> TaskItemStatus.PENDING
                         },
-                        title = "Root 权限与挂载命名空间",
+                        title = "Root 权限",
                         detail = when {
-                            state.rootCheck == null -> "需要 KernelSU / Magisk / APatch 授予超级用户权限"
-                            rootReady -> "已获取 Root（su -mm：${if (state.rootCheck.supportsMountMaster) "支持" else "回退模式"}）"
-                            else -> "未获取 Root：${state.rootCheck.detail}"
+                            state.rootCheck == null -> "请先授予 Root 权限"
+                            rootReady -> "已授权"
+                            else -> state.rootCheck.detail
                         },
                         detailColor = when {
                             rootReady -> AgydColors.StatusConnected
@@ -186,19 +185,18 @@ fun OnboardingScreen(
                             daemonFailed -> TaskItemStatus.FAILED
                             else -> TaskItemStatus.PENDING
                         },
-                        title = "本机守护进程 agyd",
+                        title = "本地服务",
                         detail = when {
-                            state.connectionState == DaemonConnectionState.CONNECTED ->
-                                "守护进程已连接（127.0.0.1 WS · 协议 v1）"
+                            state.connectionState == DaemonConnectionState.CONNECTED -> "运行中"
                             state.deployResult != null -> state.deployResult.message
-                            else -> "校验 SHA-256 后原子释放至 /data/adb 与 MCP 桥接目录"
+                            else -> "准备本地运行服务"
                         },
                         detailColor = when {
                             daemonReady -> AgydColors.StatusConnected
                             daemonFailed -> AgydColors.RiskCritical
                             else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
                         },
-                        actionLabel = if (daemonReady) "校验" else "释放",
+                        actionLabel = if (daemonReady) "检查" else "安装",
                         onAction = { onIntent(AgydIntent.DeployDaemon) }
                     )
 
@@ -233,14 +231,14 @@ fun OnboardingScreen(
                                 verticalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Text(
-                                    text = "官方 agy CLI（≥ 1.5.25）",
+                                    text = "官方 agy",
                                     fontSize = 14.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MiuixTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = state.agyProbe?.detail
-                                        ?: "从官方 Releases 拉取未修改 arm64 musl 二进制并强校验 SHA-256，安装至独立目录，不依赖 Termux",
+                                        ?: "自动下载并安装官方最新版 agy",
                                     fontSize = 12.5.sp,
                                     lineHeight = 18.sp,
                                     color = if (agyReady) {
@@ -301,7 +299,7 @@ fun OnboardingScreen(
                         ) {
                             if (agyReady) {
                                 AgydSecondaryButton(
-                                    text = if (state.isDownloadingAgy) "正在更新…" else "拉取最新版",
+                                    text = if (state.isDownloadingAgy) "更新中…" else "更新最新版",
                                     onClick = { onIntent(AgydIntent.DownloadLatestOfficialAgy) },
                                     enabled = !state.isDownloadingAgy,
                                     height = 38.dp,
@@ -312,7 +310,7 @@ fun OnboardingScreen(
                                     text = if (state.isDownloadingAgy) {
                                         stringResource(R.string.onboarding_btn_downloading_agy)
                                     } else {
-                                        "一键拉取官方最新版"
+                                        "下载安装"
                                     },
                                     onClick = { onIntent(AgydIntent.DownloadLatestOfficialAgy) },
                                     enabled = !state.isDownloadingAgy,
@@ -340,7 +338,7 @@ fun OnboardingScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "账号 OAuth 登录、GEMINI_API_KEY 与额度明细可在进入对话后的左侧栏随时管理。",
+                    text = "账号登录、API Key 与额度查看可在左侧栏随时管理。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -561,13 +559,13 @@ private fun OnboardingIdentityHeader(
         }
 
         Text(
-            text = "手机本机脱机托管未修改的官方 agy CLI",
+            text = "在手机本地运行官方 Antigravity",
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
             color = MiuixTheme.colorScheme.onSurface
         )
         Text(
-            text = "非官方第三方客户端，与 Google LLC 或 Antigravity 官方无关联；脱离电脑本机常驻守护，模型推理仍直连官方云端。",
+            text = "非官方第三方客户端，仅限已 Root 设备，与 Google 及 Antigravity 官方无关联。",
             fontSize = 12.5.sp,
             lineHeight = 18.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -646,16 +644,17 @@ private fun RuntimeTopologyCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "双层提权隔离链路",
+                    text = "环境状态",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = onSurface
                 )
                 Text(
-                    text = "SO_PEERCRED · 127.0.0.1 WS",
-                    fontSize = 10.5.sp,
+                    text = "$readyCount/3 就绪",
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = muted
+                    fontWeight = FontWeight.Medium,
+                    color = if (readyCount == 3) AgydColors.StatusConnected else muted
                 )
             }
 
@@ -715,29 +714,6 @@ private fun RuntimeTopologyCard(
                             .background(segColor)
                     )
                 }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "守护进程以 UID 0 审计执行，agy 严格降权至 UID 2000",
-                    fontSize = 11.5.sp,
-                    color = muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "$readyCount/3 就绪",
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                    color = if (readyCount == 3) AgydColors.StatusConnected else muted,
-                    modifier = Modifier.padding(start = 8.dp)
-                )
             }
         }
     }

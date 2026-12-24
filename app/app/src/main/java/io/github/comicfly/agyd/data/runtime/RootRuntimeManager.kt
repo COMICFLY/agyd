@@ -373,7 +373,7 @@ class RootRuntimeManager(
                 ok = false,
                 updated = false,
                 sha256 = null,
-                message = "当前 APK 未内置 assets/bin/agyd，请先构建并放入后再打包。"
+                message = "未找到内置运行组件，请重新安装应用"
             )
         }
 
@@ -390,7 +390,7 @@ class RootRuntimeManager(
                 ok = true,
                 updated = false,
                 sha256 = expectedSha,
-                message = "agyd 守护进程与 MCP 桥接二进制均已是最新（${expectedSha.take(12)}…）。"
+                message = "已是最新"
             )
         }
 
@@ -414,14 +414,14 @@ class RootRuntimeManager(
                     ok = true,
                     updated = true,
                     sha256 = expectedSha,
-                    message = "已同步更新 MCP 桥接二进制（${expectedSha.take(12)}…）。"
+                    message = "已更新"
                 )
             } else {
                 DaemonDeployResult(
                     ok = false,
                     updated = false,
                     sha256 = expectedSha,
-                    message = "同步 MCP 桥接二进制失败：${bridgeRes.err.joinToString("; ")}"
+                    message = "安装失败：${bridgeRes.err.joinToString("; ")}"
                 )
             }
         }
@@ -434,7 +434,7 @@ class RootRuntimeManager(
                     ok = false,
                     updated = false,
                     sha256 = expectedSha,
-                    message = "当前有活跃轮次（${hello.activeTurn.state}），为防会话库锁死，请先停止或等待完成后再升级 agyd。"
+                    message = "当前有任务正在执行，请等待完成或停止后再更新"
                 )
             }
             Shell.cmd(
@@ -466,7 +466,7 @@ class RootRuntimeManager(
                 ok = false,
                 updated = false,
                 sha256 = expectedSha,
-                message = "释放 agyd 失败：${cmdRes.err.joinToString("; ")}"
+                message = "安装服务失败：${cmdRes.err.joinToString("; ")}"
             )
         }
 
@@ -474,7 +474,7 @@ class RootRuntimeManager(
             ok = true,
             updated = true,
             sha256 = expectedSha,
-            message = "已安全释放 agyd（${expectedSha.take(12)}…）。"
+            message = "已就绪"
         )
     }
 
@@ -507,9 +507,9 @@ class RootRuntimeManager(
                 meetsMinVersion = meets,
                 termuxOwnerUid = null,
                 detail = if (meets) {
-                    "已就绪：官方 agy $version（$candidate）"
+                    "已安装 v$version"
                 } else {
-                    "检测到 agy ${version ?: "未知版本"}（需要 ≥ $MIN_AGY_VERSION），请点击一键下载最新版。"
+                    "当前版本过旧（${version ?: "未知"}），请更新至最新版"
                 }
             )
         }
@@ -519,7 +519,7 @@ class RootRuntimeManager(
             version = null,
             meetsMinVersion = false,
             termuxOwnerUid = null,
-            detail = "独立目录尚未安装官方 agy（$MANAGED_AGY_BIN_PATH），点击下方按钮即可一键拉取官方最新版。"
+            detail = "尚未安装官方 agy，请点击下方下载安装"
         )
     }
 
@@ -587,7 +587,7 @@ class RootRuntimeManager(
 
         // 1. Reuse complete verified local file (zero network!)
         if (finalFile.exists() && finalFile.length() > 0L) {
-            onProgress("检测到本地已缓存 $label，正在校验完整性…")
+            onProgress("正在准备安装包…")
             val actual = runCatching { sha256FileHex(finalFile) }.getOrNull()
             val expected = expectedSha256?.trim()?.takeIf { it.length == 64 }
             val valid = when {
@@ -597,7 +597,7 @@ class RootRuntimeManager(
                 else -> true
             }
             if (valid && actual != null) {
-                onProgress("已命中本地完整缓存（校验通过），无需重新下载")
+                onProgress("安装包已就绪")
                 return finalFile to actual
             }
             finalFile.delete()
@@ -616,9 +616,9 @@ class RootRuntimeManager(
                 .header("User-Agent", "agyd-android")
             if (resumeFrom > 0L) {
                 reqBuilder.header("Range", "bytes=$resumeFrom-")
-                onProgress("继续断点下载 $label（已缓存 %.1f MB）…".format(resumeFrom / (1024.0 * 1024.0)))
+                onProgress("继续下载（已下载 %.1f MB）…".format(resumeFrom / (1024.0 * 1024.0)))
             } else {
-                onProgress("正在下载 $label…")
+                onProgress("正在下载…")
             }
 
             client.newCall(reqBuilder.build()).execute().use { resp ->
@@ -654,9 +654,9 @@ class RootRuntimeManager(
                                 if (totalBytes > 0L) {
                                     val totMb = totalBytes / (1024.0 * 1024.0)
                                     val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    onProgress("正在下载 $label：%.1f / %.1f MB（%d%%）".format(dlMb, totMb, pct))
+                                    onProgress("正在下载：%.1f / %.1f MB（%d%%）".format(dlMb, totMb, pct))
                                 } else {
-                                    onProgress("正在下载 $label：已下载 %.1f MB".format(dlMb))
+                                    onProgress("正在下载：%.1f MB".format(dlMb))
                                 }
                             }
                         }
@@ -681,12 +681,12 @@ class RootRuntimeManager(
             }
         }
 
-        onProgress("正在校验 $label SHA-256…")
+        onProgress("正在验证文件完整性…")
         val actualSha = sha256FileHex(partFile)
         val expected = expectedSha256?.trim()?.takeIf { it.length == 64 }
         if (expected != null && !actualSha.equals(expected, ignoreCase = true)) {
             partFile.delete()
-            error("SHA-256 校验失败！预期=${expected.take(16)}… 实际=${actualSha.take(16)}…")
+            error("文件校验未通过，请重试下载")
         }
 
         if (finalFile.exists()) finalFile.delete()
@@ -735,7 +735,7 @@ class RootRuntimeManager(
             ) {
                 knownUpdate
             } else {
-                onProgress("正在查询官方 google-antigravity/antigravity-cli 最新版本…")
+                onProgress("正在获取最新版本…")
                 checkOfficialAgyUpdate(currentVersion = null, channel = channel, proxyUrl = proxyUrl)
             }
 
@@ -744,19 +744,19 @@ class RootRuntimeManager(
             }
             val tagName = resolvedUpdate.latestVersion
                 ?.takeIf { it.isNotBlank() }
-                ?: error("官方 Release 缺少版本号 tag_name")
+                ?: error("未获取到版本号")
             if (!isVersionAtLeast(tagName)) {
-                error("官方最新版本 $tagName 低于最低要求 $MIN_AGY_VERSION")
+                error("最新版本 $tagName 低于最低支持版本 $MIN_AGY_VERSION")
             }
             val assetName = resolvedUpdate.assetName
                 ?.takeIf { it.isNotBlank() }
-                ?: error("未在官方 Release $tagName 中找到 Linux arm64 安装包")
+                ?: error("未找到适配当前设备的安装包")
             val downloadUrl = resolvedUpdate.downloadUrl
                 ?.takeIf { it.startsWith("https://github.com/google-antigravity/antigravity-cli/releases/") }
-                ?: error("拒绝非官方下载源：${resolvedUpdate.downloadUrl}")
+                ?: error("下载地址不受信任")
             val expectedSha = resolvedUpdate.expectedSha256
                 ?.trim()?.takeIf { it.length == 64 }
-                ?: error("官方 Release $tagName 未提供有效 SHA-256 校验值")
+                ?: error("该版本缺少完整性校验信息")
 
             val client = buildClientWithOptionalProxy(proxyUrl)
             val archiveFile = agyArchiveCacheFile(tagName, assetName)
@@ -773,12 +773,12 @@ class RootRuntimeManager(
                 finalFile = archiveFile,
                 expectedSha256 = expectedSha,
                 expectedSizeBytes = resolvedUpdate.assetSizeBytes,
-                label = "官方 agy $tagName",
+                label = "agy $tagName",
                 forceRedownload = forceRedownload,
                 onProgress = onProgress
             )
 
-            onProgress("SHA-256 校验通过，正在解压安装到独立目录…")
+            onProgress("正在安装…")
             val extractDir = "/data/local/tmp/agyd/.extract_agy"
             val stageArchive = "/data/local/tmp/agyd/.agy_stage.tar.gz"
             val installRes = Shell.cmd(
@@ -801,7 +801,7 @@ class RootRuntimeManager(
             ).exec()
 
             if (!installRes.isSuccess) {
-                error("解压安装 agy 失败（本地安装包已保留，重试免重新下载）：${installRes.err.joinToString("; ")}")
+                error("安装失败：${installRes.err.joinToString("; ")}")
             }
 
             // Sanity-check installed binary version under unprivileged shell UID 2000
@@ -847,9 +847,9 @@ class RootRuntimeManager(
                         hasUpdate = false,
                         releaseUrl = AGYD_RELEASES_WEB_URL,
                         error = if (channel == UpdateChannel.STABLE) {
-                            "暂无正式版 Release，可切换「测试版 (CI)」渠道检查"
+                            "暂无正式版本，可切换到测试版查看"
                         } else {
-                            "仓库尚未发布任何 Release"
+                            "暂无可用版本"
                         }
                     )
                 }
@@ -874,7 +874,7 @@ class RootRuntimeManager(
                             latestVersion = null,
                             hasUpdate = false,
                             releaseUrl = AGYD_RELEASES_WEB_URL,
-                            error = "仓库尚未发布任何 Release"
+                            error = "暂无可用版本"
                         )
                     }
                 }
@@ -975,7 +975,7 @@ class RootRuntimeManager(
                         latestVersion = null,
                         hasUpdate = false,
                         releaseUrl = OFFICIAL_AGY_RELEASES_WEB_URL,
-                        error = "查询官方 Releases 失败：HTTP ${resp.code}"
+                        error = "查询失败：HTTP ${resp.code}"
                     )
                 }
                 val bodyStr = resp.body.string()
@@ -990,7 +990,7 @@ class RootRuntimeManager(
                                 latestVersion = null,
                                 hasUpdate = false,
                                 releaseUrl = OFFICIAL_AGY_RELEASES_WEB_URL,
-                                error = "官方仓库暂无可用 Release"
+                                error = "暂无可用版本"
                             )
                     }
                 }
@@ -1076,7 +1076,7 @@ class RootRuntimeManager(
         runCatching {
             val url = update.apkDownloadUrl
                 ?.takeIf { it.startsWith("https://github.com/COMICFLY/agyd/releases/") }
-                ?: error("当前 Release 未提供可下载的 arm64 APK，请前往 Release 页面查看")
+                ?: error("该版本暂未提供安装包，请查看版本详情")
             val outFile = appApkCacheFile(update.apkAssetName, update.latestVersion)
             updatesCacheDir().listFiles()?.forEach { old ->
                 if (!old.name.startsWith("agy-") && old.name != outFile.name && old.name != "${outFile.name}.part") {
@@ -1091,13 +1091,11 @@ class RootRuntimeManager(
                 finalFile = outFile,
                 expectedSha256 = update.expectedSha256,
                 expectedSizeBytes = update.apkSizeBytes,
-                label = update.apkAssetName ?: "agyd APK",
+                label = "安装包",
                 forceRedownload = forceRedownload,
                 onProgress = onProgress
             )
-            onProgress(
-                if (update.expectedSha256 != null) "校验通过，正在调起系统安装器…" else "安装包就绪，正在调起系统安装器…"
-            )
+            onProgress("准备安装…")
             verifiedApk
         }
     }
@@ -1168,7 +1166,7 @@ class RootRuntimeManager(
             }
             val result = Shell.cmd(commandLine).exec()
             if (!result.isSuccess) {
-                error("启动 agyd serve 失败：${result.err.joinToString("; ")}")
+                error("启动服务失败：${result.err.joinToString("; ")}")
             }
         }
     }
@@ -1194,7 +1192,7 @@ class RootRuntimeManager(
         if (!existsCheck.isSuccess) {
             return@withContext LoginStartResult(
                 authUrl = null,
-                rawOutput = "尚未安装官方 agy（$agyPath），请先在步骤 2 点击「一键下载官方最新版 agy」。"
+                rawOutput = "尚未安装 agy，请先下载安装。"
             )
         }
 
@@ -1244,7 +1242,7 @@ class RootRuntimeManager(
             cleanupLoginSession()
             return@withContext LoginStartResult(
                 authUrl = null,
-                rawOutput = "拉起 agy acp --login 失败：${err.message}"
+                rawOutput = "打开登录失败：${err.message}"
             )
         }
 
@@ -1293,11 +1291,11 @@ class RootRuntimeManager(
      */
     suspend fun submitInteractiveLoginCode(codeOrUrl: String): Result<String> = withContext(Dispatchers.IO) {
         val proc = activeLoginProcess
-            ?: return@withContext Result.failure(IllegalStateException("没有正在等待授权码的 agy 登录进程，请先点击「拉起官方 agy acp --login」。"))
+            ?: return@withContext Result.failure(IllegalStateException("请先点击「使用 Google 账号登录」。"))
 
         if (!proc.isAlive) {
             cleanupLoginSession()
-            return@withContext Result.failure(IllegalStateException("agy 登录进程已退出，请重新拉起登录。"))
+            return@withContext Result.failure(IllegalStateException("登录会话已超时，请重新点击登录。"))
         }
 
         val reader = activeLoginReader ?: proc.inputStream.bufferedReader()
@@ -1311,9 +1309,9 @@ class RootRuntimeManager(
             val exitCode = proc.waitFor()
             cleanupLoginSession()
             if (exitCode == 0) {
-                output.ifBlank { "官方 agy 账号登录成功！" }
+                output.ifBlank { "登录成功" }
             } else {
-                error("agy 登录返回退出码 $exitCode：${output.take(360)}")
+                error("登录失败：${output.take(360)}")
             }
         }.onFailure {
             cleanupLoginSession()
@@ -1399,9 +1397,9 @@ class RootRuntimeManager(
             appOomScore = appOom,
             daemonOomScore = daemonOom,
             detail = if (ok) {
-                "Root 后台保活已生效（Doze 白名单 + AppOps + App oom=${appOom} / 守护 oom=${daemonOom ?: "-900"}）"
+                "后台保活已开启"
             } else {
-                "Root 保活部分执行完成（App oom=${appOom ?: "未知"}，守护 oom=${daemonOom ?: "未运行"}）"
+                "后台保活部分生效"
             }
         )
     }
@@ -1683,7 +1681,7 @@ class RootRuntimeManager(
             return@withContext Result.failure(IllegalArgumentException("工作目录必须是绝对路径（以 / 开头）"))
         }
         if (normPath == normTmp || normPath.startsWith("$normTmp/") || normTmp.startsWith("$normPath/")) {
-            return@withContext Result.failure(IllegalArgumentException("工作目录不能与 TMPDIR（$normTmp）重合或互相嵌套"))
+            return@withContext Result.failure(IllegalArgumentException("工作目录不能与临时目录（$normTmp）重合"))
         }
         val qp = shellQuote(normPath)
         val isShared = normPath.startsWith("/sdcard") ||

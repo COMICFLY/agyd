@@ -2735,7 +2735,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isDownloadingAgy = true,
-                        agyDownloadProgress = "正在连接官方 Releases…"
+                        agyDownloadProgress = "正在获取最新版本…"
                     )
                 }
                 val prefs = _state.value.preferences
@@ -2756,8 +2756,8 @@ class AgydViewModel(
                         it.copy(
                             isDownloadingAgy = false,
                             agyVersion = installed.version,
-                            agyDownloadProgress = "已安装官方最新版 agy ${installed.version}（SHA-256 校验通过：${installed.sha256.take(12)}…）",
-                            bannerMessage = "官方 agy ${installed.version} 安装完成"
+                            agyDownloadProgress = "安装完成（v${installed.version}）",
+                            bannerMessage = "agy v${installed.version} 安装完成"
                         )
                     }
                     dispatch(AgydIntent.ProbeAgy)
@@ -2765,23 +2765,23 @@ class AgydViewModel(
                     _state.update {
                         it.copy(
                             isDownloadingAgy = false,
-                            agyDownloadProgress = err.message ?: "下载官方 agy 失败",
-                            bannerMessage = err.message ?: "下载官方 agy 失败"
+                            agyDownloadProgress = err.message ?: "下载失败",
+                            bannerMessage = err.message ?: "下载失败"
                         )
                     }
                 }
             }
 
             AgydIntent.StartOfficialLogin -> scope.launch {
-                _state.update { it.copy(loginStatusText = "正在拉起官方 agy acp --login 并等待授权链接…") }
+                _state.update { it.copy(loginStatusText = "正在打开登录页面…") }
                 val res = runtimeManager.startInteractiveLogin(_state.value.preferences)
                 _state.update {
                     it.copy(
                         loginAuthUrl = res.authUrl,
                         loginStatusText = if (res.authUrl != null) {
-                            "已获取官方授权链接并拉起浏览器；完成登录后请将回调链接或授权码粘贴到下方提交。"
+                            "请在浏览器中完成登录，再将回调链接或授权码粘贴到下方提交。"
                         } else {
-                            "未能获取登录链接：${res.rawOutput.ifBlank { "无输出" }.take(240)}"
+                            "未能获取登录链接：${res.rawOutput.ifBlank { "请检查网络或代理设置" }.take(240)}"
                         }
                     )
                 }
@@ -2789,12 +2789,12 @@ class AgydViewModel(
             }
 
             is AgydIntent.SubmitManualAuthCode -> scope.launch {
-                _state.update { it.copy(loginStatusText = "正在提交授权码给官方 agy 完成认证…") }
+                _state.update { it.copy(loginStatusText = "正在验证登录…") }
                 val res = runtimeManager.submitInteractiveLoginCode(intent.code)
                 res.onSuccess { msg ->
-                    _state.update { it.copy(loginStatusText = "认证完成：$msg") }
+                    _state.update { it.copy(loginStatusText = "登录成功：$msg") }
                 }.onFailure { err ->
-                    _state.update { it.copy(loginStatusText = err.message ?: "提交授权码失败") }
+                    _state.update { it.copy(loginStatusText = err.message ?: "登录失败") }
                 }
             }
 
@@ -2803,9 +2803,9 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         loginStatusText = if (intent.enabled) {
-                            "已切换到 GEMINI_API_KEY 模式。"
+                            "已切换到 API Key 模式"
                         } else {
-                            "已切换到官方 OAuth 账号模式。"
+                            "已切换到 Google 账号模式"
                         }
                     )
                 }
@@ -2817,9 +2817,9 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         loginStatusText = if (cleared) {
-                            "已清除 GEMINI_API_KEY。"
+                            "已清除 API Key"
                         } else {
-                            "已保存 GEMINI_API_KEY（重启守护进程后生效）。"
+                            "API Key 已保存，重启服务后生效"
                         }
                     )
                 }
@@ -3042,7 +3042,7 @@ class AgydViewModel(
             AgydIntent.SyncBuiltinAgydMcp -> {
                 val req = wsClient.requestMcpConfigApply()
                 if (req == null) {
-                    _state.update { it.copy(extensionActionMessage = "请先连接 agyd 守护进程后再同步内置 MCP") }
+                    _state.update { it.copy(extensionActionMessage = "请先连接本地服务后再同步工具") }
                 } else {
                     scope.launch {
                         kotlinx.coroutines.delay(500L)
@@ -3111,7 +3111,7 @@ class AgydViewModel(
             AgydIntent.ExportDiagnostics -> {
                 val req = wsClient.requestExportDiagnostics()
                 if (req == null) {
-                    _state.update { it.copy(bannerMessage = "Connect to agyd serve first to export redacted diagnostics.") }
+                    _state.update { it.copy(bannerMessage = "请先连接本地服务后再导出诊断信息") }
                 }
             }
 
@@ -3196,7 +3196,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         appUpdateInfo = it.appUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L),
-                        appUpdateProgress = "已清理本地 APK 缓存",
+                        appUpdateProgress = "已清除安装包",
                         updateError = null
                     )
                 }
@@ -3207,7 +3207,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         agyUpdateInfo = it.agyUpdateInfo?.copy(cachedFilePath = null, partialBytes = 0L),
-                        agyUpdateProgress = "已清理本地 agy 安装包缓存",
+                        agyUpdateProgress = "已清除安装包",
                         updateError = null
                     )
                 }
@@ -3221,7 +3221,7 @@ class AgydViewModel(
                 if (existingCached != null && File(existingCached).exists() && File(existingCached).length() > 0L) {
                     _state.update {
                         it.copy(
-                            appUpdateProgress = "已命中本地完整缓存，正在调起系统安装器…",
+                            appUpdateProgress = "正在打开安装…",
                             updateError = null
                         )
                     }
@@ -3235,7 +3235,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isDownloadingAppUpdate = true,
-                        appUpdateProgress = "准备下载安装包…",
+                        appUpdateProgress = "准备下载…",
                         updateError = null
                     )
                 }
@@ -3255,7 +3255,7 @@ class AgydViewModel(
                                 cachedFilePath = file.absolutePath,
                                 partialBytes = 0L
                             ),
-                            appUpdateProgress = "安装包已就绪（本地已缓存），请在系统弹窗中确认安装"
+                            appUpdateProgress = "下载完成，请确认安装"
                         )
                     }
                     _effects.tryEmit(AgydEffect.InstallApkFile(file.absolutePath))
@@ -3264,7 +3264,7 @@ class AgydViewModel(
                         it.copy(
                             isDownloadingAppUpdate = false,
                             appUpdateProgress = null,
-                            updateError = err.message ?: "APK 下载失败"
+                            updateError = err.message ?: "下载失败"
                         )
                     }
                 }
@@ -3275,7 +3275,7 @@ class AgydViewModel(
                 if (cur.isUpdatingAgy || cur.isDownloadingAgy) return@launch
                 if (cur.activeTurn.isActive) {
                     _state.update {
-                        it.copy(updateError = "当前存在活跃对话轮次，请等待完成或先停止后再更新 agy")
+                        it.copy(updateError = "当前有任务正在执行，请等待完成或停止后再更新")
                     }
                     return@launch
                 }
@@ -3283,7 +3283,7 @@ class AgydViewModel(
                 _state.update {
                     it.copy(
                         isUpdatingAgy = true,
-                        agyUpdateProgress = if (wasConnected) "正在安全暂停守护进程…" else "正在准备官方 agy 安装包…",
+                        agyUpdateProgress = "准备更新…",
                         updateError = null
                     )
                 }
@@ -3313,7 +3313,7 @@ class AgydViewModel(
                                 version = installed.version,
                                 meetsMinVersion = RootRuntimeManager.isVersionAtLeast(installed.version),
                                 termuxOwnerUid = null,
-                                detail = "官方 agy ${installed.version} 已更新（SHA-256 校验通过）"
+                                detail = "已安装 v${installed.version}"
                             ),
                             agyUpdateInfo = st.agyUpdateInfo?.copy(
                                 currentVersion = installed.version,
@@ -3322,7 +3322,7 @@ class AgydViewModel(
                                     installed.version
                                 )
                             ),
-                            agyUpdateProgress = "已更新至官方 agy ${installed.version}"
+                            agyUpdateProgress = "已更新至 v${installed.version}"
                         )
                     }
                     if (wasConnected) {
@@ -3337,7 +3337,7 @@ class AgydViewModel(
                         it.copy(
                             isUpdatingAgy = false,
                             agyUpdateProgress = null,
-                            updateError = err.message ?: "更新官方 agy 失败"
+                            updateError = err.message ?: "更新失败"
                         )
                     }
                     if (wasConnected) {
@@ -3423,7 +3423,7 @@ class AgydViewModel(
                     accountQuotaLoading = false,
                     accountQuotaError = null,
                     accountQuota = AccountQuotaState(
-                        description = "当前为 GEMINI_API_KEY 认证模式，无官方订阅额度池。",
+                        description = "当前使用自定义 API Key，无订阅额度。",
                         groups = emptyList(),
                         updatedAtMs = System.currentTimeMillis(),
                         supported = false,
@@ -3508,9 +3508,9 @@ class AgydViewModel(
                     if (s.connectionState == DaemonConnectionState.CONNECTED) s
                     else s.copy(
                         bannerMessage = if (reasonSuffix != null) {
-                            "连接断开：$reasonSuffix（正在第 $attempt/${delaysMs.size} 次自动重连…）"
+                            "连接已断开（正在重连 $attempt/${delaysMs.size}）"
                         } else {
-                            "守护连接已断开（正在第 $attempt/${delaysMs.size} 次自动重连…）"
+                            "连接已断开（正在重连 $attempt/${delaysMs.size}）"
                         }
                     )
                 }

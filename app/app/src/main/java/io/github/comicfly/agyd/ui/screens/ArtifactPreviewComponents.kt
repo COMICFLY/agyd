@@ -2107,7 +2107,7 @@ private fun MiniWebBrowserCore(
                         color = onSurface
                     )
                     Text(
-                        text = "支持预览本机开发服务（localhost / 127.0.0.1）或任意网页，可一键切换手机/桌面视图、查看 JS 控制台报错、全屏浏览或外链打开。",
+                        text = "支持预览网页与本地页面，可切换移动/桌面视图或全屏查看。",
                         fontSize = 11.5.sp,
                         lineHeight = 16.5.sp,
                         color = muted

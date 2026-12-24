@@ -932,14 +932,25 @@ fun ChatScreen(
                 onRefreshMentions = { onIntent(AgydIntent.RefreshMentionFiles) }
             )
 
-            if (state.pendingAttachments.isNotEmpty() || state.isStagingAttachment) {
+            val activePendingAttachments = if (isRemote) {
+                state.remotePendingAttachments
+            } else {
+                state.pendingAttachments
+            }
+            val isStagingAnyAttachment = if (isRemote) {
+                state.isStagingRemoteAttachment
+            } else {
+                state.isStagingAttachment
+            }
+
+            if (activePendingAttachments.isNotEmpty() || isStagingAnyAttachment) {
                 LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (state.isStagingAttachment) {
+                    if (isStagingAnyAttachment) {
                         item(key = "staging-indicator") {
                             AgydForegroundGlassCapsule(
                                 shape = RoundedCornerShape(14.dp),
@@ -954,7 +965,7 @@ fun ChatScreen(
                             }
                         }
                     }
-                    items(items = state.pendingAttachments, key = { it.id }) { att ->
+                    items(items = activePendingAttachments, key = { it.id }) { att ->
                         AgydForegroundGlassCapsule(
                             shape = RoundedCornerShape(14.dp),
                             compact = true
@@ -1000,7 +1011,7 @@ fun ChatScreen(
 
             BottomGlassInputCapsule(
                 draft = state.inputDraft,
-                hasAttachments = if (isRemote) false else state.pendingAttachments.isNotEmpty(),
+                hasAttachments = activePendingAttachments.isNotEmpty(),
                 isTurnActive = isCurrentSessionTurnActive,
                 modelIdOrName = activeSessionConfig.currentModelValue
                     ?: activeSessionConfig.currentModelName
@@ -1013,11 +1024,7 @@ fun ChatScreen(
                 fillRatio = fillRatio,
                 onDraftChange = { onIntent(AgydIntent.UpdateInputDraft(it)) },
                 onAttachClick = {
-                    if (isRemote) {
-                        onIntent(AgydIntent.SetDrawerOpen(true))
-                    } else {
-                        filePicker.launch(arrayOf("*/*"))
-                    }
+                    filePicker.launch(arrayOf("*/*"))
                 },
                 onModelClick = {
                     showModelDialog = !showModelDialog
@@ -1187,7 +1194,7 @@ fun ChatScreen(
             error = if (isRemote) state.remoteAccountQuotaError else state.accountQuotaError,
             onRefresh = {
                 onIntent(
-                    if (isRemote) AgydIntent.RefreshRemoteUsage else AgydIntent.ForceRefreshAccountUsage
+                    if (isRemote) AgydIntent.ForceRefreshRemoteUsage else AgydIntent.ForceRefreshAccountUsage
                 )
             },
             onDismiss = { showAccountUsageDialog = false }

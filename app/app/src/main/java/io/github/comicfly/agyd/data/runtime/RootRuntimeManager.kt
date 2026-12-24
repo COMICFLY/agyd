@@ -1,6 +1,8 @@
 package io.github.comicfly.agyd.data.runtime
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.topjohnwu.superuser.Shell
@@ -9,6 +11,7 @@ import io.github.comicfly.agyd.data.prefs.UpdateChannel
 import io.github.comicfly.agyd.data.prefs.UserPreferences
 import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.EXPECTED_DAEMON_PROTOCOL_VERSION
+import io.github.comicfly.agyd.data.remote.RemoteMediaAttachment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -20,6 +23,7 @@ import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.InetAddress
@@ -77,7 +81,8 @@ data class StagedAttachment(
     val displayName: String,
     val sizeBytes: Long,
     val mimeType: String,
-    val stagedPath: String
+    val stagedPath: String,
+    val thumbnailPath: String? = null
 )
 
 data class KeepAliveApplyResult(
@@ -1627,6 +1632,247 @@ class RootRuntimeManager(
                 )
             }
         }
+
+    private fun resolveAttachmentMimeType(displayName: String, contentResolverType: String?): String {
+        val raw = contentResolverType?.trim()?.lowercase()?.takeIf {
+            it.isNotBlank() && it != "application/octet-stream" && it != "*/*"
+        }
+        if (raw != null) return raw
+        return when (displayName.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "svg" -> "image/svg+xml"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "pdf" -> "application/pdf"
+            "md", "markdown" -> "text/markdown"
+            "csv" -> "text/csv"
+            "json", "jsonl" -> "application/json"
+            "xml" -> "application/xml"
+            "html", "htm" -> "text/html"
+            "css" -> "text/css"
+            "txt", "log", "kt", "kts", "java", "py", "rs", "go", "js", "ts", "tsx", "jsx",
+            "c", "cc", "cpp", "h", "hpp", "sh", "yaml", "yml", "toml", "ini", "cfg", "sql",
+            "gradle", "properties", "env", "diff", "patch" -> "text/plain"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "zip" -> "application/zip"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a" -> "audio/mp4"
+            "ogg" -> "audio/ogg"
+            "mp4" -> "video/mp4"
+            "webm" -> "video/webm"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun compressBitmapToLimit(
+        bitmap: Bitmap,
+        maxEdge: Int,
+        maxBytes: Int,
+        format: Bitmap.CompressFormat
+    ): ByteArray {
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
+        val longest = maxOf(w, h)
+        val scaled = if (longest > maxEdge) {
+            val ratio = maxEdge.toFloat() / longest.toFloat()
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (w * ratio).toInt().coerceAtLeast(1),
+                (h * ratio).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            bitmap
+        }
+        try {
+            if (format == Bitmap.CompressFormat.PNG) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val bytes = out.toByteArray()
+                if (bytes.size <= maxBytes) return bytes
+            }
+            var quality = 88
+            var best = ByteArray(0)
+            while (quality >= 42) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                best = out.toByteArray()
+                if (best.size <= maxBytes) return best
+                quality -= 12
+            }
+            return best
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
+    }
+
+    /**
+     * Stages a user-picked file in app cache for remote upload (no Root required).
+     * Automatically optimizes large photos / HEIC images to <= 2000px & <= 3.75 MB plus a
+     * <= 320px thumbnail matching official Antigravity media upload constraints.
+     */
+    suspend fun stageRemoteAttachmentUri(uri: Uri): Result<StagedAttachment> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cr = context.contentResolver
+            var displayName = "attachment"
+            var queriedSize = -1L
+            cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    }
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        queriedSize = c.getLong(sizeIdx)
+                    }
+                }
+            }
+
+            var mimeType = resolveAttachmentMimeType(displayName, cr.getType(uri))
+            val isRasterImage = mimeType.startsWith("image/") &&
+                mimeType != "image/svg+xml" &&
+                mimeType != "image/gif"
+            val maxRawBytes = if (isRasterImage) 25L * 1024L * 1024L else 15L * 1024L * 1024L
+            if (queriedSize > maxRawBytes) {
+                val mb = maxRawBytes / (1024L * 1024L)
+                error("文件超过远程上传 ${mb}MB 限制：$displayName")
+            }
+
+            val safeName = displayName
+                .replace(Regex("""[^A-Za-z0-9._\-\u4e00-\u9fff]"""), "_")
+                .take(80)
+                .ifBlank { "file" }
+            val cacheDir = File(context.cacheDir, "remote_attachments").apply { mkdirs() }
+            val ts = System.currentTimeMillis()
+            val stagedFile = File(cacheDir, "${ts}_$safeName")
+
+            var written = 0L
+            val input = cr.openInputStream(uri) ?: error("无法读取所选文件：$displayName")
+            input.use { src ->
+                FileOutputStream(stagedFile).use { dst ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        written += n
+                        if (written > maxRawBytes) {
+                            stagedFile.delete()
+                            val mb = maxRawBytes / (1024L * 1024L)
+                            error("文件超过远程上传 ${mb}MB 限制：$displayName")
+                        }
+                        dst.write(buf, 0, n)
+                    }
+                }
+            }
+
+            var finalName = displayName
+            var finalSize = written
+            var thumbPath: String? = null
+
+            if (isRasterImage) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(stagedFile.absolutePath, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    val maxSrc = maxOf(bounds.outWidth, bounds.outHeight)
+                    var sample = 1
+                    while (maxSrc / sample > 4000) sample *= 2
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = BitmapFactory.decodeFile(stagedFile.absolutePath, decodeOpts)
+                    if (bmp != null) {
+                        try {
+                            val needsReencode = written > 3_932_160L ||
+                                maxSrc > 2000 ||
+                                mimeType == "image/heic" ||
+                                mimeType == "image/heif" ||
+                                mimeType == "image/bmp"
+                            if (needsReencode) {
+                                val fmt = if (mimeType == "image/png" && written <= 2_500_000L) {
+                                    Bitmap.CompressFormat.PNG
+                                } else {
+                                    Bitmap.CompressFormat.JPEG
+                                }
+                                val compressed = compressBitmapToLimit(bmp, maxEdge = 2000, maxBytes = 3_932_160, format = fmt)
+                                if (compressed.isNotEmpty()) {
+                                    stagedFile.writeBytes(compressed)
+                                    finalSize = compressed.size.toLong()
+                                    if (fmt == Bitmap.CompressFormat.JPEG) {
+                                        mimeType = "image/jpeg"
+                                        if (finalName.endsWith(".heic", true) ||
+                                            finalName.endsWith(".heif", true) ||
+                                            finalName.endsWith(".bmp", true)
+                                        ) {
+                                            finalName = finalName.substringBeforeLast('.') + ".jpg"
+                                        }
+                                    }
+                                }
+                            }
+                            val thumbBytes = compressBitmapToLimit(
+                                bmp,
+                                maxEdge = 320,
+                                maxBytes = 24_576,
+                                format = Bitmap.CompressFormat.JPEG
+                            )
+                            if (thumbBytes.isNotEmpty()) {
+                                val thumbFile = File(cacheDir, "${ts}_${safeName}.thumb.jpg")
+                                thumbFile.writeBytes(thumbBytes)
+                                thumbPath = thumbFile.absolutePath
+                            }
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
+                }
+            }
+
+            StagedAttachment(
+                id = "remote-att-$ts-${safeName.hashCode()}",
+                displayName = finalName,
+                sizeBytes = finalSize,
+                mimeType = mimeType,
+                stagedPath = stagedFile.absolutePath,
+                thumbnailPath = thumbPath
+            )
+        }
+    }
+
+    suspend fun readRemoteAttachmentMedia(att: StagedAttachment): Result<RemoteMediaAttachment> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val file = File(att.stagedPath)
+                if (!file.exists() || !file.isFile) {
+                    error("附件已失效，请重新选择：${att.displayName}")
+                }
+                val bytes = file.readBytes()
+                val thumbBytes = att.thumbnailPath
+                    ?.let { File(it) }
+                    ?.takeIf { it.exists() && it.isFile }
+                    ?.let { runCatching { it.readBytes() }.getOrNull() }
+                RemoteMediaAttachment(
+                    displayName = att.displayName,
+                    mimeType = att.mimeType,
+                    bytes = bytes,
+                    thumbnailBytes = thumbBytes
+                )
+            }
+        }
+
+    fun deleteStagedRemoteAttachmentFiles(att: StagedAttachment) {
+        runCatching {
+            val f = File(att.stagedPath)
+            if (f.parentFile?.name == "remote_attachments") {
+                f.delete()
+            }
+            att.thumbnailPath?.let { File(it).delete() }
+        }
+    }
 
     suspend fun listWorkspaceArtifacts(
         workDir: String,

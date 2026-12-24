@@ -40,6 +40,7 @@ import io.github.comicfly.agyd.ui.screens.highlightCodeLines
 import io.github.comicfly.agyd.ui.screens.summarizeSystemNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1182,5 +1183,87 @@ class AgydReducerTest {
         val thirdParty = groups[1]
         assertEquals("Claude & GPT 模型", thirdParty.name)
         assertEquals(1, thirdParty.buckets.size)
+    }
+
+    @Test
+    fun retrieveUserQuotaSummaryResponseWrapperAndRemoteMediaJsonParseCorrectly() {
+        val respJsonStr = """
+            {
+              "response": {
+                "groups": [
+                  {
+                    "displayName": "Gemini models",
+                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Helium",
+                    "buckets": [
+                      {
+                        "bucketId": "gemini_5h",
+                        "displayName": "5-hour limit",
+                        "window": "5h",
+                        "remainingFraction": 0.72,
+                        "resetTime": "2026-12-25T03:00:00Z"
+                      },
+                      {
+                        "bucketId": "gemini_weekly",
+                        "displayName": "Weekly limit",
+                        "window": "weekly",
+                        "remainingFraction": 0.55,
+                        "resetTime": "2026-12-30T10:00:00Z"
+                      }
+                    ]
+                  },
+                  {
+                    "displayName": "Claude & 3P models",
+                    "buckets": [
+                      {
+                        "bucketId": "claude_5h",
+                        "window": "5h",
+                        "remainingFraction": 0.0,
+                        "disabled": true,
+                        "resetTime": "1970-01-01T00:00:00Z"
+                      }
+                    ]
+                  }
+                ],
+                "description": "Official remote quota summary"
+              },
+              "overageInfo": { "enabled": false }
+            }
+        """.trimIndent()
+        val parsed = AntigravityRemoteClient.parseOfficialQuotaSummaryJsonString(respJsonStr)
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.groups.size)
+        val gemini = parsed.groups[0]
+        assertEquals("Gemini 模型", gemini.name)
+        assertEquals(2, gemini.buckets.size)
+        assertEquals("5h", gemini.buckets[0].window)
+        assertEquals(0.72, gemini.buckets[0].remainingFraction, 0.001)
+        assertEquals("weekly", gemini.buckets[1].window)
+        assertEquals(0.55, gemini.buckets[1].remainingFraction, 0.001)
+        val claude = parsed.groups[1]
+        assertEquals("Claude & GPT 模型", claude.name)
+        assertTrue(claude.buckets[0].disabled)
+        assertEquals(null, claude.buckets[0].resetTimeIso)
+
+        val wrappedStr = """{"summary": $respJsonStr}"""
+        val parsedWrapped = AntigravityRemoteClient.parseOfficialQuotaSummaryJsonString(wrappedStr)
+        assertNotNull(parsedWrapped)
+        assertEquals(2, parsedWrapped!!.groups.size)
+
+        val media = io.github.comicfly.agyd.data.remote.RemoteMediaAttachment(
+            displayName = "report.pdf",
+            mimeType = "application/pdf",
+            bytes = "PDFDATA".toByteArray(),
+            thumbnailBytes = null
+        )
+        val withUri = AntigravityRemoteClient.buildMediaPayloadMap(media, uploadedUri = "file:///tmp/report.pdf")
+        assertEquals("application/pdf", withUri["mimeType"])
+        assertEquals("report.pdf", withUri["description"])
+        assertEquals("report", withUri["displayName"])
+        assertEquals("file:///tmp/report.pdf", withUri["uri"])
+        assertFalse(withUri.containsKey("inlineData"))
+
+        val withInline = AntigravityRemoteClient.buildMediaPayloadMap(media, uploadedUri = null)
+        assertFalse(withInline.containsKey("uri"))
+        assertEquals("UERGREFUQQ==", withInline["inlineData"])
     }
 }

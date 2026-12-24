@@ -291,6 +291,8 @@ data class AgydUiState(
     val remoteAccountQuota: AccountQuotaState? = null,
     val remoteAccountQuotaLoading: Boolean = false,
     val remoteAccountQuotaError: String? = null,
+    val remotePendingAttachments: List<StagedAttachment> = emptyList(),
+    val isStagingRemoteAttachment: Boolean = false,
     val remoteWorkspaceArtifacts: List<WorkspaceArtifactItem> = emptyList(),
     val remoteIsLoadingArtifacts: Boolean = false,
     val remoteApprovalMode: RiskPolicyMode = RiskPolicyMode.AUTO_INTERACTIVE,
@@ -316,6 +318,7 @@ sealed interface AgydIntent {
     data object LoadOlderRemoteMessages : AgydIntent
     data class DeleteRemoteSession(val cascadeId: String) : AgydIntent
     data object RefreshRemoteUsage : AgydIntent
+    data object ForceRefreshRemoteUsage : AgydIntent
     data class SelectRemoteModel(val modelValue: String) : AgydIntent
     data class SelectRemoteThoughtLevel(val levelValue: String) : AgydIntent
     data class SetRemoteApprovalMode(val mode: RiskPolicyMode) : AgydIntent
@@ -2018,6 +2021,9 @@ class AgydViewModel(
                         remoteSessionConfig = SessionConfigState(),
                         remoteSelectedModelOverride = null,
                         remoteAccountQuota = null,
+                        remoteAccountQuotaError = null,
+                        remotePendingAttachments = emptyList(),
+                        isStagingRemoteAttachment = false,
                         remoteWorkspaceArtifacts = emptyList(),
                         remoteIsLoadingArtifacts = false,
                         remotePendingApprovals = emptyList(),
@@ -2070,13 +2076,10 @@ class AgydViewModel(
             }
             AgydIntent.LoadOlderRemoteMessages -> loadOlderRemoteSteps()
             AgydIntent.RefreshRemoteUsage -> {
-                val cur = _state.value
-                val uuid = cur.remoteSelectedInstanceUuid ?: return
-                loadRemoteModelCatalog(uuid)
-                val cid = cur.remoteSelectedCascadeId
-                if (!cid.isNullOrBlank()) {
-                    loadRemoteSessionUsage(uuid, cid, force = true)
-                }
+                refreshRemoteUsage(forceRefresh = false)
+            }
+            AgydIntent.ForceRefreshRemoteUsage -> {
+                refreshRemoteUsage(forceRefresh = true)
             }
             is AgydIntent.SelectRemoteModel -> {
                 val catalog = remoteModelCatalog
@@ -2190,6 +2193,9 @@ class AgydViewModel(
                             remoteSessionConfig = SessionConfigState(),
                             remoteSelectedModelOverride = null,
                             remoteAccountQuota = null,
+                            remoteAccountQuotaError = null,
+                            remotePendingAttachments = emptyList(),
+                            isStagingRemoteAttachment = false,
                             remoteWorkspaceArtifacts = emptyList(),
                             remoteIsLoadingArtifacts = false,
                             remoteError = null
@@ -2582,6 +2588,25 @@ class AgydViewModel(
 
             is AgydIntent.AttachFiles -> scope.launch {
                 if (intent.uris.isEmpty()) return@launch
+                if (_state.value.controlMode == ControlMode.REMOTE) {
+                    _state.update { it.copy(isStagingRemoteAttachment = true, remoteError = null, bannerMessage = null) }
+                    val added = mutableListOf<StagedAttachment>()
+                    val errors = mutableListOf<String>()
+                    for (uri in intent.uris) {
+                        val res = runtimeManager.stageRemoteAttachmentUri(uri)
+                        res.onSuccess { added.add(it) }
+                            .onFailure { errors.add(it.message ?: "读取文件失败") }
+                    }
+                    _state.update { cur ->
+                        cur.copy(
+                            isStagingRemoteAttachment = false,
+                            remotePendingAttachments = cur.remotePendingAttachments + added,
+                            remoteError = errors.firstOrNull() ?: cur.remoteError,
+                            bannerMessage = errors.firstOrNull()
+                        )
+                    }
+                    return@launch
+                }
                 _state.update { it.copy(isStagingAttachment = true, bannerMessage = null) }
                 val workDir = _state.value.preferences.workDir
                 val added = mutableListOf<StagedAttachment>()
@@ -2601,7 +2626,13 @@ class AgydViewModel(
             }
 
             is AgydIntent.RemoveAttachment -> _state.update { cur ->
-                cur.copy(pendingAttachments = cur.pendingAttachments.filterNot { it.id == intent.id })
+                cur.remotePendingAttachments
+                    .filter { it.id == intent.id }
+                    .forEach { runtimeManager.deleteStagedRemoteAttachmentFiles(it) }
+                cur.copy(
+                    pendingAttachments = cur.pendingAttachments.filterNot { it.id == intent.id },
+                    remotePendingAttachments = cur.remotePendingAttachments.filterNot { it.id == intent.id }
+                )
             }
 
             AgydIntent.SendPrompt -> {
@@ -3642,17 +3673,57 @@ class AgydViewModel(
         }
     }
 
-    private fun loadRemoteModelCatalog(instanceUuid: String) {
+    private fun refreshRemoteUsage(forceRefresh: Boolean) {
+        val cur = _state.value
+        val uuid = cur.remoteSelectedInstanceUuid
+        if (uuid.isNullOrBlank()) {
+            if (cur.remoteHasCredentials) {
+                _state.update { it.copy(remoteAccountQuotaLoading = true, remoteAccountQuotaError = null) }
+                refreshRemoteInstances()
+            } else {
+                _state.update {
+                    it.copy(
+                        remoteAccountQuotaLoading = false,
+                        remoteAccountQuotaError = "请先在侧栏登录并选择在线远程主机"
+                    )
+                }
+            }
+            return
+        }
+        loadRemoteModelCatalog(uuid, forceRefresh = forceRefresh)
+        val cid = cur.remoteSelectedCascadeId
+        if (!cid.isNullOrBlank()) {
+            loadRemoteSessionUsage(uuid, cid, force = true)
+        }
+    }
+
+    private fun loadRemoteModelCatalog(instanceUuid: String, forceRefresh: Boolean = false) {
         remoteModelJob?.cancel()
         remoteModelJob = scope.launch {
             _state.update { it.copy(remoteAccountQuotaLoading = true, remoteAccountQuotaError = null) }
             val catalogDeferred = async { AntigravityRemoteClient.getModelCatalog(instanceUuid) }
-            val quotaDeferred = async { AntigravityRemoteClient.getRemoteAccountQuota(instanceUuid) }
+            val quotaDeferred = async {
+                AntigravityRemoteClient.getRemoteAccountQuota(
+                    instanceUuid = instanceUuid,
+                    forceRefresh = forceRefresh
+                )
+            }
             val catalogRes = catalogDeferred.await()
             val quotaRes = quotaDeferred.await()
             catalogRes
                 .onSuccess { catalog ->
-                    val bestQuota = quotaRes.getOrNull()?.takeIf { it.groups.isNotEmpty() } ?: catalog.quota
+                    val quotaValue = quotaRes.getOrNull()
+                    val bestQuota = when {
+                        quotaValue != null && (!quotaValue.supported || quotaValue.groups.isNotEmpty()) -> quotaValue
+                        catalog.quota != null && catalog.quota.groups.isNotEmpty() -> catalog.quota
+                        quotaValue != null -> quotaValue
+                        else -> catalog.quota
+                    }
+                    val quotaErr = if (bestQuota != null && (!bestQuota.supported || bestQuota.groups.isNotEmpty())) {
+                        null
+                    } else {
+                        quotaRes.exceptionOrNull()?.message
+                    }
                     _state.update { cur ->
                         if (cur.remoteSelectedInstanceUuid != instanceUuid) {
                             cur
@@ -3666,20 +3737,24 @@ class AgydViewModel(
                             )
                             cur.copy(
                                 remoteSessionConfig = resolvedCfg,
-                                remoteAccountQuota = bestQuota,
+                                remoteAccountQuota = bestQuota ?: cur.remoteAccountQuota,
                                 remoteAccountQuotaLoading = false,
-                                remoteAccountQuotaError = null
+                                remoteAccountQuotaError = quotaErr
                             )
                         }
                     }
                 }
                 .onFailure { err ->
-                    val fallbackQuota = quotaRes.getOrNull()?.takeIf { it.groups.isNotEmpty() }
+                    val fallbackQuota = quotaRes.getOrNull()?.takeIf { !it.supported || it.groups.isNotEmpty() }
                     _state.update {
                         it.copy(
                             remoteAccountQuota = fallbackQuota ?: it.remoteAccountQuota,
                             remoteAccountQuotaLoading = false,
-                            remoteAccountQuotaError = if (fallbackQuota != null) null else err.message
+                            remoteAccountQuotaError = if (fallbackQuota != null) {
+                                null
+                            } else {
+                                quotaRes.exceptionOrNull()?.message ?: err.message ?: "查询远程账号额度失败"
+                            }
                         )
                     }
                 }
@@ -4188,7 +4263,8 @@ class AgydViewModel(
     private fun sendRemotePrompt() {
         val cur = _state.value
         val text = cur.inputDraft.trim()
-        if (text.isEmpty()) return
+        val attachments = cur.remotePendingAttachments
+        if (text.isEmpty() && attachments.isEmpty()) return
         val uuid = cur.remoteSelectedInstanceUuid
         if (uuid.isNullOrBlank()) {
             _state.update { it.copy(remoteError = "请先在侧栏登录并选择在线远程主机") }
@@ -4200,25 +4276,50 @@ class AgydViewModel(
         if (existingCid == null) {
             clearRemoteStepWindowCache()
         }
+        val displayBubbleText = if (attachments.isEmpty()) {
+            text
+        } else {
+            val header = attachments.joinToString("  ") { "📎 ${it.displayName}" }
+            if (text.isBlank()) header else "$header\n\n$text"
+        }
         _state.update {
             it.copy(
                 inputDraft = "",
+                remotePendingAttachments = emptyList(),
                 remoteIsSending = true,
                 remotePollingParked = false,
                 remoteActiveTurnStartedAtMs = sendStartedAt,
                 remoteError = null,
                 remoteTimeline = it.remoteTimeline + ChatTimelineItem.UserParagraph(
                     id = "remote-opt-${UUID.randomUUID()}",
-                    text = text
+                    text = displayBubbleText
                 )
             )
         }
         scope.launch {
+            val mediaList = mutableListOf<io.github.comicfly.agyd.data.remote.RemoteMediaAttachment>()
+            for (att in attachments) {
+                val readRes = runtimeManager.readRemoteAttachmentMedia(att)
+                if (readRes.isFailure) {
+                    _state.update {
+                        it.copy(
+                            remoteIsSending = false,
+                            remoteActiveTurnStartedAtMs = null,
+                            remotePendingAttachments = attachments + it.remotePendingAttachments,
+                            remoteError = readRes.exceptionOrNull()?.message ?: "读取上传文件失败"
+                        )
+                    }
+                    return@launch
+                }
+                mediaList += readRes.getOrThrow()
+            }
+
             val cid = existingCid ?: AntigravityRemoteClient.startSession(uuid).getOrElse { err ->
                 _state.update {
                     it.copy(
                         remoteIsSending = false,
                         remoteActiveTurnStartedAtMs = null,
+                        remotePendingAttachments = attachments + it.remotePendingAttachments,
                         remoteError = err.message ?: "创建远程会话失败"
                     )
                 }
@@ -4235,9 +4336,11 @@ class AgydViewModel(
                 cascadeId = cid,
                 text = text,
                 requestedModel = resolvedRemoteModel,
-                approvalMode = cur.remoteApprovalMode
+                approvalMode = cur.remoteApprovalMode,
+                mediaList = mediaList
             )
                 .onSuccess {
+                    attachments.forEach { runtimeManager.deleteStagedRemoteAttachmentFiles(it) }
                     _state.update { it.copy(remoteIsSending = false) }
                     loadRemoteSteps(uuid, cid, showSpinner = false)
                     loadRemoteSessionUsage(uuid, cid, force = false)
@@ -4249,6 +4352,7 @@ class AgydViewModel(
                         it.copy(
                             remoteIsSending = false,
                             remoteActiveTurnStartedAtMs = null,
+                            remotePendingAttachments = attachments + it.remotePendingAttachments,
                             remoteError = err.message ?: "发送远程消息失败"
                         )
                     }

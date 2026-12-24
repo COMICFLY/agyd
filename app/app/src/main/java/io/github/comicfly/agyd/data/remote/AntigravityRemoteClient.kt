@@ -4,6 +4,7 @@ import android.util.Base64
 import android.util.Log
 import android.webkit.CookieManager
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
+import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
 import io.github.comicfly.agyd.data.protocol.AccountQuotaGroup
 import io.github.comicfly.agyd.data.protocol.AccountQuotaState
@@ -18,6 +19,14 @@ import io.github.comicfly.agyd.data.protocol.TurnUsage
 import io.github.comicfly.agyd.data.runtime.WorkspaceArtifactItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -204,6 +213,13 @@ data class RemoteModelCatalog(
 data class RemoteArtifactsSnapshot(
     val items: List<WorkspaceArtifactItem>,
     val inlineContents: Map<String, String>
+)
+
+data class RemoteMediaAttachment(
+    val displayName: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+    val thumbnailBytes: ByteArray? = null
 )
 
 /**
@@ -1800,11 +1816,23 @@ object AntigravityRemoteClient {
             }
     }
 
-    private fun parseValidResetIso(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.length < 4) return null
-        val year = trimmed.substring(0, 4).toIntOrNull() ?: return null
-        return trimmed.takeIf { year >= 2000 }
+    private fun parseValidResetIso(raw: Any?): String? {
+        if (raw == null || raw === JSONObject.NULL) return null
+        return when (raw) {
+            is String -> {
+                val trimmed = raw.trim()
+                if (trimmed.length < 4) return null
+                val year = trimmed.substring(0, 4).toIntOrNull() ?: return null
+                trimmed.takeIf { year >= 2000 }
+            }
+            is JSONObject -> {
+                val sec = raw.optLongOrNull("seconds") ?: return null
+                if (sec < 946_684_800L) return null // < 2000-01-01T00:00:00Z
+                val nanos = raw.optLongOrNull("nanos") ?: 0L
+                runCatching { java.time.Instant.ofEpochSecond(sec, nanos).toString() }.getOrNull()
+            }
+            else -> null
+        }
     }
 
     private fun parseQuotaBucketsArray(arr: JSONArray?): List<AccountQuotaBucket> {
@@ -1812,12 +1840,12 @@ object AntigravityRemoteClient {
         val out = mutableListOf<AccountQuotaBucket>()
         for (i in 0 until arr.length()) {
             val b = arr.optJSONObject(i) ?: continue
-            val bId = b.optString("id").ifBlank { b.optString("bucketId") }
+            val bId = b.optString("bucketId").ifBlank { b.optString("id") }
             val rawWin = b.optString("window")
                 .ifBlank { b.optString("windowType") }
                 .ifBlank { b.optString("duration") }
             val resetIso = parseValidResetIso(
-                b.optString("resetTime").ifBlank { b.optString("reset_time") }
+                if (b.has("resetTime") && !b.isNull("resetTime")) b.opt("resetTime") else b.opt("reset_time")
             )
             val normWin = normalizeQuotaWindow(rawWin, bId, resetIso)
             val rem = when {
@@ -1826,7 +1854,7 @@ object AntigravityRemoteClient {
                 b.has("remainingPercentage") -> b.optDouble("remainingPercentage", 0.0) / 100.0
                 else -> 0.0
             }.takeIf { !it.isNaN() }?.coerceIn(0.0, 1.0) ?: 0.0
-            val bName = b.optString("name").ifBlank { b.optString("displayName") }
+            val bName = b.optString("displayName").ifBlank { b.optString("name") }
                 .ifBlank {
                     when (normWin) {
                         "5h" -> "5 小时额度"
@@ -1848,53 +1876,146 @@ object AntigravityRemoteClient {
         return out
     }
 
-    private fun parseOfficialQuotaSummaryGroups(root: JSONObject): List<AccountQuotaGroup> {
-        val candidates = listOfNotNull(
-            root.optJSONObject("quotaSummary"),
-            root.optJSONObject("userQuotaSummary"),
-            root.optJSONObject("userStatus")?.optJSONObject("quotaSummary"),
-            root.optJSONObject("userStatus")?.optJSONObject("userQuotaSummary"),
-            root.optJSONObject("userStatus"),
-            root
-        )
-        for (container in candidates) {
-            val arr = container.optJSONArray("groups")
-                ?: container.optJSONArray("quotaGroups")
-                ?: container.optJSONArray("modelQuotaGroups")
-                ?: continue
-            if (arr.length() == 0) continue
-            val groups = mutableListOf<AccountQuotaGroup>()
-            for (i in 0 until arr.length()) {
-                val g = arr.optJSONObject(i) ?: continue
-                val gNameRaw = g.optString("name").ifBlank { g.optString("displayName") }.trim()
-                if (gNameRaw.isBlank()) continue
-                val buckets = parseQuotaBucketsArray(g.optJSONArray("buckets") ?: g.optJSONArray("quotaBuckets"))
-                if (buckets.isEmpty()) continue
-                val gName = when {
-                    gNameRaw.contains("gemini", ignoreCase = true) -> "Gemini 模型"
-                    gNameRaw.contains("claude", ignoreCase = true) || gNameRaw.contains("3p", ignoreCase = true) -> "Claude & GPT 模型"
-                    else -> gNameRaw
-                }
-                val modelNames = mutableListOf<String>()
-                val modelsArr = g.optJSONArray("models") ?: g.optJSONArray("modelLabels")
-                if (modelsArr != null) {
-                    for (mIdx in 0 until modelsArr.length()) {
-                        val s = modelsArr.optString(mIdx).trim()
-                        if (s.isNotBlank()) modelNames += s
+    private fun JsonObject.str(key: String): String =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+
+    private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+
+    private fun JsonObject.arr(key: String): JsonArray? = this[key] as? JsonArray
+
+    private fun parseValidResetIsoFromElement(el: JsonElement?): String? = when (el) {
+        is JsonPrimitive -> parseValidResetIso(el.contentOrNull)
+        is JsonObject -> {
+            val sec = (el["seconds"] as? JsonPrimitive)?.longOrNull ?: return null
+            if (sec < 946_684_800L) return null
+            val nanos = (el["nanos"] as? JsonPrimitive)?.longOrNull ?: 0L
+            runCatching { java.time.Instant.ofEpochSecond(sec, nanos).toString() }.getOrNull()
+        }
+        else -> null
+    }
+
+    private fun parseQuotaBucketsFromJsonArray(arr: JsonArray?): List<AccountQuotaBucket> {
+        if (arr == null || arr.isEmpty()) return emptyList()
+        val out = mutableListOf<AccountQuotaBucket>()
+        for (item in arr) {
+            val b = item as? JsonObject ?: continue
+            val bId = b.str("bucketId").ifBlank { b.str("id") }
+            val rawWin = b.str("window")
+                .ifBlank { b.str("windowType") }
+                .ifBlank { b.str("duration") }
+            val resetIso = parseValidResetIsoFromElement(b["resetTime"] ?: b["reset_time"])
+            val normWin = normalizeQuotaWindow(rawWin, bId, resetIso)
+            val rem = when {
+                b["remainingFraction"] is JsonPrimitive -> (b["remainingFraction"] as JsonPrimitive).doubleOrNull ?: 0.0
+                b["remaining_fraction"] is JsonPrimitive -> (b["remaining_fraction"] as JsonPrimitive).doubleOrNull ?: 0.0
+                b["remainingPercentage"] is JsonPrimitive -> ((b["remainingPercentage"] as JsonPrimitive).doubleOrNull ?: 0.0) / 100.0
+                else -> 0.0
+            }.takeIf { !it.isNaN() }?.coerceIn(0.0, 1.0) ?: 0.0
+            val bName = b.str("displayName").ifBlank { b.str("name") }
+                .ifBlank {
+                    when (normWin) {
+                        "5h" -> "5 小时额度"
+                        "weekly" -> "每周额度"
+                        else -> bId.ifBlank { "模型额度" }
                     }
                 }
-                val desc = g.optString("description").trim().takeIf { it.isNotBlank() }
-                    ?: if (modelNames.isNotEmpty()) "包含模型：${modelNames.joinToString("、")}" else null
-                groups += AccountQuotaGroup(
-                    name = gName,
-                    description = desc,
-                    buckets = buckets
-                )
-            }
-            if (groups.isNotEmpty()) return groups
+            val disabled = ((b["disabled"] as? JsonPrimitive)?.booleanOrNull == true) ||
+                ((b["suspended"] as? JsonPrimitive)?.booleanOrNull == true)
+            out += AccountQuotaBucket(
+                id = bId.ifBlank { normWin },
+                name = bName,
+                window = normWin,
+                remainingFraction = rem,
+                resetTimeIso = resetIso,
+                description = b.str("description").takeIf { it.isNotBlank() },
+                disabled = disabled
+            )
         }
-        return emptyList()
+        return out
     }
+
+    private fun extractQuotaContainers(root: JsonObject): List<JsonObject> = listOfNotNull(
+        root.obj("response"),
+        root.obj("summary")?.obj("response"),
+        root.obj("summary"),
+        root.obj("quotaSummary"),
+        root.obj("userQuotaSummary"),
+        root.obj("userStatus")?.obj("quotaSummary"),
+        root.obj("userStatus")?.obj("userQuotaSummary"),
+        root.obj("userStatus"),
+        root
+    )
+
+    internal fun parseOfficialQuotaSummaryJsonString(rawJson: String): AccountQuotaState? {
+        val root = runCatching { AgydJson.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+            ?: return null
+        val containers = extractQuotaContainers(root)
+        var parsedGroups: List<AccountQuotaGroup> = emptyList()
+        for (container in containers) {
+            val arr = container.arr("groups")
+                ?: container.arr("quotaGroups")
+                ?: container.arr("modelQuotaGroups")
+            if (arr != null && arr.isNotEmpty()) {
+                val groups = mutableListOf<AccountQuotaGroup>()
+                for (elem in arr) {
+                    val g = elem as? JsonObject ?: continue
+                    val gNameRaw = g.str("displayName").ifBlank { g.str("name") }
+                    val buckets = parseQuotaBucketsFromJsonArray(g.arr("buckets") ?: g.arr("quotaBuckets"))
+                    if (buckets.isEmpty()) continue
+                    val gName = when {
+                        gNameRaw.isBlank() -> "模型额度"
+                        gNameRaw.contains("gemini", ignoreCase = true) -> "Gemini 模型"
+                        gNameRaw.contains("claude", ignoreCase = true) ||
+                            gNameRaw.contains("3p", ignoreCase = true) ||
+                            gNameRaw.contains("gpt", ignoreCase = true) -> "Claude & GPT 模型"
+                        else -> gNameRaw
+                    }
+                    val modelNames = (g.arr("models") ?: g.arr("modelLabels"))
+                        ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }
+                        .orEmpty()
+                    val desc = g.str("description").takeIf { it.isNotBlank() }
+                        ?: if (modelNames.isNotEmpty()) "包含模型：${modelNames.joinToString("、")}" else null
+                    groups += AccountQuotaGroup(
+                        name = gName,
+                        description = desc,
+                        buckets = buckets
+                    )
+                }
+                if (groups.isNotEmpty()) {
+                    parsedGroups = groups
+                    break
+                }
+            }
+            val topBuckets = parseQuotaBucketsFromJsonArray(container.arr("buckets") ?: container.arr("quotaBuckets"))
+            if (topBuckets.isNotEmpty()) {
+                parsedGroups = topBuckets
+                    .groupBy { b -> inferQuotaPoolFamily("", b.name, b.id) }
+                    .entries
+                    .map { (fam, list) ->
+                        AccountQuotaGroup(
+                            name = fam.ifBlank { "模型额度" },
+                            description = container.str("description").takeIf { it.isNotBlank() },
+                            buckets = list
+                        )
+                    }
+                break
+            }
+        }
+        val desc = containers.firstNotNullOfOrNull { it.str("description").takeIf { s -> s.isNotBlank() } }
+        if (parsedGroups.isEmpty() && desc == null) return null
+        return AccountQuotaState(
+            description = desc ?: "远程账号额度",
+            groups = parsedGroups,
+            supported = true,
+            authMode = "remote"
+        )
+    }
+
+    internal fun parseOfficialQuotaSummaryGroups(root: JSONObject): List<AccountQuotaGroup> =
+        parseOfficialQuotaSummaryJsonString(root.toString())?.groups.orEmpty()
+
+    internal fun parseOfficialQuotaSummaryState(root: JSONObject): AccountQuotaState? =
+        parseOfficialQuotaSummaryJsonString(root.toString())
 
     private fun extractQuotaEntriesFromConfigs(configs: JSONArray, groupOrder: List<String>, labelToSortGroup: Map<String, String>): List<RawQuotaPoolEntry> {
         val rawQuotaEntries = mutableListOf<RawQuotaPoolEntry>()
@@ -2003,73 +2124,104 @@ object AntigravityRemoteClient {
 
     /**
      * Fetches official account quota pools from the remote host:
-     * 1. Tries `GetUserStatus` (official dual-window 5h + weekly quota summary when available);
-     * 2. Tries `RetrieveUserQuotaSummary` / `GetQuotaSummary` if weekly window is still missing;
-     * 3. Falls back to pool-consolidated `GetCascadeModelConfigData` (grouping shared models into
-     *    one pool bar per window instead of rendering a bar for every individual model).
+     * 1. Calls `RetrieveUserQuotaSummary` first (official `response.groups[]` with 5h + weekly windows);
+     * 2. Tries `GetUserQuotaSummary` (`summary.response.groups[]`) if needed;
+     * 3. Falls back to `GetUserStatus` (`userStatus.cascadeModelConfigData.clientModelConfigs`);
+     * 4. Finally falls back to pool-consolidated `GetCascadeModelConfigData`.
      */
     suspend fun getRemoteAccountQuota(
         instanceUuid: String,
-        fallbackCatalogQuota: AccountQuotaState? = null
+        fallbackCatalogQuota: AccountQuotaState? = null,
+        forceRefresh: Boolean = false
     ): Result<AccountQuotaState?> {
-        // 1. Try GetUserStatus
-        val userStatusJson = proxyJsonRpc(instanceUuid, "GetUserStatus", JSONObject()).getOrNull()
-        if (userStatusJson != null) {
-            val summaryGroups = parseOfficialQuotaSummaryGroups(userStatusJson)
-            if (summaryGroups.isNotEmpty()) {
-                val hasWeekly = summaryGroups.any { g -> g.buckets.any { it.window == "weekly" } }
-                if (hasWeekly) {
+        var lastError: Throwable? = null
+        var bestPartialState: AccountQuotaState? = null
+
+        // 1. Primary official RPC: RetrieveUserQuotaSummary -> { response: { groups: [...], buckets: [...] } }
+        val retrieveReq = JSONObject()
+            .put("request", JSONObject())
+            .put("forceRefresh", forceRefresh)
+        proxyJsonRpc(instanceUuid, "RetrieveUserQuotaSummary", retrieveReq)
+            .onSuccess { resp ->
+                val state = parseOfficialQuotaSummaryState(resp)
+                if (state != null) {
+                    if (state.groups.isNotEmpty()) {
+                        return Result.success(state)
+                    }
+                    bestPartialState = state
+                }
+            }
+            .onFailure { lastError = it }
+
+        // 2. Secondary official RPC: GetUserQuotaSummary -> { summary: { response: { groups: [...] } } }
+        proxyJsonRpc(instanceUuid, "GetUserQuotaSummary", JSONObject())
+            .onSuccess { resp ->
+                val state = parseOfficialQuotaSummaryState(resp)
+                if (state != null && state.groups.isNotEmpty()) {
+                    return Result.success(state)
+                }
+                if (bestPartialState == null && state != null) {
+                    bestPartialState = state
+                }
+            }
+            .onFailure { if (lastError == null) lastError = it }
+
+        // 3. Tertiary RPC: GetUserStatus (also detects local GEMINI_API_KEY mode on remote host)
+        proxyJsonRpc(instanceUuid, "GetUserStatus", JSONObject().put("forceRefresh", forceRefresh))
+            .onSuccess { userStatusJson ->
+                val userStatus = userStatusJson.optJSONObject("userStatus")
+                if (userStatus?.optBoolean("isUsingLocalGeminiApiKey", false) == true) {
                     return Result.success(
                         AccountQuotaState(
-                            description = "远程主机官方额度池",
-                            groups = summaryGroups,
-                            supported = true,
-                            authMode = "remote"
+                            description = "远程主机当前使用自定义 API Key，无订阅额度。",
+                            groups = emptyList(),
+                            supported = false,
+                            authMode = "gemini_api_key"
                         )
                     )
                 }
-            }
-            // Also check userStatus.cascadeModelConfigData.clientModelConfigs
-            val embeddedConfigs = userStatusJson.optJSONObject("userStatus")
-                ?.optJSONObject("cascadeModelConfigData")
-                ?.optJSONArray("clientModelConfigs")
-            if (embeddedConfigs != null && embeddedConfigs.length() > 0) {
-                val embeddedEntries = extractQuotaEntriesFromConfigs(embeddedConfigs, emptyList(), emptyMap())
-                val consolidated = consolidateModelQuotaPools(embeddedEntries)
-                if (consolidated.any { g -> g.buckets.any { it.window == "weekly" } }) {
-                    return Result.success(
-                        AccountQuotaState(
-                            description = "远程主机官方额度池",
-                            groups = consolidated,
-                            supported = true,
-                            authMode = "remote"
+                val summaryState = parseOfficialQuotaSummaryState(userStatusJson)
+                if (summaryState != null && summaryState.groups.isNotEmpty()) {
+                    return Result.success(summaryState)
+                }
+                val embeddedConfigs = userStatus
+                    ?.optJSONObject("cascadeModelConfigData")
+                    ?.optJSONArray("clientModelConfigs")
+                if (embeddedConfigs != null && embeddedConfigs.length() > 0) {
+                    val embeddedEntries = extractQuotaEntriesFromConfigs(embeddedConfigs, emptyList(), emptyMap())
+                    val consolidated = consolidateModelQuotaPools(embeddedEntries)
+                    if (consolidated.isNotEmpty()) {
+                        return Result.success(
+                            AccountQuotaState(
+                                description = "远程主机模型额度",
+                                groups = consolidated,
+                                supported = true,
+                                authMode = "remote"
+                            )
                         )
-                    )
+                    }
                 }
             }
-        }
+            .onFailure { if (lastError == null) lastError = it }
 
-        // 2. Try RetrieveUserQuotaSummary / GetQuotaSummary for full 5h + weekly breakdown
-        for (rpc in listOf("RetrieveUserQuotaSummary", "GetQuotaSummary")) {
-            val resp = proxyJsonRpc(instanceUuid, rpc, JSONObject()).getOrNull() ?: continue
-            val groups = parseOfficialQuotaSummaryGroups(resp)
-            if (groups.isNotEmpty()) {
-                return Result.success(
-                    AccountQuotaState(
-                        description = "远程主机官方额度池",
-                        groups = groups,
-                        supported = true,
-                        authMode = "remote"
-                    )
-                )
-            }
-        }
-
-        // 3. Use pool-consolidated GetCascadeModelConfigData
+        // 4. Fallback: pool-consolidated GetCascadeModelConfigData
         if (fallbackCatalogQuota != null && fallbackCatalogQuota.groups.isNotEmpty()) {
             return Result.success(fallbackCatalogQuota)
         }
-        return getModelCatalog(instanceUuid).map { it.quota }
+        val catalogRes = getModelCatalog(instanceUuid)
+        val catalogQuota = catalogRes.getOrNull()?.quota
+        if (catalogQuota != null && catalogQuota.groups.isNotEmpty()) {
+            return Result.success(catalogQuota)
+        }
+        if (bestPartialState != null) {
+            return Result.success(bestPartialState)
+        }
+        val err = lastError ?: catalogRes.exceptionOrNull()
+        return if (err != null) {
+            Result.failure(err)
+        } else {
+            Result.success(null)
+        }
     }
 
     suspend fun getModelCatalog(instanceUuid: String): Result<RemoteModelCatalog> {
@@ -2434,17 +2586,82 @@ object AntigravityRemoteClient {
         }
     }
 
+    internal fun buildMediaPayloadMap(
+        media: RemoteMediaAttachment,
+        uploadedUri: String? = null
+    ): Map<String, String> {
+        val baseDisplay = media.displayName
+            .substringBeforeLast('.')
+            .trim()
+            .ifBlank { media.displayName }
+        return linkedMapOf<String, String>().apply {
+            put("mimeType", media.mimeType.ifBlank { "application/octet-stream" })
+            put("description", media.displayName)
+            put("displayName", baseDisplay)
+            if (!uploadedUri.isNullOrBlank()) {
+                put("uri", uploadedUri)
+            } else {
+                put("inlineData", java.util.Base64.getEncoder().encodeToString(media.bytes))
+            }
+            if (media.thumbnailBytes != null && media.thumbnailBytes.isNotEmpty()) {
+                put("thumbnail", java.util.Base64.getEncoder().encodeToString(media.thumbnailBytes))
+            }
+        }
+    }
+
+    internal fun buildMediaJson(
+        media: RemoteMediaAttachment,
+        uploadedUri: String? = null
+    ): JSONObject {
+        return JSONObject().apply {
+            buildMediaPayloadMap(media, uploadedUri).forEach { (k, v) -> put(k, v) }
+        }
+    }
+
+    /**
+     * Saves an uploaded media file on the remote host via official `SaveMediaAsArtifact`
+     * so `SendUserCascadeMessage` can reference it cleanly by `uri` without duplicating payloads.
+     */
+    suspend fun saveMediaAsArtifact(
+        instanceUuid: String,
+        media: RemoteMediaAttachment
+    ): Result<String> {
+        val req = JSONObject().put("media", buildMediaJson(media, uploadedUri = null))
+        return proxyJsonRpc(instanceUuid, "SaveMediaAsArtifact", req).mapCatching { json ->
+            val uri = json.optString("uri").trim()
+            if (uri.isBlank()) error("远程主机未返回媒体 URI")
+            uri
+        }
+    }
+
     suspend fun sendMessage(
         instanceUuid: String,
         cascadeId: String,
         text: String,
         requestedModel: String? = null,
-        approvalMode: RiskPolicyMode? = null
+        approvalMode: RiskPolicyMode? = null,
+        mediaList: List<RemoteMediaAttachment> = emptyList()
     ): Result<String> {
-        val items = JSONArray().put(JSONObject().put("text", text))
+        val items = JSONArray()
+        val effectiveText = text.trim().ifBlank {
+            if (mediaList.isNotEmpty()) "请查看并分析上传的文件。" else ""
+        }
+        if (effectiveText.isNotBlank()) {
+            items.put(JSONObject().put("text", effectiveText))
+        }
         val req = JSONObject()
             .put("cascadeId", cascadeId)
             .put("items", items)
+
+        if (mediaList.isNotEmpty()) {
+            val mediaArr = JSONArray()
+            for (att in mediaList) {
+                val uploadedUri = saveMediaAsArtifact(instanceUuid, att).getOrNull()
+                mediaArr.put(buildMediaJson(att, uploadedUri = uploadedUri))
+            }
+            req.put("media", mediaArr)
+        }
+
         val plannerObj = JSONObject()
         if (!requestedModel.isNullOrBlank()) {
             plannerObj.put("requestedModel", JSONObject().put("model", requestedModel))
@@ -3150,7 +3367,40 @@ object AntigravityRemoteClient {
                     }
                 }
             }
-            val text = fromItems.ifBlank { direct }.trim()
+            val mediaLabels = mutableListOf<String>()
+            val mediaArr = userInput?.optJSONArray("media")
+            if (mediaArr != null) {
+                for (mIdx in 0 until mediaArr.length()) {
+                    val mObj = mediaArr.optJSONObject(mIdx) ?: continue
+                    val desc = mObj.optString("description").trim()
+                    val disp = mObj.optString("displayName").trim()
+                    val uriName = decodeFileUriToPath(mObj.optString("uri"))
+                        .replace('\\', '/')
+                        .substringAfterLast('/')
+                        .trim()
+                    val mime = mObj.optString("mimeType").trim()
+                    val label = desc.ifBlank { disp }.ifBlank { uriName }.ifBlank {
+                        if (mime.startsWith("image/")) "图片" else "附件"
+                    }
+                    mediaLabels += "📎 $label"
+                }
+            }
+            val imagesArr = userInput?.optJSONArray("images")
+            if (imagesArr != null && mediaLabels.isEmpty()) {
+                for (imgIdx in 0 until imagesArr.length()) {
+                    val imgObj = imagesArr.optJSONObject(imgIdx) ?: continue
+                    val caption = imgObj.optString("caption").trim()
+                        .ifBlank { imgObj.optString("mimeType").trim() }
+                        .ifBlank { "图片 ${imgIdx + 1}" }
+                    mediaLabels += "📎 $caption"
+                }
+            }
+            val bodyText = fromItems.ifBlank { direct }.trim()
+            val text = when {
+                mediaLabels.isEmpty() -> bodyText
+                bodyText.isBlank() -> mediaLabels.joinToString("  ")
+                else -> "${mediaLabels.joinToString("  ")}\n\n$bodyText"
+            }
             if (text.isBlank()) return null
             return RemoteMessageStep(
                 index = index,

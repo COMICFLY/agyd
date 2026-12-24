@@ -13,11 +13,16 @@ android {
     }
 
     defaultConfig {
+        val ciVersionName = System.getenv("AGYD_VERSION_NAME")
+            ?.trim()
+            ?.removePrefix("v")
+            ?.removePrefix("V")
+            ?.takeIf { it.isNotEmpty() }
         applicationId = "io.github.comicfly.agyd"
         minSdk = 31
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = ciVersionName ?: "0.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -51,7 +56,9 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            if (System.getenv("AGYD_VERSION_NAME").isNullOrBlank()) {
+                versionNameSuffix = "-debug"
+            }
         }
     }
 

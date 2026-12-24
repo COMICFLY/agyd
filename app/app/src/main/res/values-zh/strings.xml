@@ -57,9 +57,9 @@
     <string name="chat_approval_title">需要人工审批（%1$s）· %2$s</string>
     <string name="chat_approval_package">目标包名：%1$s</string>
     <string name="chat_approval_argv">执行参数：%1$s</string>
-    <string name="chat_drawer_title">会话列表（agy 原生）</string>
+    <string name="chat_drawer_title">会话列表</string>
     <string name="chat_drawer_new_session">+ 新建会话</string>
-    <string name="chat_drawer_empty">连接守护进程后将从 agy 原生 session/list 加载会话。</string>
+    <string name="chat_drawer_empty">连接守护进程后将自动加载会话列表。</string>
     <string name="chat_drawer_setup">运行时引导与认证</string>
     <string name="chat_workdir_title">切换会话工作目录</string>
     <string name="chat_workdir_desc">工作目录绝不可与 TMPDIR 重合或嵌套；支持手动填写 /sdcard/agyd-workspace 等目录。</string>

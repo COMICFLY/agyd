@@ -57,9 +57,9 @@
     <string name="chat_approval_title">Approval Required (%1$s) · %2$s</string>
     <string name="chat_approval_package">Package: %1$s</string>
     <string name="chat_approval_argv">Command: %1$s</string>
-    <string name="chat_drawer_title">Sessions (agy native)</string>
+    <string name="chat_drawer_title">Sessions</string>
     <string name="chat_drawer_new_session">+ New Session</string>
-    <string name="chat_drawer_empty">Sessions appear from agy session/list once connected.</string>
+    <string name="chat_drawer_empty">Sessions will load automatically once connected.</string>
     <string name="chat_drawer_setup">Runtime Setup &amp; Auth</string>
     <string name="chat_workdir_title">Session Working Directory</string>
     <string name="chat_workdir_desc">Must never overlap with TMPDIR. Shared storage like /sdcard/agyd-workspace is supported.</string>

@@ -1675,22 +1675,406 @@ object AntigravityRemoteClient {
         val combined = "$providerRaw $baseName $rawModelId".lowercase()
         return when {
             combined.contains("orchestrator") -> "Orchestrator"
-            combined.contains("google") || combined.contains("gemini") -> "Gemini"
+            combined.contains("google") ||
+                combined.contains("gemini") ||
+                combined.contains("helium") ||
+                combined.contains("neon") ||
+                combined.contains("carbon") ||
+                combined.contains("hydrogen") -> "Gemini"
             combined.contains("anthropic") || combined.contains("claude") -> "Claude"
             combined.contains("openai") || combined.contains("gpt") || combined.contains("o1") || combined.contains("o3") -> "OpenAI"
             else -> "其他模型"
         }
     }
 
+    internal data class RawQuotaPoolEntry(
+        val poolFamily: String,
+        val baseName: String,
+        val bucket: AccountQuotaBucket
+    )
+
+    internal fun normalizeQuotaWindow(rawWindow: String?, rawId: String?, resetTimeIso: String?): String {
+        val w = rawWindow.orEmpty().trim().lowercase()
+        val id = rawId.orEmpty().trim().lowercase()
+        return when {
+            w.contains("week") || w.contains("7d") || w == "weekly" || id.contains("week") || id.contains("7d") -> "weekly"
+            w.contains("5h") || w.contains("5_h") || w.contains("five") || w.contains("session") || w.contains("short") ||
+                id.contains("5h") || id.contains("five") -> "5h"
+            !resetTimeIso.isNullOrBlank() -> {
+                val hoursAhead = runCatching {
+                    val target = java.time.Instant.parse(resetTimeIso)
+                    if (target.atZone(java.time.ZoneOffset.UTC).year < 2000) null
+                    else java.time.Duration.between(java.time.Instant.now(), target).toMinutes() / 60.0
+                }.getOrNull()
+                when {
+                    hoursAhead != null && hoursAhead > 7.5 -> "weekly"
+                    hoursAhead != null && hoursAhead >= -0.5 -> "5h"
+                    else -> w.ifBlank { "5h" }
+                }
+            }
+            else -> w.ifBlank { "5h" }
+        }
+    }
+
+    private fun inferQuotaPoolFamily(group: String, baseName: String, modelId: String): String {
+        val combined = "$group $baseName $modelId".lowercase()
+        return when {
+            combined.contains("claude") ||
+                combined.contains("anthropic") ||
+                combined.contains("gpt") ||
+                combined.contains("openai") ||
+                combined.contains("3p") ||
+                combined.contains("third") -> "Claude & GPT 模型"
+            combined.contains("gemini") ||
+                combined.contains("google") ||
+                combined.contains("helium") ||
+                combined.contains("neon") ||
+                combined.contains("carbon") ||
+                combined.contains("hydrogen") ||
+                combined.contains("orchestrator") -> "Gemini 模型"
+            else -> group.ifBlank { "其他模型" }
+        }
+    }
+
+    /**
+     * Consolidates per-model `clientModelConfigs[].quotaInfo` entries into shared quota pool cards
+     * matching official Antigravity (`Gemini 模型` / `Claude & GPT 模型`), avoiding one progress bar
+     * per individual model when models share the same quota pool.
+     */
+    internal fun consolidateModelQuotaPools(entries: List<RawQuotaPoolEntry>): List<AccountQuotaGroup> {
+        if (entries.isEmpty()) return emptyList()
+        val familyOrder = listOf("Gemini 模型", "Claude & GPT 模型")
+        return entries
+            .groupBy { it.poolFamily }
+            .entries
+            .sortedBy { (fam, _) ->
+                val idx = familyOrder.indexOf(fam)
+                if (idx >= 0) idx else 100
+            }
+            .map { (fam, famEntries) ->
+                val allModels = famEntries.map { it.baseName }.filter { it.isNotBlank() }.distinct()
+                // Collapse models sharing the same (window, remainingFraction, resetTime) into ONE pool bar
+                val byPoolSignature = famEntries.groupBy { e ->
+                    val normWin = normalizeQuotaWindow(e.bucket.window, e.bucket.id, e.bucket.resetTimeIso)
+                    val pctBucket = kotlin.math.round(e.bucket.remainingFraction * 100.0).toInt()
+                    val resetMinute = e.bucket.resetTimeIso?.take(16).orEmpty()
+                    "$normWin|$pctBucket|$resetMinute|${e.bucket.disabled}"
+                }
+                val poolsPerWindow = byPoolSignature.keys.groupingBy { it.substringBefore('|') }.eachCount()
+                val buckets = byPoolSignature.entries.map { (sig, samePool) ->
+                    val normWin = sig.substringBefore('|')
+                    val first = samePool.first().bucket
+                    val poolModels = samePool.map { it.baseName }.distinct()
+                    val isSolePoolForWindow = (poolsPerWindow[normWin] ?: 0) <= 1
+                    val coversWholeFamily = isSolePoolForWindow || poolModels.size >= allModels.size
+                    val bucketName = when {
+                        coversWholeFamily && normWin == "5h" -> "5 小时额度"
+                        coversWholeFamily && normWin == "weekly" -> "每周额度"
+                        poolModels.size == 1 -> poolModels.first()
+                        else -> poolModels.take(3).joinToString(" / ") + if (poolModels.size > 3) " 等" else ""
+                    }
+                    first.copy(
+                        name = bucketName,
+                        window = if (coversWholeFamily) normWin else ""
+                    )
+                }.sortedWith(
+                    compareBy<AccountQuotaBucket>(
+                        {
+                            when (it.window.lowercase()) {
+                                "5h" -> 0
+                                "weekly" -> 1
+                                else -> 2
+                            }
+                        },
+                        { it.remainingFraction }
+                    )
+                )
+                val desc = if (allModels.isNotEmpty()) {
+                    "包含模型：${allModels.joinToString("、")}"
+                } else null
+                AccountQuotaGroup(
+                    name = fam,
+                    description = desc,
+                    buckets = buckets
+                )
+            }
+    }
+
+    private fun parseValidResetIso(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.length < 4) return null
+        val year = trimmed.substring(0, 4).toIntOrNull() ?: return null
+        return trimmed.takeIf { year >= 2000 }
+    }
+
+    private fun parseQuotaBucketsArray(arr: JSONArray?): List<AccountQuotaBucket> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = mutableListOf<AccountQuotaBucket>()
+        for (i in 0 until arr.length()) {
+            val b = arr.optJSONObject(i) ?: continue
+            val bId = b.optString("id").ifBlank { b.optString("bucketId") }
+            val rawWin = b.optString("window")
+                .ifBlank { b.optString("windowType") }
+                .ifBlank { b.optString("duration") }
+            val resetIso = parseValidResetIso(
+                b.optString("resetTime").ifBlank { b.optString("reset_time") }
+            )
+            val normWin = normalizeQuotaWindow(rawWin, bId, resetIso)
+            val rem = when {
+                b.has("remainingFraction") -> b.optDouble("remainingFraction", 0.0)
+                b.has("remaining_fraction") -> b.optDouble("remaining_fraction", 0.0)
+                b.has("remainingPercentage") -> b.optDouble("remainingPercentage", 0.0) / 100.0
+                else -> 0.0
+            }.takeIf { !it.isNaN() }?.coerceIn(0.0, 1.0) ?: 0.0
+            val bName = b.optString("name").ifBlank { b.optString("displayName") }
+                .ifBlank {
+                    when (normWin) {
+                        "5h" -> "5 小时额度"
+                        "weekly" -> "每周额度"
+                        else -> bId.ifBlank { "模型额度" }
+                    }
+                }
+            val disabled = b.optBoolean("disabled", false) || b.optBoolean("suspended", false)
+            out += AccountQuotaBucket(
+                id = bId.ifBlank { normWin },
+                name = bName,
+                window = normWin,
+                remainingFraction = rem,
+                resetTimeIso = resetIso,
+                description = b.optString("description").takeIf { it.isNotBlank() },
+                disabled = disabled
+            )
+        }
+        return out
+    }
+
+    private fun parseOfficialQuotaSummaryGroups(root: JSONObject): List<AccountQuotaGroup> {
+        val candidates = listOfNotNull(
+            root.optJSONObject("quotaSummary"),
+            root.optJSONObject("userQuotaSummary"),
+            root.optJSONObject("userStatus")?.optJSONObject("quotaSummary"),
+            root.optJSONObject("userStatus")?.optJSONObject("userQuotaSummary"),
+            root.optJSONObject("userStatus"),
+            root
+        )
+        for (container in candidates) {
+            val arr = container.optJSONArray("groups")
+                ?: container.optJSONArray("quotaGroups")
+                ?: container.optJSONArray("modelQuotaGroups")
+                ?: continue
+            if (arr.length() == 0) continue
+            val groups = mutableListOf<AccountQuotaGroup>()
+            for (i in 0 until arr.length()) {
+                val g = arr.optJSONObject(i) ?: continue
+                val gNameRaw = g.optString("name").ifBlank { g.optString("displayName") }.trim()
+                if (gNameRaw.isBlank()) continue
+                val buckets = parseQuotaBucketsArray(g.optJSONArray("buckets") ?: g.optJSONArray("quotaBuckets"))
+                if (buckets.isEmpty()) continue
+                val gName = when {
+                    gNameRaw.contains("gemini", ignoreCase = true) -> "Gemini 模型"
+                    gNameRaw.contains("claude", ignoreCase = true) || gNameRaw.contains("3p", ignoreCase = true) -> "Claude & GPT 模型"
+                    else -> gNameRaw
+                }
+                val modelNames = mutableListOf<String>()
+                val modelsArr = g.optJSONArray("models") ?: g.optJSONArray("modelLabels")
+                if (modelsArr != null) {
+                    for (mIdx in 0 until modelsArr.length()) {
+                        val s = modelsArr.optString(mIdx).trim()
+                        if (s.isNotBlank()) modelNames += s
+                    }
+                }
+                val desc = g.optString("description").trim().takeIf { it.isNotBlank() }
+                    ?: if (modelNames.isNotEmpty()) "包含模型：${modelNames.joinToString("、")}" else null
+                groups += AccountQuotaGroup(
+                    name = gName,
+                    description = desc,
+                    buckets = buckets
+                )
+            }
+            if (groups.isNotEmpty()) return groups
+        }
+        return emptyList()
+    }
+
+    private fun extractQuotaEntriesFromConfigs(configs: JSONArray, groupOrder: List<String>, labelToSortGroup: Map<String, String>): List<RawQuotaPoolEntry> {
+        val rawQuotaEntries = mutableListOf<RawQuotaPoolEntry>()
+        for (i in 0 until configs.length()) {
+            val item = configs.optJSONObject(i) ?: continue
+            val disabled = item.optBoolean("disabled", false)
+            val label = item.optString("label").trim()
+            val moa = item.optJSONObject("modelOrAlias")
+            val modelId = moa?.optString("model").orEmpty()
+                .ifBlank { moa?.optString("alias").orEmpty() }
+                .ifBlank { item.optString("modelId").orEmpty() }
+            if (modelId.isBlank() || label.isBlank()) continue
+
+            val m = EFFORT_SUFFIX_REGEX.matchEntire(label)
+            val base = m?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: label
+            val providerRaw = item.optString("provider").orEmpty()
+            val isOrch = base.contains("orchestrator", ignoreCase = true) ||
+                modelId.contains("orchestrator", ignoreCase = true)
+            val group = if (isOrch) {
+                "Orchestrator"
+            } else {
+                (if (groupOrder.size >= 2) labelToSortGroup[label] else null)
+                    ?: inferModelGroup(providerRaw, base, modelId)
+            }
+            val poolFamily = inferQuotaPoolFamily(group, base, modelId)
+
+            val q = item.optJSONObject("quotaInfo")
+            if (q != null) {
+                // 1) Multi-window buckets inside quotaInfo if present (e.g. 5h + weekly)
+                val nestedBuckets = parseQuotaBucketsArray(
+                    q.optJSONArray("buckets")
+                        ?: q.optJSONArray("quotaBuckets")
+                        ?: q.optJSONArray("windows")
+                )
+                if (nestedBuckets.isNotEmpty()) {
+                    nestedBuckets.forEach { nb ->
+                        rawQuotaEntries += RawQuotaPoolEntry(
+                            poolFamily = poolFamily,
+                            baseName = base,
+                            bucket = nb.copy(disabled = nb.disabled || disabled)
+                        )
+                    }
+                } else if (q.has("remainingFraction") || q.has("resetTime")) {
+                    val rem = if (q.has("remainingFraction")) q.optDouble("remainingFraction", 0.0) else 0.0
+                    if (!rem.isNaN()) {
+                        val validReset = parseValidResetIso(q.optString("resetTime"))
+                        val normWin = normalizeQuotaWindow(
+                            q.optString("window").ifBlank { item.optString("tagTitle") },
+                            modelId,
+                            validReset
+                        )
+                        rawQuotaEntries += RawQuotaPoolEntry(
+                            poolFamily = poolFamily,
+                            baseName = base,
+                            bucket = AccountQuotaBucket(
+                                id = modelId,
+                                name = base,
+                                window = normWin,
+                                remainingFraction = rem.coerceIn(0.0, 1.0),
+                                resetTimeIso = validReset,
+                                description = item.optString("description").takeIf { it.isNotBlank() },
+                                disabled = disabled
+                            )
+                        )
+                    }
+                    // Optional nested weeklyQuotaInfo / weeklyRemainingFraction
+                    val wq = q.optJSONObject("weeklyQuotaInfo") ?: q.optJSONObject("weeklyQuota")
+                    if (wq != null && (wq.has("remainingFraction") || wq.has("resetTime"))) {
+                        val wRem = if (wq.has("remainingFraction")) wq.optDouble("remainingFraction", 0.0) else 0.0
+                        if (!wRem.isNaN()) {
+                            rawQuotaEntries += RawQuotaPoolEntry(
+                                poolFamily = poolFamily,
+                                baseName = base,
+                                bucket = AccountQuotaBucket(
+                                    id = "$modelId-weekly",
+                                    name = "每周额度",
+                                    window = "weekly",
+                                    remainingFraction = wRem.coerceIn(0.0, 1.0),
+                                    resetTimeIso = parseValidResetIso(wq.optString("resetTime")),
+                                    disabled = disabled
+                                )
+                            )
+                        }
+                    } else if (q.has("weeklyRemainingFraction")) {
+                        val wRem = q.optDouble("weeklyRemainingFraction", 0.0)
+                        if (!wRem.isNaN()) {
+                            rawQuotaEntries += RawQuotaPoolEntry(
+                                poolFamily = poolFamily,
+                                baseName = base,
+                                bucket = AccountQuotaBucket(
+                                    id = "$modelId-weekly",
+                                    name = "每周额度",
+                                    window = "weekly",
+                                    remainingFraction = wRem.coerceIn(0.0, 1.0),
+                                    resetTimeIso = parseValidResetIso(q.optString("weeklyResetTime")),
+                                    disabled = disabled
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return rawQuotaEntries
+    }
+
+    /**
+     * Fetches official account quota pools from the remote host:
+     * 1. Tries `GetUserStatus` (official dual-window 5h + weekly quota summary when available);
+     * 2. Tries `RetrieveUserQuotaSummary` / `GetQuotaSummary` if weekly window is still missing;
+     * 3. Falls back to pool-consolidated `GetCascadeModelConfigData` (grouping shared models into
+     *    one pool bar per window instead of rendering a bar for every individual model).
+     */
+    suspend fun getRemoteAccountQuota(
+        instanceUuid: String,
+        fallbackCatalogQuota: AccountQuotaState? = null
+    ): Result<AccountQuotaState?> {
+        // 1. Try GetUserStatus
+        val userStatusJson = proxyJsonRpc(instanceUuid, "GetUserStatus", JSONObject()).getOrNull()
+        if (userStatusJson != null) {
+            val summaryGroups = parseOfficialQuotaSummaryGroups(userStatusJson)
+            if (summaryGroups.isNotEmpty()) {
+                val hasWeekly = summaryGroups.any { g -> g.buckets.any { it.window == "weekly" } }
+                if (hasWeekly) {
+                    return Result.success(
+                        AccountQuotaState(
+                            description = "远程主机官方额度池",
+                            groups = summaryGroups,
+                            supported = true,
+                            authMode = "remote"
+                        )
+                    )
+                }
+            }
+            // Also check userStatus.cascadeModelConfigData.clientModelConfigs
+            val embeddedConfigs = userStatusJson.optJSONObject("userStatus")
+                ?.optJSONObject("cascadeModelConfigData")
+                ?.optJSONArray("clientModelConfigs")
+            if (embeddedConfigs != null && embeddedConfigs.length() > 0) {
+                val embeddedEntries = extractQuotaEntriesFromConfigs(embeddedConfigs, emptyList(), emptyMap())
+                val consolidated = consolidateModelQuotaPools(embeddedEntries)
+                if (consolidated.any { g -> g.buckets.any { it.window == "weekly" } }) {
+                    return Result.success(
+                        AccountQuotaState(
+                            description = "远程主机官方额度池",
+                            groups = consolidated,
+                            supported = true,
+                            authMode = "remote"
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Try RetrieveUserQuotaSummary / GetQuotaSummary for full 5h + weekly breakdown
+        for (rpc in listOf("RetrieveUserQuotaSummary", "GetQuotaSummary")) {
+            val resp = proxyJsonRpc(instanceUuid, rpc, JSONObject()).getOrNull() ?: continue
+            val groups = parseOfficialQuotaSummaryGroups(resp)
+            if (groups.isNotEmpty()) {
+                return Result.success(
+                    AccountQuotaState(
+                        description = "远程主机官方额度池",
+                        groups = groups,
+                        supported = true,
+                        authMode = "remote"
+                    )
+                )
+            }
+        }
+
+        // 3. Use pool-consolidated GetCascadeModelConfigData
+        if (fallbackCatalogQuota != null && fallbackCatalogQuota.groups.isNotEmpty()) {
+            return Result.success(fallbackCatalogQuota)
+        }
+        return getModelCatalog(instanceUuid).map { it.quota }
+    }
+
     suspend fun getModelCatalog(instanceUuid: String): Result<RemoteModelCatalog> {
         return proxyJsonRpc(instanceUuid, "GetCascadeModelConfigData", JSONObject()).mapCatching { json ->
             val configs = json.optJSONArray("clientModelConfigs") ?: JSONArray()
-            data class RawQuotaEntry(
-                val group: String,
-                val baseName: String,
-                val bucket: AccountQuotaBucket
-            )
-            val rawQuotaEntries = mutableListOf<RawQuotaEntry>()
             val defaultModelVal = json.optJSONObject("defaultOverrideModelConfig")
                 ?.optJSONObject("modelOrAlias")
                 ?.optString("model")
@@ -1764,34 +2148,6 @@ object AntigravityRemoteClient {
                         group = group
                     )
                 }
-
-                val q = item.optJSONObject("quotaInfo")
-                if (q != null && (q.has("remainingFraction") || q.has("resetTime"))) {
-                    val rem = if (q.has("remainingFraction")) {
-                        q.optDouble("remainingFraction", 0.0)
-                    } else {
-                        0.0
-                    }
-                    if (!rem.isNaN()) {
-                        val rawReset = q.optString("resetTime").trim()
-                        val validReset = rawReset.takeIf {
-                            it.length >= 4 && (it.substring(0, 4).toIntOrNull() ?: 0) >= 2000
-                        }
-                        rawQuotaEntries += RawQuotaEntry(
-                            group = group,
-                            baseName = base,
-                            bucket = AccountQuotaBucket(
-                                id = modelId,
-                                name = label,
-                                window = item.optString("tagTitle").ifBlank { "模型额度" },
-                                remainingFraction = rem.coerceIn(0.0, 1.0),
-                                resetTimeIso = validReset,
-                                description = item.optString("description").takeIf { it.isNotBlank() },
-                                disabled = disabled
-                            )
-                        )
-                    }
-                }
             }
 
             // Merge multiple reasoning-effort variants of the same base model into one family.
@@ -1840,36 +2196,9 @@ object AntigravityRemoteClient {
                 }
             )
 
-            val quotaGroups = if (rawQuotaEntries.isNotEmpty()) {
-                rawQuotaEntries
-                    .groupBy { it.group }
-                    .entries
-                    .sortedBy { (grpName, _) ->
-                        val idx = groupOrder.indexOf(grpName)
-                        if (idx >= 0) idx else 100 + (fallbackGroupRank.indexOf(grpName).takeIf { it >= 0 } ?: 99)
-                    }
-                    .map { (grpName, entriesInGrp) ->
-                        // Merge identical thinking variants sharing the same base model & quota pool
-                        val mergedBuckets = entriesInGrp
-                            .groupBy { e ->
-                                val pctBucket = (e.bucket.remainingFraction * 1000.0).toInt()
-                                "${e.baseName.lowercase()}|$pctBucket|${e.bucket.resetTimeIso.orEmpty()}"
-                            }
-                            .values
-                            .map { samePool ->
-                                if (samePool.size >= 2) {
-                                    val first = samePool.first()
-                                    first.bucket.copy(name = first.baseName)
-                                } else {
-                                    samePool.first().bucket
-                                }
-                            }
-                        AccountQuotaGroup(
-                            name = grpName,
-                            buckets = mergedBuckets
-                        )
-                    }
-            } else emptyList()
+            val rawQuotaEntries = extractQuotaEntriesFromConfigs(configs, groupOrder, labelToSortGroup)
+            val quotaGroups = parseOfficialQuotaSummaryGroups(json)
+                .ifEmpty { consolidateModelQuotaPools(rawQuotaEntries) }
 
             val quotaState = if (quotaGroups.isNotEmpty()) {
                 AccountQuotaState(

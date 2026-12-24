@@ -39,6 +39,7 @@ import androidx.compose.ui.window.DialogProperties
 import io.github.comicfly.agyd.BuildConfig
 import io.github.comicfly.agyd.R
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
+import io.github.comicfly.agyd.data.prefs.UpdateChannel
 import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
 import io.github.comicfly.agyd.state.AgydIntent
 import io.github.comicfly.agyd.state.AgydUiState
@@ -263,7 +264,10 @@ fun SettingsScreen(
                                     }
                                     "发现新版本：${parts.joinToString(" · ")}"
                                 }
-                                else -> "agyd v${BuildConfig.VERSION_NAME} · agy ${state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测"}"
+                                else -> {
+                                    val chLabel = if (prefs.updateChannel == UpdateChannel.PRERELEASE) "测试版 CI" else "正式版"
+                                    "渠道：$chLabel · agyd v${BuildConfig.VERSION_NAME} · agy ${state.agyVersion?.takeIf { it.isNotBlank() } ?: "未检测"}"
+                                }
                             },
                             onClick = {
                                 showUpdateDialog = true
@@ -310,6 +314,7 @@ fun SettingsScreen(
     if (showUpdateDialog) {
         UpdateCheckDialog(
             state = state,
+            onSelectChannel = { ch -> onIntent(AgydIntent.SetUpdateChannel(ch)) },
             onRecheck = { onIntent(AgydIntent.CheckAllUpdates) },
             onDownloadAppUpdate = { onIntent(AgydIntent.DownloadAndInstallAppUpdate) },
             onUpdateAgy = { onIntent(AgydIntent.UpdateOfficialAgy) },
@@ -411,6 +416,7 @@ private fun AboutDialog(onDismiss: () -> Unit) {
 @Composable
 private fun UpdateCheckDialog(
     state: AgydUiState,
+    onSelectChannel: (UpdateChannel) -> Unit,
     onRecheck: () -> Unit,
     onDownloadAppUpdate: () -> Unit,
     onUpdateAgy: () -> Unit,
@@ -465,6 +471,44 @@ private fun UpdateCheckDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // 0. Update channel selector (Stable vs CI Pre-release)
+                    val currentChannel = state.preferences.updateChannel
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(onSurface.copy(alpha = if (isDark) 0.07f else 0.05f))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            UpdateChannel.STABLE to "正式版 (Stable)",
+                            UpdateChannel.PRERELEASE to "测试版 (CI)"
+                        ).forEach { (channel, label) ->
+                            val selected = currentChannel == channel
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(
+                                        if (selected) MiuixTheme.colorScheme.surface else Color.Transparent
+                                    )
+                                    .clickable(enabled = !state.isCheckingUpdates && !selected) {
+                                        onSelectChannel(channel)
+                                    }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) primary else muted
+                                )
+                            }
+                        }
+                    }
+
                     // 1. agyd App update card
                     Column(
                         modifier = Modifier
@@ -489,7 +533,9 @@ private fun UpdateCheckDialog(
                             val (statusLabel, statusTint) = when {
                                 state.isCheckingUpdates && appInfo == null -> "检查中…" to primary
                                 appInfo?.error != null -> "未获取到" to muted
+                                appInfo?.hasUpdate == true && appInfo.isPrerelease -> "新 CI 预览" to primary
                                 appInfo?.hasUpdate == true -> "发现新版本" to primary
+                                appInfo?.isPrerelease == true -> "已是最新 CI" to okColor
                                 appInfo != null -> "已是最新" to okColor
                                 else -> "待检查" to muted
                             }

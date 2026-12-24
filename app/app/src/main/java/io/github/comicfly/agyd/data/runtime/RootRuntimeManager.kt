@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.topjohnwu.superuser.Shell
 import io.github.comicfly.agyd.data.prefs.DropTargetMode
+import io.github.comicfly.agyd.data.prefs.UpdateChannel
 import io.github.comicfly.agyd.data.prefs.UserPreferences
 import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.EXPECTED_DAEMON_PROTOCOL_VERSION
@@ -138,6 +139,7 @@ data class AppUpdateInfo(
     val apkSizeBytes: Long? = null,
     val expectedSha256: String? = null,
     val publishedAt: String? = null,
+    val isPrerelease: Boolean = false,
     val error: String? = null
 )
 
@@ -181,6 +183,8 @@ class RootRuntimeManager(
         const val OFFICIAL_MUSL_ARM64_ASSET = "agy_cli_linux_arm64_musl.tar.gz"
         const val AGYD_RELEASES_API =
             "https://api.github.com/repos/COMICFLY/agyd/releases/latest"
+        const val AGYD_RELEASES_LIST_API =
+            "https://api.github.com/repos/COMICFLY/agyd/releases?per_page=10"
         const val AGYD_RELEASES_WEB_URL =
             "https://github.com/COMICFLY/agyd/releases"
 
@@ -192,6 +196,38 @@ class RootRuntimeManager(
                 seg.takeWhile(Char::isDigit).toIntOrNull()
             }
             return parts.takeIf { it.isNotEmpty() }
+        }
+
+        private fun parsePreReleaseTag(version: String?): String? {
+            val raw = version?.trim()?.removePrefix("v")?.removePrefix("V")
+                ?.substringBefore('+') ?: return null
+            val dash = raw.indexOf('-')
+            return if (dash >= 0) raw.substring(dash + 1).trim().takeIf { it.isNotEmpty() } else null
+        }
+
+        private fun comparePreRelease(a: String?, b: String?): Int {
+            // Stable (null) > any prerelease; local "-debug" < published CI/beta prereleases
+            if (a == null && b == null) return 0
+            if (a == null) return 1
+            if (b == null) return -1
+            if (a.equals(b, ignoreCase = true)) return 0
+            if (a.equals("debug", ignoreCase = true)) return -1
+            if (b.equals("debug", ignoreCase = true)) return 1
+            val aParts = a.split('.', '-')
+            val bParts = b.split('.', '-')
+            val len = maxOf(aParts.size, bParts.size)
+            for (i in 0 until len) {
+                val ap = aParts.getOrNull(i) ?: return -1
+                val bp = bParts.getOrNull(i) ?: return 1
+                val ai = ap.toIntOrNull()
+                val bi = bp.toIntOrNull()
+                val cmp = when {
+                    ai != null && bi != null -> ai.compareTo(bi)
+                    else -> ap.compareTo(bp, ignoreCase = true)
+                }
+                if (cmp != 0) return cmp
+            }
+            return 0
         }
 
         /** Standard numeric SemVer comparison ignoring leading `v` and `-debug` / `-rc` suffixes. */
@@ -207,11 +243,17 @@ class RootRuntimeManager(
             return 0
         }
 
-        /** Returns true iff `latest` is a valid SemVer strictly newer than `current` (or `current` is absent). */
+        /** Returns true iff `latest` is a valid SemVer strictly newer than `current` (including CI prerelease build numbers). */
         fun isVersionNewer(latest: String?, current: String?): Boolean {
             if (parseSemVerParts(latest) == null) return false
             if (parseSemVerParts(current) == null) return true
-            return compareSemVer(latest, current) > 0
+            val baseCmp = compareSemVer(latest, current)
+            if (baseCmp != 0) return baseCmp > 0
+            val lPre = parsePreReleaseTag(latest)
+            val cPre = parsePreReleaseTag(current)
+            // Treat local `0.1.0-debug` as same version as stable `v0.1.0`, unless latest is a numbered CI prerelease or newer
+            if (lPre == null && cPre.equals("debug", ignoreCase = true)) return false
+            return comparePreRelease(lPre, cPre) > 0
         }
 
         /** Parses standard `sha256sum` output to locate the 64-hex digest matching `targetFileName`. */
@@ -600,15 +642,21 @@ class RootRuntimeManager(
 
     /**
      * Checks `COMICFLY/agyd` GitHub Releases for a newer Android APK version.
+     * Supports both `STABLE` (`/releases/latest`) and `PRERELEASE` (`/releases?per_page=10`, including CI builds).
      */
     suspend fun checkAppUpdate(
         currentVersion: String,
+        channel: UpdateChannel = UpdateChannel.STABLE,
         proxyUrl: String? = null
     ): AppUpdateInfo = withContext(Dispatchers.IO) {
         try {
             val client = buildClientWithOptionalProxy(proxyUrl)
+            val apiUrl = when (channel) {
+                UpdateChannel.STABLE -> AGYD_RELEASES_API
+                UpdateChannel.PRERELEASE -> AGYD_RELEASES_LIST_API
+            }
             val req = Request.Builder()
-                .url(AGYD_RELEASES_API)
+                .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "agyd-android")
                 .build()
@@ -619,7 +667,11 @@ class RootRuntimeManager(
                         latestVersion = null,
                         hasUpdate = false,
                         releaseUrl = AGYD_RELEASES_WEB_URL,
-                        error = "仓库尚未发布正式 Release"
+                        error = if (channel == UpdateChannel.STABLE) {
+                            "暂无正式版 Release，可切换「测试版 (CI)」渠道检查"
+                        } else {
+                            "仓库尚未发布任何 Release"
+                        }
                     )
                 }
                 if (!resp.isSuccessful) {
@@ -631,8 +683,24 @@ class RootRuntimeManager(
                         error = "查询失败：HTTP ${resp.code}"
                     )
                 }
-                val root = AgydJson.parseToJsonElement(resp.body.string()).jsonObject
+                val bodyStr = resp.body.string()
+                val root = when (channel) {
+                    UpdateChannel.STABLE -> AgydJson.parseToJsonElement(bodyStr).jsonObject
+                    UpdateChannel.PRERELEASE -> {
+                        val list = AgydJson.parseToJsonElement(bodyStr).jsonArray
+                            .map { it.jsonObject }
+                            .filterNot { it["draft"]?.jsonPrimitive?.contentOrNull == "true" }
+                        list.firstOrNull() ?: return@withContext AppUpdateInfo(
+                            currentVersion = currentVersion,
+                            latestVersion = null,
+                            hasUpdate = false,
+                            releaseUrl = AGYD_RELEASES_WEB_URL,
+                            error = "仓库尚未发布任何 Release"
+                        )
+                    }
+                }
                 val tag = root["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val isPrerelease = root["prerelease"]?.jsonPrimitive?.contentOrNull == "true"
                 val htmlUrl = root["html_url"]?.jsonPrimitive?.contentOrNull?.trim()
                     ?.takeIf { it.startsWith("https://github.com/") }
                     ?: AGYD_RELEASES_WEB_URL
@@ -679,7 +747,8 @@ class RootRuntimeManager(
                     apkDownloadUrl = apkUrl,
                     apkSizeBytes = apkSize,
                     expectedSha256 = expectedSha,
-                    publishedAt = publishedAt
+                    publishedAt = publishedAt,
+                    isPrerelease = isPrerelease
                 )
             }
         } catch (e: Exception) {

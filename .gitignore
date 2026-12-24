@@ -46,5 +46,6 @@ SHA256SUMS.txt
 .DS_Store
 Thumbs.db
 
-# Local developer handoff / scratch notes
+# Local developer handoff / scratch notes / AI agent rules (never commit)
 HANDOFF.md
+AGENTS.md

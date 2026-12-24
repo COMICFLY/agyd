@@ -1,5 +1,6 @@
 package io.github.comicfly.agyd.state
 
+import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
 import io.github.comicfly.agyd.data.protocol.ActiveTurnStatus
 import io.github.comicfly.agyd.data.protocol.ApprovalPayload
 import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
@@ -1083,6 +1084,10 @@ class AgydReducerTest {
         assertFalse(RootRuntimeManager.isVersionNewer("v0.1.0", "0.1.0-debug"))
         assertFalse(RootRuntimeManager.isVersionNewer("1.5.25", "1.5.29"))
         assertTrue(RootRuntimeManager.isVersionNewer("1.5.29", null))
+        assertTrue(RootRuntimeManager.isVersionNewer("v0.1.0-ci.1", "0.1.0-debug"))
+        assertTrue(RootRuntimeManager.isVersionNewer("v0.1.0-ci.2", "v0.1.0-ci.1"))
+        assertTrue(RootRuntimeManager.isVersionNewer("v0.1.0", "v0.1.0-ci.2"))
+        assertFalse(RootRuntimeManager.isVersionNewer("v0.1.0-ci.1", "v0.1.0"))
 
         val sums = """
             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  agyd-v0.2.0-aarch64-linux-musl
@@ -1093,5 +1098,62 @@ class AgydReducerTest {
             RootRuntimeManager.parseSha256Sums(sums, "agyd-v0.2.0-arm64-v8a.apk")
         )
         assertEquals(null, RootRuntimeManager.parseSha256Sums(sums, "other.apk"))
+    }
+
+    @Test
+    fun remoteQuotaPoolConsolidationCollapsesSharedModelsIntoPoolBars() {
+        val reset5h = "2026-12-24T23:00:00Z"
+        val resetWeekly = "2026-12-30T10:00:00Z"
+        val raw = listOf(
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Gemini 模型",
+                baseName = "Gemini 4 Neon",
+                bucket = AccountQuotaBucket("neon", "Gemini 4 Neon", "5h", 0.80, reset5h)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Gemini 模型",
+                baseName = "Gemini 4 Helium",
+                bucket = AccountQuotaBucket("helium", "Gemini 4 Helium", "5h", 0.80, reset5h)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Gemini 模型",
+                baseName = "Gemini 4 Carbon",
+                bucket = AccountQuotaBucket("carbon", "Gemini 4 Carbon", "5h", 0.80, reset5h)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Gemini 模型",
+                baseName = "Gemini 4 Helium",
+                bucket = AccountQuotaBucket("helium-w", "每周额度", "weekly", 0.65, resetWeekly)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Gemini 模型",
+                baseName = "Gemini 4 Neon",
+                bucket = AccountQuotaBucket("neon-w", "每周额度", "weekly", 0.65, resetWeekly)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Claude & GPT 模型",
+                baseName = "Claude Opus 4.6",
+                bucket = AccountQuotaBucket("opus", "Claude Opus 4.6", "5h", 1.0, reset5h)
+            ),
+            AntigravityRemoteClient.RawQuotaPoolEntry(
+                poolFamily = "Claude & GPT 模型",
+                baseName = "Claude Sonnet 4.6",
+                bucket = AccountQuotaBucket("sonnet", "Claude Sonnet 4.6", "5h", 1.0, reset5h)
+            )
+        )
+        val groups = AntigravityRemoteClient.consolidateModelQuotaPools(raw)
+        assertEquals(2, groups.size)
+        val gemini = groups[0]
+        assertEquals("Gemini 模型", gemini.name)
+        assertTrue(gemini.description.orEmpty().contains("Gemini 4 Helium"))
+        assertTrue(gemini.description.orEmpty().contains("Gemini 4 Neon"))
+        // Should be ONLY 2 bars (5h + weekly), NOT 5 individual model bars!
+        assertEquals(2, gemini.buckets.size)
+        assertEquals("5h", gemini.buckets[0].window)
+        assertEquals("weekly", gemini.buckets[1].window)
+
+        val thirdParty = groups[1]
+        assertEquals("Claude & GPT 模型", thirdParty.name)
+        assertEquals(1, thirdParty.buckets.size)
     }
 }

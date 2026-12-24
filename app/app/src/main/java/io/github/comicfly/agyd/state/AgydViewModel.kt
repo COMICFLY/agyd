@@ -5,6 +5,7 @@ import io.github.comicfly.agyd.data.prefs.AppPreferencesRepository
 import io.github.comicfly.agyd.data.prefs.DEFAULT_WORK_DIR
 import io.github.comicfly.agyd.data.prefs.DropTargetMode
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
+import io.github.comicfly.agyd.data.prefs.UpdateChannel
 import io.github.comicfly.agyd.data.prefs.UserPreferences
 import io.github.comicfly.agyd.data.prefs.normalizeWorkDirPath
 import io.github.comicfly.agyd.data.protocol.AccountQuotaState
@@ -412,6 +413,7 @@ sealed interface AgydIntent {
     data class SetLiveNotificationEnabled(val enabled: Boolean) : AgydIntent
     data object ExportDiagnostics : AgydIntent
     data object CheckAllUpdates : AgydIntent
+    data class SetUpdateChannel(val channel: UpdateChannel) : AgydIntent
     data object DownloadAndInstallAppUpdate : AgydIntent
     data object UpdateOfficialAgy : AgydIntent
     data class OpenExternalUrl(val url: String) : AgydIntent
@@ -3127,6 +3129,7 @@ class AgydViewModel(
                 val appDeferred = async {
                     runtimeManager.checkAppUpdate(
                         currentVersion = io.github.comicfly.agyd.BuildConfig.VERSION_NAME,
+                        channel = prefs.updateChannel,
                         proxyUrl = proxy
                     )
                 }
@@ -3145,6 +3148,19 @@ class AgydViewModel(
                         agyUpdateInfo = agyInfo
                     )
                 }
+            }
+
+            is AgydIntent.SetUpdateChannel -> scope.launch {
+                preferencesRepository.setUpdateChannel(intent.channel)
+                _state.update {
+                    it.copy(
+                        preferences = it.preferences.copy(updateChannel = intent.channel),
+                        appUpdateInfo = null,
+                        appUpdateProgress = null,
+                        updateError = null
+                    )
+                }
+                dispatch(AgydIntent.CheckAllUpdates)
             }
 
             AgydIntent.DownloadAndInstallAppUpdate -> scope.launch {
@@ -3541,8 +3557,13 @@ class AgydViewModel(
         remoteModelJob?.cancel()
         remoteModelJob = scope.launch {
             _state.update { it.copy(remoteAccountQuotaLoading = true, remoteAccountQuotaError = null) }
-            AntigravityRemoteClient.getModelCatalog(instanceUuid)
+            val catalogDeferred = async { AntigravityRemoteClient.getModelCatalog(instanceUuid) }
+            val quotaDeferred = async { AntigravityRemoteClient.getRemoteAccountQuota(instanceUuid) }
+            val catalogRes = catalogDeferred.await()
+            val quotaRes = quotaDeferred.await()
+            catalogRes
                 .onSuccess { catalog ->
+                    val bestQuota = quotaRes.getOrNull()?.takeIf { it.groups.isNotEmpty() } ?: catalog.quota
                     _state.update { cur ->
                         if (cur.remoteSelectedInstanceUuid != instanceUuid) {
                             cur
@@ -3556,7 +3577,7 @@ class AgydViewModel(
                             )
                             cur.copy(
                                 remoteSessionConfig = resolvedCfg,
-                                remoteAccountQuota = catalog.quota,
+                                remoteAccountQuota = bestQuota,
                                 remoteAccountQuotaLoading = false,
                                 remoteAccountQuotaError = null
                             )
@@ -3564,10 +3585,12 @@ class AgydViewModel(
                     }
                 }
                 .onFailure { err ->
+                    val fallbackQuota = quotaRes.getOrNull()?.takeIf { it.groups.isNotEmpty() }
                     _state.update {
                         it.copy(
+                            remoteAccountQuota = fallbackQuota ?: it.remoteAccountQuota,
                             remoteAccountQuotaLoading = false,
-                            remoteAccountQuotaError = err.message
+                            remoteAccountQuotaError = if (fallbackQuota != null) null else err.message
                         )
                     }
                 }

@@ -67,11 +67,13 @@ jobs:
         with:
           workspaces: daemon -> target
 
-      - name: Install Zig and cargo-zigbuild
-        run: |
-          python3 -m pip install --user ziglang
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Cross-compile check
         run: |

@@ -32,6 +32,11 @@ enum class DropTargetMode {
     TERMUX_AUTO
 }
 
+enum class UpdateChannel {
+    STABLE,
+    PRERELEASE
+}
+
 enum class RiskPolicyMode {
     ASK,
     AUTO_INTERACTIVE,
@@ -80,6 +85,7 @@ data class UserPreferences(
     val geminiApiKey: String = "",
     val backgroundKeepAliveEnabled: Boolean = true,
     val liveNotificationEnabled: Boolean = true,
+    val updateChannel: UpdateChannel = UpdateChannel.STABLE,
     val archivedSessionIds: Set<String> = emptySet(),
     val deletedSessionIds: Set<String> = emptySet(),
     val customSessionTitles: Map<String, String> = emptyMap(),
@@ -119,6 +125,7 @@ class AppPreferencesRepository(private val context: Context) {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
         val BACKGROUND_KEEP_ALIVE = booleanPreferencesKey("background_keep_alive_enabled")
         val LIVE_NOTIFICATION = booleanPreferencesKey("live_notification_enabled")
+        val UPDATE_CHANNEL = stringPreferencesKey("update_channel")
         val ARCHIVED_SESSIONS = stringSetPreferencesKey("archived_session_ids")
         val DELETED_SESSIONS = stringSetPreferencesKey("deleted_session_ids")
         val CUSTOM_SESSION_TITLES = stringPreferencesKey("custom_session_titles_json")
@@ -179,6 +186,9 @@ class AppPreferencesRepository(private val context: Context) {
             geminiApiKey = p[Keys.GEMINI_API_KEY] ?: "",
             backgroundKeepAliveEnabled = p[Keys.BACKGROUND_KEEP_ALIVE] ?: true,
             liveNotificationEnabled = p[Keys.LIVE_NOTIFICATION] ?: true,
+            updateChannel = p[Keys.UPDATE_CHANNEL]
+                ?.let { runCatching { UpdateChannel.valueOf(it) }.getOrNull() }
+                ?: UpdateChannel.STABLE,
             archivedSessionIds = p[Keys.ARCHIVED_SESSIONS] ?: emptySet(),
             deletedSessionIds = p[Keys.DELETED_SESSIONS] ?: emptySet(),
             customSessionTitles = p[Keys.CUSTOM_SESSION_TITLES]
@@ -359,6 +369,10 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setLiveNotificationEnabled(enabled: Boolean) {
         context.agydDataStore.edit { it[Keys.LIVE_NOTIFICATION] = enabled }
+    }
+
+    suspend fun setUpdateChannel(channel: UpdateChannel) {
+        context.agydDataStore.edit { it[Keys.UPDATE_CHANNEL] = channel.name }
     }
 
     suspend fun setSessionArchived(sessionId: String, archived: Boolean) {

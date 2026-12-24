@@ -4,6 +4,16 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0-ci.1)'
+        required: true
+        default: 'v0.1.0-ci.1'
+      prerelease:
+        description: 'Mark as GitHub Pre-release (CI channel)'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -12,9 +22,34 @@ env:
   RUST_TARGET: aarch64-unknown-linux-musl
 
 jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+    steps:
+      - name: Resolve tag and prerelease flag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            IS_PRE="${{ github.event.inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRE="true"
+            else
+              IS_PRE="false"
+            fi
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
   build-daemon:
     name: Build static agyd (aarch64-unknown-linux-musl)
     runs-on: ubuntu-latest
+    needs: [meta]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,11 +64,13 @@ jobs:
         with:
           workspaces: daemon -> target
 
-      - name: Install Zig and cargo-zigbuild
-        run: |
-          python3 -m pip install --user ziglang
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
 
       - name: Cross-compile agyd release binary
         run: |
@@ -47,7 +84,7 @@ jobs:
           BIN="daemon/target/${RUST_TARGET}/release/agyd"
           file "$BIN"
           mkdir -p dist
-          cp "$BIN" "dist/agyd-${GITHUB_REF_NAME}-aarch64-linux-musl"
+          cp "$BIN" "dist/agyd-${{ needs.meta.outputs.tag }}-aarch64-linux-musl"
 
       - name: Upload daemon artifact
         uses: actions/upload-artifact@v4
@@ -57,9 +94,11 @@ jobs:
           if-no-files-found: error
 
   build-apk:
-    name: Build signed Android APK (arm64-v8a)
+    name: Build Android APK (arm64-v8a)
     runs-on: ubuntu-latest
-    needs: [build-daemon]
+    needs: [meta, build-daemon]
+    outputs:
+      used_ci_signing: ${{ steps.signing.outputs.used_ci_signing }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -88,41 +127,55 @@ jobs:
       - name: Verify Android Gradle project exists
         run: |
           if [ ! -f app/gradlew ]; then
-            echo "app/gradlew not found (app/ skeleton not yet initialized with Gradle)." >&2
+            echo "app/gradlew not found." >&2
             exit 1
           fi
           chmod +x app/gradlew
 
-      - name: Decode release keystore from Secrets
+      - name: Prepare signing configuration
+        id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Missing required secret: ANDROID_KEYSTORE_BASE64" >&2
-            exit 1
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+            chmod 0600 "${RUNNER_TEMP}/release.jks"
+            echo "used_ci_signing=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; building installable CI debug-signed APK."
+            echo "used_ci_signing=true" >> "$GITHUB_OUTPUT"
           fi
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.jks"
-          chmod 0600 "${RUNNER_TEMP}/release.jks"
 
-      - name: Assemble signed release APK
+      - name: Run unit tests & assemble APK
         working-directory: app
         env:
-          AGYD_SIGNING_STORE_FILE: ${{ runner.temp }}/release.jks
+          AGYD_VERSION_NAME: ${{ needs.meta.outputs.tag }}
+          AGYD_SIGNING_STORE_FILE: ${{ steps.signing.outputs.used_ci_signing == 'false' && format('{0}/release.jks', runner.temp) || '' }}
           AGYD_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           AGYD_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           AGYD_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          ./gradlew assembleRelease --no-daemon
+          if [ "${{ steps.signing.outputs.used_ci_signing }}" = "false" ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          else
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+          fi
 
       - name: Stage APK artifact
         run: |
           mkdir -p dist
-          APK_PATH="$(find app -path '*/outputs/apk/release/*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+          if [ "${{ steps.signing.outputs.used_ci_signing }}" = "false" ]; then
+            APK_PATH="$(find app -path '*/outputs/apk/release/*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+            OUT_NAME="agyd-${{ needs.meta.outputs.tag }}-arm64-v8a.apk"
+          else
+            APK_PATH="$(find app -path '*/outputs/apk/debug/*.apk' | head -n 1)"
+            OUT_NAME="agyd-${{ needs.meta.outputs.tag }}-arm64-v8a-ci.apk"
+          fi
           if [ -z "$APK_PATH" ]; then
-            echo "Signed release APK not found." >&2
+            echo "Built APK not found." >&2
             exit 1
           fi
-          cp "$APK_PATH" "dist/agyd-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          cp "$APK_PATH" "dist/${OUT_NAME}"
 
       - name: Clean up release keystore
         if: always()
@@ -132,13 +185,13 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: agyd-apk
-          path: dist/agyd-*-arm64-v8a.apk
+          path: dist/agyd-*-arm64-v8a*.apk
           if-no-files-found: error
 
   package-module:
     name: Package optional Root module zip
     runs-on: ubuntu-latest
-    needs: [build-daemon]
+    needs: [meta, build-daemon]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -155,9 +208,9 @@ jobs:
           cp -r module/. work/module/
           cp staged-daemon/agyd-*-aarch64-linux-musl work/module/bin/agyd
           chmod 0755 work/module/bin/agyd work/module/customize.sh work/module/service.sh work/module/uninstall.sh
-          sed -i "s/^version=.*/version=${GITHUB_REF_NAME}/" work/module/module.prop
+          sed -i "s/^version=.*/version=${{ needs.meta.outputs.tag }}/" work/module/module.prop
           rm -f work/module/README.md
-          (cd work/module && zip -r9 "../../dist/agyd-module-${GITHUB_REF_NAME}.zip" .)
+          (cd work/module && zip -r9 "../../dist/agyd-module-${{ needs.meta.outputs.tag }}.zip" .)
 
       - name: Upload module zip artifact
         uses: actions/upload-artifact@v4
@@ -169,7 +222,7 @@ jobs:
   release:
     name: Publish GitHub Release & SHA256SUMS
     runs-on: ubuntu-latest
-    needs: [build-daemon, build-apk, package-module]
+    needs: [meta, build-daemon, build-apk, package-module]
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -186,6 +239,9 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: agyd ${{ needs.meta.outputs.tag }}
+          prerelease: ${{ needs.meta.outputs.is_prerelease == 'true' || needs.build-apk.outputs.used_ci_signing == 'true' }}
           generate_release_notes: true
           files: |
             release-artifacts/*

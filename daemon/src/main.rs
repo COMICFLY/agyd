@@ -99,10 +99,10 @@ fn escape_app_cgroup() {
             "/dev/blkio/cgroup.procs",
         ];
         for path in targets {
-            if Path::new(path).exists() {
-                if let Err(err) = std::fs::write(path, &pid_str) {
-                    tracing::debug!(path, error = %err, "best-effort cgroup escape skipped");
-                }
+            if Path::new(path).exists()
+                && let Err(err) = std::fs::write(path, &pid_str)
+            {
+                tracing::debug!(path, error = %err, "best-effort cgroup escape skipped");
             }
         }
     }

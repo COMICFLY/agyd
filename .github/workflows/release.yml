@@ -140,6 +140,7 @@ jobs:
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.jks"
@@ -149,8 +150,15 @@ jobs:
             echo "ANDROID_KEYSTORE_BASE64 not set; building installable CI debug-signed APK."
             echo "used_ci_signing=true" >> "$GITHUB_OUTPUT"
           fi
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/debug.keystore"
+            chmod 0600 "${RUNNER_TEMP}/debug.keystore"
+            echo "has_debug_keystore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_debug_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Run unit tests & assemble APK
+      - name: Run unit tests & assemble APKs
         working-directory: app
         env:
           AGYD_VERSION_NAME: ${{ needs.meta.outputs.tag }}
@@ -158,32 +166,43 @@ jobs:
           AGYD_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           AGYD_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           AGYD_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          AGYD_DEBUG_SIGNING_STORE_FILE: ${{ steps.signing.outputs.has_debug_keystore == 'true' && format('{0}/debug.keystore', runner.temp) || '' }}
         run: |
           if [ "${{ steps.signing.outputs.used_ci_signing }}" = "false" ]; then
-            ./gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
+            ./gradlew :app:testDebugUnitTest :app:assembleRelease :app:assembleCoexist --no-daemon
           else
             ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
           fi
 
-      - name: Stage APK artifact
+      - name: Stage APK artifacts
         run: |
           mkdir -p dist
           if [ "${{ steps.signing.outputs.used_ci_signing }}" = "false" ]; then
-            APK_PATH="$(find app -path '*/outputs/apk/release/*.apk' ! -name '*-unsigned.apk' | head -n 1)"
-            OUT_NAME="agyd-${{ needs.meta.outputs.tag }}-arm64-v8a.apk"
+            REL_APK="$(find app -path '*/outputs/apk/release/*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+            if [ -z "$REL_APK" ]; then
+              echo "Built release APK not found." >&2
+              exit 1
+            fi
+            cp "$REL_APK" "dist/agyd-${{ needs.meta.outputs.tag }}-arm64-v8a.apk"
+
+            COEXIST_APK="$(find app -path '*/outputs/apk/coexist/*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+            if [ -z "$COEXIST_APK" ]; then
+              echo "Built coexist (.debug) APK not found." >&2
+              exit 1
+            fi
+            cp "$COEXIST_APK" "dist/agyd-${{ needs.meta.outputs.tag }}-arm64-v8a-debug.apk"
           else
             APK_PATH="$(find app -path '*/outputs/apk/debug/*.apk' | head -n 1)"
-            OUT_NAME="agyd-${{ needs.meta.outputs.tag }}-arm64-v8a-ci.apk"
+            if [ -z "$APK_PATH" ]; then
+              echo "Built debug APK not found." >&2
+              exit 1
+            fi
+            cp "$APK_PATH" "dist/agyd-${{ needs.meta.outputs.tag }}-arm64-v8a-ci.apk"
           fi
-          if [ -z "$APK_PATH" ]; then
-            echo "Built APK not found." >&2
-            exit 1
-          fi
-          cp "$APK_PATH" "dist/${OUT_NAME}"
 
-      - name: Clean up release keystore
+      - name: Clean up signing keystores
         if: always()
-        run: rm -f "${RUNNER_TEMP}/release.jks"
+        run: rm -f "${RUNNER_TEMP}/release.jks" "${RUNNER_TEMP}/debug.keystore"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

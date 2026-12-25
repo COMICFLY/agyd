@@ -1396,4 +1396,29 @@ class AgydReducerTest {
         assertEquals(120_000L, compacted.contextWindow?.usedTokens)
         assertNull(compacted.contextWindow?.cachedTokens)
     }
+
+    @Test
+    fun appUpdaterSelectsMatchingApkForReleaseAndDebugPackages() {
+        val assets = listOf(
+            "SHA256SUMS.txt",
+            "agyd-module-v1.0.1.zip",
+            "agyd-v1.0.1-aarch64-linux-musl",
+            "agyd-v1.0.1-arm64-v8a-debug.apk",
+            "agyd-v1.0.1-arm64-v8a.apk"
+        )
+        assertEquals(
+            "agyd-v1.0.1-arm64-v8a.apk",
+            RootRuntimeManager.selectMatchingApkAssetName(assets, isDebugPackage = false)
+        )
+        assertEquals(
+            "agyd-v1.0.1-arm64-v8a-debug.apk",
+            RootRuntimeManager.selectMatchingApkAssetName(assets, isDebugPackage = true)
+        )
+        // Legacy CI-only release fallback
+        val legacyCi = listOf("agyd-v0.1.0-ci.1-arm64-v8a-ci.apk", "SHA256SUMS.txt")
+        assertEquals(
+            "agyd-v0.1.0-ci.1-arm64-v8a-ci.apk",
+            RootRuntimeManager.selectMatchingApkAssetName(legacyCi, isDebugPackage = true)
+        )
+    }
 }

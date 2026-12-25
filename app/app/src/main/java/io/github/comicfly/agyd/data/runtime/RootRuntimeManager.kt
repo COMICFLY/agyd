@@ -300,6 +300,35 @@ class RootRuntimeManager(
             return comparePreRelease(lPre, cPre) > 0
         }
 
+        /**
+         * Selects the APK asset matching the currently installed package variant so both
+         * `io.github.comicfly.agyd` (release) and `io.github.comicfly.agyd.debug` (debug/coexist)
+         * can perform seamless in-place updates from the same GitHub Release.
+         */
+        fun selectMatchingApkAssetName(
+            assetNames: List<String>,
+            isDebugPackage: Boolean
+        ): String? {
+            val apks = assetNames.filter { it.endsWith(".apk", ignoreCase = true) }
+            if (apks.isEmpty()) return null
+            fun isDebugVariantApk(name: String): Boolean {
+                val low = name.lowercase()
+                return low.endsWith("-debug.apk") || low.endsWith("-ci.apk") || low.contains(".debug")
+            }
+            val arm64Apks = apks.filter { it.contains("arm64", ignoreCase = true) }
+            val pool = arm64Apks.ifEmpty { apks }
+            return if (isDebugPackage) {
+                pool.firstOrNull { it.endsWith("-debug.apk", ignoreCase = true) }
+                    ?: pool.firstOrNull { isDebugVariantApk(it) }
+                    ?: apks.firstOrNull { isDebugVariantApk(it) }
+                    ?: pool.firstOrNull()
+            } else {
+                pool.firstOrNull { !isDebugVariantApk(it) }
+                    ?: apks.firstOrNull { !isDebugVariantApk(it) }
+                    ?: pool.firstOrNull()
+            }
+        }
+
         /** Parses standard `sha256sum` output to locate the 64-hex digest matching `targetFileName`. */
         fun parseSha256Sums(sumsText: String, targetFileName: String): String? {
             val targetBase = targetFileName.replace('\\', '/').substringAfterLast('/').trim()
@@ -1002,11 +1031,13 @@ class RootRuntimeManager(
                 val notes = root["body"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
                 val publishedAt = root["published_at"]?.jsonPrimitive?.contentOrNull?.trim()
                 val assets = root["assets"]?.jsonArray?.map { it.jsonObject }.orEmpty()
-                val apkAsset = assets.firstOrNull {
-                    val name = it["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    name.endsWith(".apk", ignoreCase = true) && name.contains("arm64", ignoreCase = true)
-                } ?: assets.firstOrNull {
-                    it["name"]?.jsonPrimitive?.contentOrNull.orEmpty().endsWith(".apk", ignoreCase = true)
+                val isDebugPkg = context.packageName.endsWith(".debug", ignoreCase = true)
+                val preferredApkName = selectMatchingApkAssetName(
+                    assetNames = assets.mapNotNull { it["name"]?.jsonPrimitive?.contentOrNull },
+                    isDebugPackage = isDebugPkg
+                )
+                val apkAsset = preferredApkName?.let { target ->
+                    assets.firstOrNull { it["name"]?.jsonPrimitive?.contentOrNull == target }
                 }
                 val apkName = apkAsset?.get("name")?.jsonPrimitive?.contentOrNull
                 val apkUrl = apkAsset?.get("browser_download_url")?.jsonPrimitive?.contentOrNull

@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.comicfly.agyd"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10000
-        versionName = ciVersionName ?: "1.0.0"
+        versionCode = 10001
+        versionName = ciVersionName ?: "1.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -39,6 +39,15 @@ android {
                 keyPassword = System.getenv("AGYD_SIGNING_KEY_PASSWORD")
             }
         }
+        create("coexist") {
+            val debugStorePath = System.getenv("AGYD_DEBUG_SIGNING_STORE_FILE")
+            if (!debugStorePath.isNullOrBlank()) {
+                storeFile = file(debugStorePath)
+                storePassword = System.getenv("AGYD_DEBUG_SIGNING_STORE_PASSWORD") ?: "android"
+                keyAlias = System.getenv("AGYD_DEBUG_SIGNING_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword = System.getenv("AGYD_DEBUG_SIGNING_KEY_PASSWORD") ?: "android"
+            }
+        }
     }
 
     buildTypes {
@@ -52,6 +61,17 @@ android {
             val hasSigning = !System.getenv("AGYD_SIGNING_STORE_FILE").isNullOrBlank()
             if (hasSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            }
+        }
+        create("coexist") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            matchingFallbacks += listOf("release")
+            val hasCustomDebugSigning = !System.getenv("AGYD_DEBUG_SIGNING_STORE_FILE").isNullOrBlank()
+            signingConfig = if (hasCustomDebugSigning) {
+                signingConfigs.getByName("coexist")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
         debug {

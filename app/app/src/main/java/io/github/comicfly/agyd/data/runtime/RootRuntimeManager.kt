@@ -1521,8 +1521,9 @@ class RootRuntimeManager(
      * 1. Silently grant `POST_NOTIFICATIONS` so the foreground keep-alive notification works.
      * 2. Add package to Android Doze whitelist + AppOps background/wakelock/MIUI autostart allow.
      * 3. Set standby bucket to `active`.
-     * 4. Protect both app PID (`oom_score_adj = -500`) and `agyd` daemon PID (`oom_score_adj = -900`,
-     *    escaped to root cgroup `/sys/fs/cgroup/cgroup.procs`).
+     * 4. Escape both this app PID (`oom_score_adj = -500`) and the `agyd` daemon PID
+     *    (`oom_score_adj = -900`) into root cgroup `/sys/fs/cgroup/cgroup.procs` so OEM /
+     *    tombstone cgroupv2 freezers cannot suspend background Live Updates polling.
      */
     suspend fun applyRootKeepAlive(): KeepAliveApplyResult = withContext(Dispatchers.IO) {
         val pkg = context.packageName
@@ -1541,7 +1542,8 @@ class RootRuntimeManager(
             "cmd appops set $qPkg 10021 allow 2>/dev/null || true",
             "cmd activity set-standby-bucket $qPkg active 2>/dev/null || true",
             "echo -500 > /proc/$appPid/oom_score_adj 2>/dev/null || true",
-            "if [ -f /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze ]; then echo 0 > /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze 2>/dev/null || true; fi",
+            "for f in /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze /sys/fs/cgroup/uid_$appUid/pid_$appPid/cgroup.freeze; do if [ -f \"\$f\" ]; then echo 0 > \"\$f\" 2>/dev/null || true; fi; done",
+            "if [ -w /sys/fs/cgroup/cgroup.procs ]; then echo $appPid > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true; fi",
             "for p in \$(pidof agyd 2>/dev/null); do echo \$p > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true; echo -900 > /proc/\$p/oom_score_adj 2>/dev/null || true; done",
             "APP_OOM=\$(cat /proc/$appPid/oom_score_adj 2>/dev/null || echo '?')",
             "DAEMON_PID=\$(pidof agyd 2>/dev/null | awk '{print \$1}')",
@@ -1568,18 +1570,42 @@ class RootRuntimeManager(
     }
 
     /**
-     * Lightweight OOM & unfreeze reinforcement called shortly after the app enters background,
-     * countering Android OomAdjuster / HyperOS MIMD raising `oom_score_adj` on `onStop()`.
+     * Lightweight OOM & cgroupv2 freezer escape reinforcement called shortly after the app enters
+     * background (or immediately when the local daemon attaches), keeping ONLY this app process
+     * and the local `agyd` daemon responsive when the user has enabled background keep-alive.
      */
-    suspend fun reinforceBackgroundProtection() = withContext(Dispatchers.IO) {
-        delay(600L)
+    suspend fun reinforceBackgroundProtection(immediateOnly: Boolean = false) = withContext(Dispatchers.IO) {
         val appPid = android.os.Process.myPid()
         val appUid = android.os.Process.myUid()
-        Shell.cmd(
+        val cmd = arrayOf(
             "echo -500 > /proc/$appPid/oom_score_adj 2>/dev/null || true",
-            "if [ -f /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze ]; then echo 0 > /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze 2>/dev/null || true; fi",
+            "for f in /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid/cgroup.freeze /sys/fs/cgroup/uid_$appUid/pid_$appPid/cgroup.freeze; do if [ -f \"\$f\" ]; then echo 0 > \"\$f\" 2>/dev/null || true; fi; done",
+            "if [ -w /sys/fs/cgroup/cgroup.procs ]; then echo $appPid > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true; fi",
             "for p in \$(pidof agyd 2>/dev/null); do echo \$p > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true; echo -900 > /proc/\$p/oom_score_adj 2>/dev/null || true; done"
-        ).exec()
+        )
+        if (immediateOnly) {
+            Shell.cmd(*cmd).exec()
+            return@withContext
+        }
+        delay(500L)
+        Shell.cmd(*cmd).exec()
+        // Second pass after 3.5s in case an OEM or tombstone freezer re-attaches after onStop().
+        delay(3_500L)
+        Shell.cmd(*cmd).exec()
+    }
+
+    /**
+     * Release the app-process cgroup escape and OOM score override when the user explicitly
+     * turns off background keep-alive. Strictly scoped to this app PID only.
+     */
+    suspend fun releaseRootKeepAlive() = withContext(Dispatchers.IO) {
+        val appPid = android.os.Process.myPid()
+        val appUid = android.os.Process.myUid()
+        val cmd = arrayOf(
+            "for d in /sys/fs/cgroup/apps/uid_$appUid/pid_$appPid /sys/fs/cgroup/uid_$appUid/pid_$appPid; do if [ -w \"\$d/cgroup.procs\" ]; then echo $appPid > \"\$d/cgroup.procs\" 2>/dev/null || true; break; fi; done",
+            "echo 0 > /proc/$appPid/oom_score_adj 2>/dev/null || true"
+        )
+        Shell.cmd(*cmd).exec()
     }
 
     /**
@@ -1917,7 +1943,7 @@ class RootRuntimeManager(
         val cmd = buildString {
             for (d in dirs) {
                 val qd = shellQuote(d)
-                append("if [ -d $qd ]; then find $qd -maxdepth 3 -mindepth 1 ! -path '*/.*' -exec stat -c '%F|%s|%Y|%n' {} + 2>/dev/null; fi; ")
+                append("if [ -d $qd ]; then find $qd -maxdepth 3 -mindepth 1 ! -path '*/.*' -exec stat -L -c '%F|%s|%Y|%n' {} + 2>/dev/null; fi; ")
             }
             extraPaths
                 .map { it.substringBefore(':').trim() }
@@ -1926,7 +1952,7 @@ class RootRuntimeManager(
                 .take(40)
                 .forEach { p ->
                     val qp = shellQuote(p)
-                    append("if [ -e $qp ]; then stat -c '%F|%s|%Y|%n' $qp 2>/dev/null; fi; ")
+                    append("if [ -e $qp ]; then stat -L -c '%F|%s|%Y|%n' $qp 2>/dev/null; fi; ")
                 }
         }
         val res = Shell.cmd(cmd).exec()

@@ -602,6 +602,7 @@ internal fun EnhancedArtifactPreviewDialog(
     diffLines: List<FileDiffLine> = emptyList(),
     addedLines: Int = 0,
     removedLines: Int = 0,
+    onRefresh: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -691,6 +692,22 @@ internal fun EnhancedArtifactPreviewDialog(
                                 color = muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (onRefresh != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(onSurface.copy(alpha = 0.08f))
+                                .clickable(onClick = onRefresh)
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "刷新",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = primary
                             )
                         }
                     }

@@ -122,8 +122,14 @@ import io.github.comicfly.agyd.R
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
 import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
 import io.github.comicfly.agyd.data.protocol.AccountQuotaState
+import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.ApprovalOption
 import io.github.comicfly.agyd.data.protocol.ApprovalPayload
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
 import io.github.comicfly.agyd.data.protocol.CoordinateMapper
 import io.github.comicfly.agyd.data.protocol.InputOverlayEvent
@@ -273,6 +279,7 @@ fun ChatScreen(
             }
             is DisplayTimelineEntry.ProcessGroup -> last.items.size
             is DisplayTimelineEntry.SystemNoticeGroup -> last.items.size
+            is DisplayTimelineEntry.InteractiveQuestionForm -> last.questions.size
             is DisplayTimelineEntry.TurnFileChangesSummary -> last.files.size
             is DisplayTimelineEntry.TurnUsageFooter -> last.turnNumber
             null -> 0
@@ -422,8 +429,18 @@ fun ChatScreen(
                             onOpenImage = { onIntent(AgydIntent.OpenFullScreenImage(item)) },
                             onOpenFilePreview = { path, name ->
                                 onIntent(
-                                    if (isRemote) AgydIntent.OpenRemoteArtifactPreview(path, name)
-                                    else AgydIntent.OpenArtifactPreview(path, name)
+                                    if (isRemote) AgydIntent.OpenRemoteArtifactPreview(path, name, sourceCardId = item.id)
+                                    else AgydIntent.OpenArtifactPreview(path, name, sourceCardId = item.id)
+                                )
+                            },
+                            onOpenTaskLog = { logPath ->
+                                onIntent(
+                                    AgydIntent.OpenBackgroundTaskOutput(
+                                        title = item.title.ifBlank { item.toolName },
+                                        logPath = logPath,
+                                        fallbackOutput = item.outputText,
+                                        isRemote = isRemote
+                                    )
                                 )
                             },
                             onInspectSubagent = {
@@ -440,7 +457,12 @@ fun ChatScreen(
                             }
                         )
                         is ChatTimelineItem.CompactionNotice -> CompactionNoticeCard(item)
-                        is ChatTimelineItem.TodoChecklistCard -> TodoChecklistCardRow(item)
+                        is ChatTimelineItem.TodoChecklistCard -> {
+                            val lastUserIdx = activeTimeline.indexOfLast { it is ChatTimelineItem.UserParagraph }
+                            val itemIdx = activeTimeline.indexOfFirst { it.id == item.id }
+                            val isActiveTodoTurn = isCurrentSessionTurnActive && itemIdx > lastUserIdx
+                            TodoChecklistCardRow(card = item, isActiveTurn = isActiveTodoTurn)
+                        }
                         is ChatTimelineItem.SystemNotice -> SystemNoticeRow(
                             id = item.id,
                             notices = listOf(item),
@@ -457,6 +479,16 @@ fun ChatScreen(
                         onToggleThinking = { onIntent(AgydIntent.ToggleThinkingBlock(it)) },
                         onToggleTool = { onIntent(AgydIntent.ToggleToolCard(it)) },
                         onOpenImage = { onIntent(AgydIntent.OpenFullScreenImage(it)) },
+                        onOpenTaskLog = { card, logPath ->
+                            onIntent(
+                                AgydIntent.OpenBackgroundTaskOutput(
+                                    title = card.title.ifBlank { card.toolName },
+                                    logPath = logPath,
+                                    fallbackOutput = card.outputText,
+                                    isRemote = isRemote
+                                )
+                            )
+                        },
                         onInspectSubagent = { card ->
                             onIntent(
                                 AgydIntent.OpenSubagentOutput(
@@ -470,12 +502,18 @@ fun ChatScreen(
                             )
                         }
                     )
+                    is DisplayTimelineEntry.InteractiveQuestionForm -> InteractiveQuestionFormCard(
+                        form = entry,
+                        onSubmitAnswer = { answer ->
+                            onIntent(AgydIntent.SendCustomPrompt(answer))
+                        }
+                    )
                     is DisplayTimelineEntry.TurnFileChangesSummary -> TurnFileChangesSummaryCard(
                         summary = entry,
-                        onOpenFilePreview = { path, name ->
+                        onOpenFilePreview = { path, name, sourceCardId ->
                             onIntent(
-                                if (isRemote) AgydIntent.OpenRemoteArtifactPreview(path, name)
-                                else AgydIntent.OpenArtifactPreview(path, name)
+                                if (isRemote) AgydIntent.OpenRemoteArtifactPreview(path, name, sourceCardId = sourceCardId)
+                                else AgydIntent.OpenArtifactPreview(path, name, sourceCardId = sourceCardId)
                             )
                         }
                     )
@@ -537,13 +575,34 @@ fun ChatScreen(
                         isActivelyStreamingReply -> ModelActivityPhase.RESPONDING
                         else -> ModelActivityPhase.WAITING
                     }
+                    val activeBgLogPath = latestBgTask?.logPath
+                        ?: latestRunningTool?.let { extractTaskLogPath(it) }
+                    val canInspectBgOutput = latestBgTask != null || activeBgLogPath != null
+                    val inspectBgFallback = buildString {
+                        latestBgTask?.command?.takeIf { it.isNotBlank() }?.let { append("$ $it\n\n") }
+                        val body = latestBgTask?.outputPreview?.takeIf { it.isNotBlank() }
+                            ?: latestRunningTool?.outputText.orEmpty()
+                        append(body)
+                    }.trim()
                     InlineTurnStatusFooter(
                         phase = effectivePhase,
                         activeToolTitle = effectiveToolTitle,
                         waitingApprovalTitle = waitingApproval?.toolName,
                         backgroundTaskLabel = if (!isCurrentSessionTurnActive || latestRunningTool == null) bgTaskLabel else null,
                         isRemoteWaiting = isRemoteWaiting,
-                        startedAtMs = activeStartedAtMs
+                        startedAtMs = activeStartedAtMs,
+                        onInspectBackgroundOutput = if (canInspectBgOutput) {
+                            {
+                                onIntent(
+                                    AgydIntent.OpenBackgroundTaskOutput(
+                                        title = latestBgTask?.label ?: effectiveToolTitle ?: "后台任务输出",
+                                        logPath = activeBgLogPath,
+                                        fallbackOutput = inspectBgFallback,
+                                        isRemote = isRemote
+                                    )
+                                )
+                            }
+                        } else null
                     )
                 }
             }
@@ -1010,10 +1069,156 @@ fun ChatScreen(
                 }
             }
 
-            BottomGlassInputCapsule(
-                draft = state.inputDraft,
-                hasAttachments = activePendingAttachments.isNotEmpty(),
-                isTurnActive = isCurrentSessionTurnActive,
+            val activeSessionKey = if (isRemote) state.remoteSelectedCascadeId else state.currentSessionId
+            val activeQueuedPrompts = state.queuedPrompts.filter {
+                it.mode == state.controlMode && (it.sessionId == null || it.sessionId == activeSessionKey)
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(0.dp)
+            ) {
+                AnimatedVisibility(
+                    visible = activeQueuedPrompts.isNotEmpty(),
+                    enter = expandVertically(animationSpec = tween(180)) + fadeIn(animationSpec = tween(140)),
+                    exit = shrinkVertically(animationSpec = tween(150)) + fadeOut(animationSpec = tween(120))
+                ) {
+                    val qDark = LocalAgydDarkTheme.current
+                    val qSurface = if (qDark) Color(0xE0181D2B) else Color(0xF2EFF4FF)
+                    val qBorder = MiuixTheme.colorScheme.primary.copy(alpha = if (qDark) 0.42f else 0.28f)
+                    val qShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 6.dp, bottomEnd = 6.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp)
+                            .clip(qShape)
+                            .background(qSurface)
+                            .border(0.75.dp, qBorder, qShape)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(MiuixTheme.colorScheme.primary)
+                                )
+                                Text(
+                                    text = "已挂起待发送（${activeQueuedPrompts.size}）· 本轮结束后自动发送",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (activeQueuedPrompts.size > 1) {
+                                Text(
+                                    text = "全部撤回",
+                                    fontSize = 11.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .clickable { onIntent(AgydIntent.ClearQueuedPrompts) }
+                                )
+                            }
+                        }
+                        activeQueuedPrompts.forEach { queued ->
+                            val preview = buildString {
+                                if (queued.attachments.isNotEmpty()) {
+                                    append(queued.attachments.joinToString(" ") { "📎 ${it.displayName}" })
+                                    if (queued.text.isNotBlank()) append(" · ")
+                                }
+                                append(queued.text)
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        MiuixTheme.colorScheme.onSurface.copy(alpha = if (qDark) 0.06f else 0.045f)
+                                    )
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = preview,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 17.sp,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MiuixTheme.colorScheme.primary.copy(alpha = if (qDark) 0.24f else 0.14f))
+                                            .clickable { onIntent(AgydIntent.SendQueuedPromptNow(queued.id)) }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "立即发送",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MiuixTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MiuixTheme.colorScheme.onSurface.copy(alpha = if (qDark) 0.10f else 0.07f))
+                                            .clickable { onIntent(AgydIntent.EditQueuedPrompt(queued.id)) }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "编辑",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(AgydColors.RiskCritical.copy(alpha = if (qDark) 0.18f else 0.11f))
+                                            .clickable { onIntent(AgydIntent.RemoveQueuedPrompt(queued.id)) }
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "撤回",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = AgydColors.RiskCritical
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                BottomGlassInputCapsule(
+                    draft = state.inputDraft,
+                    hasAttachments = activePendingAttachments.isNotEmpty(),
+                    hasDockedQueue = activeQueuedPrompts.isNotEmpty(),
+                    isTurnActive = isCurrentSessionTurnActive,
+                    isRemote = isRemote,
                 modelIdOrName = activeSessionConfig.currentModelValue
                     ?: activeSessionConfig.currentModelName
                     ?: "gemini",
@@ -1045,9 +1250,10 @@ fun ChatScreen(
                         if (isRemote) AgydIntent.RefreshRemoteUsage else AgydIntent.RefreshSessionUsage
                     )
                 },
-                onSend = { onIntent(AgydIntent.SendPrompt) },
-                onStop = { onIntent(AgydIntent.EmergencyStop) }
-            )
+                    onSend = { onIntent(AgydIntent.SendPrompt) },
+                    onStop = { onIntent(AgydIntent.EmergencyStop) }
+                )
+            }
         }
 
         if (showApprovalModeDialog) {
@@ -1258,6 +1464,7 @@ fun ChatScreen(
     val previewImageBytes = state.previewArtifactImageBytes
     val previewDiffLines = state.previewArtifactDiffLines
     if (previewTitle != null && (previewContent != null || previewImageBytes != null || previewDiffLines.isNotEmpty())) {
+        val canRefreshPreview = !state.previewArtifactPath.isNullOrBlank()
         EnhancedArtifactPreviewDialog(
             path = state.previewArtifactPath.orEmpty(),
             title = previewTitle,
@@ -1266,6 +1473,9 @@ fun ChatScreen(
             diffLines = previewDiffLines,
             addedLines = state.previewArtifactAddedLines,
             removedLines = state.previewArtifactRemovedLines,
+            onRefresh = if (canRefreshPreview) {
+                { onIntent(AgydIntent.RefreshArtifactPreview) }
+            } else null,
             onDismiss = { onIntent(AgydIntent.CloseArtifactPreview) }
         )
     }
@@ -1711,7 +1921,8 @@ private fun InlineTurnStatusFooter(
     waitingApprovalTitle: String? = null,
     backgroundTaskLabel: String? = null,
     isRemoteWaiting: Boolean = false,
-    startedAtMs: Long? = null
+    startedAtMs: Long? = null,
+    onInspectBackgroundOutput: (() -> Unit)? = null
 ) {
     val isDark = LocalAgydDarkTheme.current
     val pulse = rememberInfiniteTransition(label = "phase_pulse")
@@ -1781,6 +1992,13 @@ private fun InlineTurnStatusFooter(
                     color = dotColor.copy(alpha = if (isDark) 0.30f else 0.24f),
                     shape = RoundedCornerShape(14.dp)
                 )
+                .then(
+                    if (onInspectBackgroundOutput != null) {
+                        Modifier.clickable(onClick = onInspectBackgroundOutput)
+                    } else {
+                        Modifier
+                    }
+                )
                 .padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1797,8 +2015,17 @@ private fun InlineTurnStatusFooter(
                 fontWeight = FontWeight.Medium,
                 color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.92f),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            if (onInspectBackgroundOutput != null) {
+                Text(
+                    text = "查看输出 ›",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.primary
+                )
+            }
         }
     }
 }
@@ -1810,7 +2037,9 @@ internal data class TurnChangedFileSummary(
     val isCreate: Boolean,
     val addedLines: Int,
     val removedLines: Int,
-    val editCount: Int = 1
+    val editCount: Int = 1,
+    val isCumulative: Boolean = false,
+    val lastCardId: String? = null
 )
 
 internal sealed interface DisplayTimelineEntry {
@@ -1832,6 +2061,15 @@ internal sealed interface DisplayTimelineEntry {
         val id: String,
         val items: List<ChatTimelineItem.SystemNotice>,
         val isError: Boolean
+    ) : DisplayTimelineEntry {
+        override val key: String = id
+    }
+
+    data class InteractiveQuestionForm(
+        val id: String,
+        val callId: String,
+        val questions: List<InteractiveQuestionItem>,
+        val isAnswered: Boolean
     ) : DisplayTimelineEntry {
         override val key: String = id
     }
@@ -1914,30 +2152,60 @@ internal fun buildDisplayTimelineEntries(
     var currentUserTurnIdx = -1
     var hasReplyInCurrentTurn = false
     val currentTurnFileChanges = LinkedHashMap<String, TurnChangedFileSummary>()
+    var pendingQuestionCard: Pair<ChatTimelineItem.ToolCard, List<InteractiveQuestionItem>>? = null
+
+    fun flushPendingQuestionForm(isAnswered: Boolean) {
+        val pair = pendingQuestionCard ?: return
+        pendingQuestionCard = null
+        result.add(
+            DisplayTimelineEntry.InteractiveQuestionForm(
+                id = "askq-${pair.first.id}",
+                callId = pair.first.callId,
+                questions = pair.second,
+                isAnswered = isAnswered
+            )
+        )
+    }
 
     fun recordTurnFileChange(card: ChatTimelineItem.ToolCard) {
         val rawPath = card.fileEditPath?.trim()?.takeIf { it.isNotBlank() } ?: return
-        val normalized = rawPath.replace('\\', '/')
-        val mapKey = normalized.lowercase()
-        val fileName = normalized.substringAfterLast('/').ifBlank { card.title.ifBlank { rawPath } }
+        val decoded = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.decodeFileUriToPath(rawPath)
+        val normalized = decoded.replace('\\', '/')
+        val mapKey = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.normalizePathForMatch(decoded)
+        val fileName = normalized.substringAfterLast('/').ifBlank { card.title.ifBlank { decoded } }
         val parentDir = normalized.substringBeforeLast('/', "").takeIf { it.isNotBlank() && it != normalized }
         val existing = currentTurnFileChanges[mapKey]
         if (existing != null) {
+            val useMaxInsteadOfSum = existing.isCumulative || card.fileEditDiffIsCumulative
+            val nextAdded = if (useMaxInsteadOfSum) {
+                maxOf(existing.addedLines, card.fileEditAddedLines)
+            } else {
+                existing.addedLines + card.fileEditAddedLines
+            }
+            val nextRemoved = if (useMaxInsteadOfSum) {
+                maxOf(existing.removedLines, card.fileEditRemovedLines)
+            } else {
+                existing.removedLines + card.fileEditRemovedLines
+            }
             currentTurnFileChanges[mapKey] = existing.copy(
                 isCreate = existing.isCreate || card.fileEditIsCreate,
-                addedLines = existing.addedLines + card.fileEditAddedLines,
-                removedLines = existing.removedLines + card.fileEditRemovedLines,
-                editCount = existing.editCount + 1
+                addedLines = nextAdded,
+                removedLines = nextRemoved,
+                editCount = existing.editCount + 1,
+                isCumulative = useMaxInsteadOfSum,
+                lastCardId = if (card.fileEditDiffLines.isNotEmpty() || existing.lastCardId == null) card.id else existing.lastCardId
             )
         } else {
             currentTurnFileChanges[mapKey] = TurnChangedFileSummary(
-                path = rawPath,
+                path = decoded,
                 fileName = fileName,
                 parentDir = parentDir,
                 isCreate = card.fileEditIsCreate,
                 addedLines = card.fileEditAddedLines,
                 removedLines = card.fileEditRemovedLines,
-                editCount = 1
+                editCount = 1,
+                isCumulative = card.fileEditDiffIsCumulative,
+                lastCardId = card.id
             )
         }
     }
@@ -1980,6 +2248,7 @@ internal fun buildDisplayTimelineEntries(
         when {
             current is ChatTimelineItem.UserParagraph -> {
                 flushProcessBuffer()
+                flushPendingQuestionForm(isAnswered = true)
                 appendTurnFooterIfReady(isLastTurn = false)
                 currentTurnFileChanges.clear()
                 currentUserTurnIdx++
@@ -2054,6 +2323,11 @@ internal fun buildDisplayTimelineEntries(
 
             isCollapsibleProcessItem(current) -> {
                 hasReplyInCurrentTurn = true
+                if (current is ChatTimelineItem.ToolCard && isAskQuestionToolCard(current)) {
+                    parseAskQuestionItems(current.inputText)?.let { qs ->
+                        pendingQuestionCard = current to qs
+                    }
+                }
                 processBuffer.add(current)
             }
 
@@ -2071,6 +2345,7 @@ internal fun buildDisplayTimelineEntries(
         idx++
     }
     flushProcessBuffer(isTrailingTail = true)
+    flushPendingQuestionForm(isAnswered = false)
     appendTurnFooterIfReady(isLastTurn = true)
     return result
 }
@@ -2082,66 +2357,67 @@ private fun recordAssistantMentionedFileChanges(
     targetMap: LinkedHashMap<String, TurnChangedFileSummary>
 ) {
     if (assistantText.isBlank() || !assistantText.contains("file://")) return
-    val lower = assistantText.lowercase()
-    val mentionsCreate = assistantText.contains("已创建") ||
-        assistantText.contains("已新建") ||
-        assistantText.contains("新建了") ||
-        assistantText.contains("创建了") ||
-        assistantText.contains("已生成") ||
-        assistantText.contains("已写入") ||
-        lower.contains("created file") ||
-        lower.contains("created ") ||
-        lower.contains("wrote ")
-    val mentionsEdit = assistantText.contains("已修改") ||
-        assistantText.contains("修改了") ||
-        assistantText.contains("已更新") ||
-        assistantText.contains("更新了") ||
-        assistantText.contains("已将") ||
-        assistantText.contains("已编辑") ||
-        lower.contains("modified ") ||
-        lower.contains("updated ") ||
-        lower.contains("edited ")
-    if (!mentionsCreate && !mentionsEdit) return
+    // Only scan individual lines that both reference a file:// link AND describe creating/modifying it,
+    // so read-only file citations never generate spurious 0-diff entries.
+    assistantText.lineSequence().forEach { line ->
+        if (!line.contains("file://")) return@forEach
+        val low = line.lowercase()
+        val lineCreate = line.contains("已创建") ||
+            line.contains("已新建") ||
+            line.contains("新建了") ||
+            line.contains("创建了") ||
+            line.contains("已生成") ||
+            line.contains("已写入") ||
+            low.contains("created file") ||
+            low.contains("created ") ||
+            low.contains("wrote ")
+        val lineEdit = line.contains("已修改") ||
+            line.contains("修改了") ||
+            line.contains("已更新") ||
+            line.contains("更新了") ||
+            line.contains("已编辑") ||
+            low.contains("modified ") ||
+            low.contains("updated ") ||
+            low.contains("edited ")
+        if (!lineCreate && !lineEdit) return@forEach
 
-    ASSISTANT_FILE_LINK_REGEX.findAll(assistantText).forEach { match ->
-        val label = match.groupValues[1].trim()
-        val rawUri = match.groupValues[2].trim()
-        val decodedRaw = runCatching {
-            java.net.URLDecoder.decode(rawUri, "UTF-8")
-        }.getOrDefault(rawUri).substringBefore('#')
-        val cleanPath = when {
-            decodedRaw.startsWith("file:///") -> {
-                val rest = decodedRaw.removePrefix("file:///")
-                if (rest.length >= 2 && rest[1] == ':') rest else "/$rest"
+        ASSISTANT_FILE_LINK_REGEX.findAll(line).forEach { match ->
+            val label = match.groupValues[1].trim()
+            val rawUri = match.groupValues[2].trim()
+            val cleanPath = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.decodeFileUriToPath(rawUri)
+            if (cleanPath.isBlank()) return@forEach
+            val pathNorm = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.normalizePathForMatch(cleanPath)
+            if (pathNorm.contains("/.system_generated/") ||
+                pathNorm.endsWith(".tmp") ||
+                pathNorm.endsWith(".log")
+            ) {
+                return@forEach
             }
-            else -> decodedRaw.removePrefix("file://")
-        }.trim()
-        if (cleanPath.isBlank()) return@forEach
-        val pathLower = cleanPath.replace('\\', '/').lowercase()
-        if (pathLower.contains("/.system_generated/") ||
-            pathLower.endsWith(".tmp") ||
-            pathLower.endsWith(".log")
-        ) {
-            return@forEach
+            val alreadyPresent = targetMap.keys.any { k ->
+                k == pathNorm || k.endsWith("/$pathNorm") || pathNorm.endsWith("/$k")
+            }
+            if (alreadyPresent) return@forEach
+            val normalized = cleanPath.replace('\\', '/')
+            val fileName = label.ifBlank { normalized.substringAfterLast('/').ifBlank { normalized } }
+            val parentDir = normalized.substringBeforeLast('/', "").takeIf { it.isNotBlank() && it != normalized }
+            targetMap[pathNorm] = TurnChangedFileSummary(
+                path = cleanPath,
+                fileName = fileName,
+                parentDir = parentDir,
+                isCreate = lineCreate && !lineEdit,
+                addedLines = 0,
+                removedLines = 0,
+                editCount = 1
+            )
         }
-        if (targetMap.containsKey(pathLower)) return@forEach
-        val normalized = cleanPath.replace('\\', '/')
-        val fileName = label.ifBlank { normalized.substringAfterLast('/').ifBlank { normalized } }
-        val parentDir = normalized.substringBeforeLast('/', "").takeIf { it.isNotBlank() && it != normalized }
-        targetMap[pathLower] = TurnChangedFileSummary(
-            path = cleanPath,
-            fileName = fileName,
-            parentDir = parentDir,
-            isCreate = mentionsCreate && !mentionsEdit,
-            addedLines = 0,
-            removedLines = 0,
-            editCount = 1
-        )
     }
 }
 
 @Composable
-private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
+private fun TodoChecklistCardRow(
+    card: ChatTimelineItem.TodoChecklistCard,
+    isActiveTurn: Boolean = false
+) {
     val isDark = LocalAgydDarkTheme.current
     val primary = MiuixTheme.colorScheme.primary
     val onSurface = MiuixTheme.colorScheme.onSurface
@@ -2151,11 +2427,12 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
 
     val parsedSteps = remember(card.steps) {
         card.steps.map { step ->
-            val status = when (step.status.lowercase()) {
-                "done", "completed", "complete", "finished" -> TaskItemStatus.DONE
-                "in_progress", "in-progress", "running", "active" -> TaskItemStatus.IN_PROGRESS
-                "skipped", "cancelled", "canceled" -> TaskItemStatus.CANCELLED
-                "failed", "error" -> TaskItemStatus.FAILED
+            val low = step.status.trim().lowercase()
+            val status = when {
+                low.contains("done") || low.contains("complet") || low.contains("finish") -> TaskItemStatus.DONE
+                low.contains("progress") || low.contains("running") || low.contains("active") -> TaskItemStatus.IN_PROGRESS
+                low.contains("skip") || low.contains("cancel") -> TaskItemStatus.CANCELLED
+                low.contains("fail") || low.contains("error") -> TaskItemStatus.FAILED
                 else -> TaskItemStatus.PENDING
             }
             step.title to status
@@ -2165,6 +2442,8 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
     val doneCount = parsedSteps.count { it.second == TaskItemStatus.DONE }
     val inProgressCount = parsedSteps.count { it.second == TaskItemStatus.IN_PROGRESS }
     val progressFrac = if (total > 0) (doneCount.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+    var userCollapsed by remember(card.id) { mutableStateOf<Boolean?>(null) }
+    val expanded = userCollapsed ?: (isActiveTurn || total <= 6 || doneCount < total)
 
     Column(
         modifier = Modifier
@@ -2176,7 +2455,9 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
         verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { userCollapsed = !expanded },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -2190,7 +2471,7 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
                     fontWeight = FontWeight.SemiBold,
                     color = onSurface
                 )
-                if (inProgressCount > 0) {
+                if (isActiveTurn && inProgressCount > 0) {
                     Text(
                         text = "$inProgressCount 进行中",
                         fontSize = 10.5.sp,
@@ -2201,14 +2482,31 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
                             .background(primary.copy(alpha = 0.12f))
                             .padding(horizontal = 6.dp, vertical = 1.dp)
                     )
+                } else if (total > 0 && doneCount == total) {
+                    Text(
+                        text = "全部完成",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = doneGreen,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(doneGreen.copy(alpha = 0.13f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
                 }
             }
-            Text(
-                text = "$doneCount / $total",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (doneCount == total && total > 0) doneGreen else muted
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "$doneCount / $total",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (doneCount == total && total > 0) doneGreen else muted
+                )
+                GroupChevronGlyph(expanded = expanded, color = muted)
+            }
         }
 
         Box(
@@ -2229,29 +2527,40 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            parsedSteps.forEach { (stepTitle, status) ->
-                val isDoneOrCancelled = status == TaskItemStatus.DONE || status == TaskItemStatus.CANCELLED
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(modifier = Modifier.padding(top = 2.dp)) {
-                        TaskStatusGlyph(
-                            status = status,
-                            primaryColor = primary,
-                            mutedColor = muted
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(animationSpec = tween(180)) + fadeIn(animationSpec = tween(140)),
+            exit = shrinkVertically(animationSpec = tween(150)) + fadeOut(animationSpec = tween(120))
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                parsedSteps.forEach { (stepTitle, rawStatus) ->
+                    val status = if (!isActiveTurn && rawStatus == TaskItemStatus.IN_PROGRESS) {
+                        TaskItemStatus.PENDING
+                    } else {
+                        rawStatus
+                    }
+                    val isDoneOrCancelled = status == TaskItemStatus.DONE || status == TaskItemStatus.CANCELLED
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Box(modifier = Modifier.padding(top = 2.dp)) {
+                            TaskStatusGlyph(
+                                status = status,
+                                primaryColor = primary,
+                                mutedColor = muted
+                            )
+                        }
+                        Text(
+                            text = stepTitle,
+                            fontSize = 13.5.sp,
+                            lineHeight = 19.5.sp,
+                            fontWeight = if (status == TaskItemStatus.IN_PROGRESS) FontWeight.Medium else FontWeight.Normal,
+                            color = if (isDoneOrCancelled) muted else onSurface,
+                            modifier = Modifier.weight(1f)
                         )
                     }
-                    Text(
-                        text = stepTitle,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.5.sp,
-                        fontWeight = if (status == TaskItemStatus.IN_PROGRESS) FontWeight.Medium else FontWeight.Normal,
-                        color = if (isDoneOrCancelled) muted else onSurface,
-                        modifier = Modifier.weight(1f)
-                    )
                 }
             }
         }
@@ -2261,7 +2570,7 @@ private fun TodoChecklistCardRow(card: ChatTimelineItem.TodoChecklistCard) {
 @Composable
 private fun TurnFileChangesSummaryCard(
     summary: DisplayTimelineEntry.TurnFileChangesSummary,
-    onOpenFilePreview: (path: String, name: String) -> Unit
+    onOpenFilePreview: (path: String, name: String, sourceCardId: String?) -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
     val onSurface = MiuixTheme.colorScheme.onSurface
@@ -2382,7 +2691,7 @@ private fun TurnFileChangesSummaryCard(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(onSurface.copy(alpha = if (isDark) 0.045f else 0.032f))
-                            .clickable { onOpenFilePreview(file.path, file.fileName) }
+                            .clickable { onOpenFilePreview(file.path, file.fileName, file.lastCardId) }
                             .padding(horizontal = 9.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -2568,6 +2877,7 @@ internal enum class ToolWorkFamily(val label: String, val icon: String) {
     FILE_EDIT("编辑文件", "✏️"),
     SEARCH("搜索", "🔍"),
     COMMAND("执行命令", "⌘"),
+    QUESTION("交互提问", "❓"),
     MCP("MCP 工具", "🔌"),
     SUBAGENT("子代理", "🤖"),
     GENERIC("工具调用", "🔧")
@@ -2575,6 +2885,7 @@ internal enum class ToolWorkFamily(val label: String, val icon: String) {
 
 internal fun classifyToolWorkFamily(card: ChatTimelineItem.ToolCard): ToolWorkFamily {
     if (isSubagentToolCard(card)) return ToolWorkFamily.SUBAGENT
+    if (isAskQuestionToolCard(card)) return ToolWorkFamily.QUESTION
     val kindLow = card.kind?.lowercase().orEmpty()
     val nameLow = (card.toolName + " " + card.title).lowercase()
     return when {
@@ -2744,6 +3055,7 @@ private fun CollapsibleProcessGroupCard(
     onToggleThinking: (String) -> Unit,
     onToggleTool: (String) -> Unit,
     onOpenImage: (ChatTimelineItem.ToolCard) -> Unit,
+    onOpenTaskLog: (ChatTimelineItem.ToolCard, String) -> Unit = { _, _ -> },
     onInspectSubagent: (ChatTimelineItem.ToolCard) -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -2759,15 +3071,19 @@ private fun CollapsibleProcessGroupCard(
         group.items.filterIsInstance<ChatTimelineItem.ToolCard>()
     }
 
-    val runningThinking = thinkingBlocks.lastOrNull { it.isThinking }
-    val runningTool = toolCards.lastOrNull { card ->
-        val s = card.stage.lowercase()
-        s !in setOf("completed", "done", "succeeded", "failed", "error", "denied", "cancelled")
+    val runningThinking = if (group.isActiveGroup) thinkingBlocks.lastOrNull { it.isThinking } else null
+    val runningTool = if (group.isActiveGroup) {
+        toolCards.lastOrNull { card ->
+            val s = card.stage.lowercase()
+            s !in setOf("completed", "done", "succeeded", "failed", "error", "denied", "cancelled")
+        }
+    } else {
+        null
     }
     val hasFailedTool = toolCards.any { card ->
         card.stage.lowercase() in setOf("failed", "error", "denied", "cancelled")
     }
-    val hasWaitingTool = toolCards.any { card ->
+    val hasWaitingTool = group.isActiveGroup && toolCards.any { card ->
         card.stage.lowercase().contains("waiting")
     }
     val isRunning = group.isActiveGroup || runningThinking != null || runningTool != null
@@ -2951,6 +3267,7 @@ private fun CollapsibleProcessGroupCard(
                                         row.cards.forEach { card ->
                                             CompactProcessToolRow(
                                                 card = card,
+                                                isGroupActive = group.isActiveGroup,
                                                 onToggle = { onToggleTool(card.id) },
                                                 onOpenImage = { onOpenImage(card) },
                                                 onInspectSubagent = { onInspectSubagent(card) }
@@ -3023,8 +3340,10 @@ private fun CollapsibleProcessGroupCard(
                         is ChatTimelineItem.ToolCard -> {
                             CompactProcessToolRow(
                                 card = step,
+                                isGroupActive = group.isActiveGroup,
                                 onToggle = { onToggleTool(step.id) },
                                 onOpenImage = { onOpenImage(step) },
+                                onOpenTaskLog = { logPath -> onOpenTaskLog(step, logPath) },
                                 onInspectSubagent = { onInspectSubagent(step) }
                             )
                         }
@@ -3037,11 +3356,26 @@ private fun CollapsibleProcessGroupCard(
     }
 }
 
+private val TASK_LOG_PATH_REGEX = Regex(
+    """(?:Task logs are available at|Log):\s*(file://[^\s"'<>]+|/[A-Za-z0-9._/\-:@%]+|[A-Za-z]:\\[^\s"'<>]+)""",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun extractTaskLogPath(card: ChatTimelineItem.ToolCard): String? {
+    card.backgroundLogPath?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+    val match = TASK_LOG_PATH_REGEX.find(card.outputText)?.groupValues?.getOrNull(1)
+        ?: return null
+    return io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.decodeFileUriToPath(match)
+        .takeIf { it.isNotBlank() }
+}
+
 @Composable
 private fun CompactProcessToolRow(
     card: ChatTimelineItem.ToolCard,
+    isGroupActive: Boolean = false,
     onToggle: () -> Unit,
     onOpenImage: () -> Unit,
+    onOpenTaskLog: (String) -> Unit = {},
     onInspectSubagent: () -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -3052,13 +3386,20 @@ private fun CompactProcessToolRow(
     val isSubagent = remember(card.id, card.kind, card.toolName, card.title, card.inputText, card.outputText) {
         isSubagentToolCard(card)
     }
-    val displayTitle = remember(card.id, card.inputText, card.title, card.toolName) {
-        if (isSubagent) extractSubagentDisplayTitle(card) else card.title.ifBlank { card.toolName }
+    val parsedQuestions = remember(card.id, card.toolName, card.title, card.inputText) {
+        if (isAskQuestionToolCard(card)) parseAskQuestionItems(card.inputText) else null
+    }
+    val displayTitle = remember(card.id, card.inputText, card.title, card.toolName, parsedQuestions) {
+        when {
+            parsedQuestions != null -> "交互提问（${parsedQuestions.size} 题）"
+            isSubagent -> extractSubagentDisplayTitle(card)
+            else -> card.title.ifBlank { card.toolName }
+        }
     }
     val stageLower = card.stage.lowercase()
     val isFailed = stageLower in setOf("failed", "error", "denied", "cancelled")
-    val isDone = stageLower in setOf("completed", "done", "succeeded")
-    val isRunning = !isDone && !isFailed
+    val isDone = !isGroupActive || stageLower in setOf("completed", "done", "succeeded")
+    val isRunning = isGroupActive && !isDone && !isFailed
     val statusColor = when {
         isFailed -> AgydColors.RiskCritical
         isDone -> AgydColors.StatusConnected
@@ -3069,17 +3410,32 @@ private fun CompactProcessToolRow(
             ?: card.finishedAtMs?.let { (it - card.startedAtMs).takeIf { d -> d >= 100L } }
         dur?.let { formatDurationMs(it) }
     } else null
-    val icon = when (card.kind?.lowercase()) {
-        "subagent" -> "🤖"
-        "execute", "command", "shell" -> "⌘"
-        "read" -> "📄"
-        "edit", "write" -> "✏️"
-        "delete" -> "🗑️"
-        "search" -> "🔍"
-        "fetch", "web" -> "🌐"
-        else -> if (isSubagent) "🤖" else "🔧"
+    val icon = when {
+        parsedQuestions != null -> "❓"
+        card.kind?.lowercase() == "subagent" -> "🤖"
+        card.kind?.lowercase() in setOf("execute", "command", "shell") -> "⌘"
+        card.kind?.lowercase() == "read" -> "📄"
+        card.kind?.lowercase() in setOf("edit", "write") -> "✏️"
+        card.kind?.lowercase() == "delete" -> "🗑️"
+        card.kind?.lowercase() == "search" -> "🔍"
+        card.kind?.lowercase() in setOf("fetch", "web") -> "🌐"
+        isSubagent -> "🤖"
+        else -> "🔧"
     }
-    val hasDetails = card.inputText.isNotBlank() || card.outputText.isNotBlank() || card.locations.isNotEmpty()
+    val displayInputText = remember(card.inputText, parsedQuestions) {
+        if (parsedQuestions != null) {
+            parsedQuestions.mapIndexed { idx, q ->
+                val modeTag = if (q.isMultiSelect) "（多选）" else "（单选）"
+                "${idx + 1}. ${q.question}$modeTag"
+            }.joinToString("\n")
+        } else {
+            card.inputText
+        }
+    }
+    val taskLogPath = remember(card.id, card.backgroundLogPath, card.outputText) {
+        extractTaskLogPath(card)
+    }
+    val hasDetails = displayInputText.isNotBlank() || card.outputText.isNotBlank() || card.locations.isNotEmpty()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -3089,8 +3445,12 @@ private fun CompactProcessToolRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = hasDetails || isSubagent) {
-                    if (isSubagent && !hasDetails) onInspectSubagent() else onToggle()
+                .clickable(enabled = hasDetails || isSubagent || taskLogPath != null) {
+                    when {
+                        isSubagent && !hasDetails -> onInspectSubagent()
+                        !hasDetails && taskLogPath != null -> onOpenTaskLog(taskLogPath)
+                        else -> onToggle()
+                    }
                 }
                 .padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -3116,6 +3476,18 @@ private fun CompactProcessToolRow(
                         .clip(RoundedCornerShape(6.dp))
                         .background(primary.copy(alpha = 0.12f))
                         .clickable(onClick = onInspectSubagent)
+                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                )
+            } else if (taskLogPath != null) {
+                Text(
+                    text = if (isRunning) "实时日志 ›" else "日志 ›",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(primary.copy(alpha = 0.12f))
+                        .clickable { onOpenTaskLog(taskLogPath) }
                         .padding(horizontal = 6.dp, vertical = 1.dp)
                 )
             }
@@ -3155,23 +3527,30 @@ private fun CompactProcessToolRow(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (card.inputText.isNotBlank()) {
+                if (displayInputText.isNotBlank()) {
                     Text(
-                        text = card.inputText.trim().take(600),
+                        text = displayInputText.trim().take(600),
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = if (parsedQuestions != null) FontFamily.Default else FontFamily.Monospace,
                         color = muted
                     )
                 }
                 if (card.outputText.isNotBlank()) {
-                    Text(
-                        text = card.outputText.trim().take(1200),
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = onSurface.copy(alpha = 0.82f)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = card.outputText.trim().take(3600),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = onSurface.copy(alpha = 0.82f)
+                        )
+                    }
                 }
             }
         }
@@ -3350,10 +3729,14 @@ private fun ToolExecutionCard(
     onToggle: () -> Unit,
     onOpenImage: () -> Unit,
     onOpenFilePreview: (path: String, name: String) -> Unit = { _, _ -> },
+    onOpenTaskLog: (String) -> Unit = {},
     onInspectSubagent: () -> Unit = {}
 ) {
     val isSubagent = remember(card.id, card.kind, card.toolName, card.title, card.inputText, card.outputText) {
         isSubagentToolCard(card)
+    }
+    val taskLogPath = remember(card.id, card.backgroundLogPath, card.outputText) {
+        extractTaskLogPath(card)
     }
     val subagentTitle = remember(card.id, card.inputText, card.title) {
         if (isSubagent) extractSubagentDisplayTitle(card) else card.title.ifBlank { card.toolName }
@@ -3462,6 +3845,21 @@ private fun ToolExecutionCard(
                             color = MiuixTheme.colorScheme.primary
                         )
                     }
+                } else if (taskLogPath != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                            .clickable { onOpenTaskLog(taskLogPath) }
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (isRunning) "实时日志 ›" else "查看日志 ›",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.primary
+                        )
+                    }
                 } else if (card.inputText.isNotBlank() || card.outputText.isNotBlank() || card.locations.isNotEmpty()) {
                     Text(
                         text = if (card.expanded) stringResource(R.string.common_hide) else stringResource(R.string.common_show),
@@ -3554,6 +3952,8 @@ private fun FileEditDiffCard(
         MiuixTheme.colorScheme.primary.copy(alpha = 0.15f)
     }
     val badgeTextColor = if (card.fileEditIsCreate) addColor else MiuixTheme.colorScheme.primary
+    val inlinePreviewLimit = 5
+    val hasExpandableDiff = card.fileEditDiffLines.size > inlinePreviewLimit
     val hasDiffContent = card.fileEditDiffLines.isNotEmpty() || card.outputText.isNotBlank()
 
     AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
@@ -3565,7 +3965,10 @@ private fun FileEditDiffCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
-                        if (hasDiffContent) onToggle() else onOpenFilePreview(fullPath, fileName)
+                        when {
+                            hasExpandableDiff -> onToggle()
+                            else -> onOpenFilePreview(fullPath, fileName)
+                        }
                     },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
@@ -3631,12 +4034,11 @@ private fun FileEditDiffCard(
                         color = statusColor
                     )
                 }
-                if (hasDiffContent) {
+                if (hasExpandableDiff) {
                     Text(
                         text = when {
                             card.expanded -> "收起"
-                            card.fileEditDiffLines.isEmpty() -> "详情"
-                            card.fileEditIsCreate -> "内容"
+                            card.fileEditIsCreate -> "展开"
                             else -> "差异"
                         },
                         fontSize = 11.sp,
@@ -3644,7 +4046,7 @@ private fun FileEditDiffCard(
                     )
                 } else if (!isRunning) {
                     Text(
-                        text = "查看",
+                        text = "查看 ›",
                         fontSize = 11.sp,
                         color = MiuixTheme.colorScheme.primary,
                         modifier = Modifier.clickable { onOpenFilePreview(fullPath, fileName) }
@@ -3682,7 +4084,6 @@ private fun FileEditDiffCard(
             }
 
             if (card.fileEditDiffLines.isNotEmpty()) {
-                val inlinePreviewLimit = 8
                 val allLines = card.fileEditDiffLines
                 val collapsedPreview = remember(allLines) {
                     val changedStart = allLines.indexOfFirst {
@@ -4442,8 +4843,11 @@ private fun FloatingApprovalGlassBar(
 }
 
 private fun formatFileSize(bytes: Long): String = when {
+    bytes < 0L -> "—"
+    bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
     bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
-    bytes >= 1024L -> "${bytes / 1024L} KB"
+    bytes >= 100L * 1024L -> "${bytes / 1024L} KB"
+    bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
     else -> "$bytes B"
 }
 
@@ -4687,7 +5091,9 @@ private fun FullSuWarningDialog(
 private fun BottomGlassInputCapsule(
     draft: String,
     hasAttachments: Boolean,
+    hasDockedQueue: Boolean = false,
     isTurnActive: Boolean,
+    isRemote: Boolean,
     modelIdOrName: String,
     modelLabel: String,
     thoughtLevel: String?,
@@ -4720,7 +5126,11 @@ private fun BottomGlassInputCapsule(
 
     AgydForegroundGlassCapsule(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp)
+        shape = if (hasDockedQueue) {
+            RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp, bottomStart = 26.dp, bottomEnd = 26.dp)
+        } else {
+            RoundedCornerShape(26.dp)
+        }
     ) {
         Column(
             modifier = Modifier
@@ -4736,8 +5146,13 @@ private fun BottomGlassInputCapsule(
                 contentAlignment = Alignment.TopStart
             ) {
                 if (draft.isEmpty()) {
+                    val hintText = when {
+                        isTurnActive && isRemote -> "运行中，可继续输入追加消息…"
+                        isTurnActive -> "运行中，输入内容将在本轮结束后自动发送…"
+                        else -> stringResource(R.string.chat_input_label)
+                    }
                     Text(
-                        text = stringResource(R.string.chat_input_label),
+                        text = hintText,
                         fontSize = 15.5.sp,
                         lineHeight = 22.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f),
@@ -4898,47 +5313,65 @@ private fun BottomGlassInputCapsule(
                     )
                 }
 
-                // Send / Stop button
+                // Send / Append & Stop buttons
+                val canSend = draft.isNotBlank() || hasAttachments
+                val sendBrush = Brush.verticalGradient(
+                    listOf(
+                        sendTop.copy(alpha = if (canSend) 1f else 0.34f),
+                        sendBottom.copy(alpha = if (canSend) 1f else 0.34f)
+                    )
+                )
+                val sendRim = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (canSend) 0.38f else 0.14f),
+                        Color.White.copy(alpha = 0.04f)
+                    )
+                )
                 if (isTurnActive) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(AgydColors.RiskCritical.copy(alpha = if (isDark) 0.24f else 0.16f))
-                            .border(
-                                0.75.dp,
-                                Brush.verticalGradient(
-                                    listOf(
-                                        AgydColors.RiskCritical.copy(alpha = 0.65f),
-                                        AgydColors.RiskCritical.copy(alpha = 0.28f)
-                                    )
-                                ),
-                                CircleShape
-                            )
-                            .clickable(onClick = onStop),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(12.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(AgydColors.RiskCritical)
-                        )
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(AgydColors.RiskCritical.copy(alpha = if (isDark) 0.24f else 0.16f))
+                                .border(
+                                    0.75.dp,
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            AgydColors.RiskCritical.copy(alpha = 0.65f),
+                                            AgydColors.RiskCritical.copy(alpha = 0.28f)
+                                        )
+                                    ),
+                                    CircleShape
+                                )
+                                .clickable(onClick = onStop),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(AgydColors.RiskCritical)
+                            )
+                        }
+                        AnimatedVisibility(visible = canSend) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(sendBrush)
+                                    .border(0.75.dp, sendRim, CircleShape)
+                                    .clickable(enabled = canSend, onClick = onSend),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                SendArrowGlyph(color = Color.White)
+                            }
+                        }
                     }
                 } else {
-                    val canSend = draft.isNotBlank() || hasAttachments
-                    val sendBrush = Brush.verticalGradient(
-                        listOf(
-                            sendTop.copy(alpha = if (canSend) 1f else 0.34f),
-                            sendBottom.copy(alpha = if (canSend) 1f else 0.34f)
-                        )
-                    )
-                    val sendRim = Brush.verticalGradient(
-                        listOf(
-                            Color.White.copy(alpha = if (canSend) 0.38f else 0.14f),
-                            Color.White.copy(alpha = 0.04f)
-                        )
-                    )
                     Box(
                         modifier = Modifier
                             .size(38.dp)
@@ -9206,6 +9639,357 @@ private fun RemoteEmptyStateCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+internal data class InteractiveQuestionOption(
+    val rawLabel: String,
+    val displayLabel: String,
+    val isRecommended: Boolean
+)
+
+internal data class InteractiveQuestionItem(
+    val question: String,
+    val options: List<InteractiveQuestionOption>,
+    val isMultiSelect: Boolean
+)
+
+internal fun isAskQuestionToolCard(card: ChatTimelineItem.ToolCard): Boolean {
+    val combined = (card.toolName + " " + card.title).lowercase()
+    return combined.contains("ask_question") ||
+        combined.contains("ask_user") ||
+        card.kind.equals("question", ignoreCase = true)
+}
+
+internal fun parseAskQuestionItems(rawJson: String): List<InteractiveQuestionItem>? {
+    val trimmed = rawJson.trim()
+    if (!trimmed.startsWith("{")) return null
+    val root = runCatching { AgydJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+        ?: return null
+    val arr = root["questions"] as? JsonArray ?: return null
+    val out = mutableListOf<InteractiveQuestionItem>()
+    for (elem in arr) {
+        val obj = elem as? JsonObject ?: continue
+        val qText = (obj["question"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (qText.isBlank()) continue
+        val isMulti = (obj["is_multi_select"] as? JsonPrimitive)?.booleanOrNull
+            ?: (obj["isMultiSelect"] as? JsonPrimitive)?.booleanOrNull
+            ?: false
+        val optsArr = obj["options"] as? JsonArray
+        val parsedOpts = optsArr?.mapNotNull { optElem ->
+            val raw = when (optElem) {
+                is JsonPrimitive -> optElem.contentOrNull?.trim()
+                is JsonObject -> (optElem["label"] as? JsonPrimitive)?.contentOrNull?.trim()
+                    ?: (optElem["text"] as? JsonPrimitive)?.contentOrNull?.trim()
+                else -> null
+            }?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val recommended = raw.startsWith("(Recommended)", ignoreCase = true)
+            val cleaned = if (recommended) {
+                raw.removePrefix("(Recommended)").removePrefix("(recommended)").trim()
+            } else {
+                raw
+            }.ifBlank { raw }
+            InteractiveQuestionOption(
+                rawLabel = raw,
+                displayLabel = cleaned,
+                isRecommended = recommended
+            )
+        }.orEmpty()
+        out += InteractiveQuestionItem(
+            question = qText,
+            options = parsedOpts,
+            isMultiSelect = isMulti
+        )
+    }
+    return out.takeIf { it.isNotEmpty() }
+}
+
+internal fun formatInteractiveQuestionSubmission(
+    questions: List<InteractiveQuestionItem>,
+    selectedByIndex: Map<Int, List<String>>,
+    customByIndex: Map<Int, String>
+): String {
+    val answers = questions.mapIndexedNotNull { idx, q ->
+        val picks = selectedByIndex[idx].orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        val custom = customByIndex[idx]?.trim().orEmpty()
+        val combined = buildList {
+            addAll(picks)
+            if (custom.isNotBlank()) add(custom)
+        }
+        if (combined.isEmpty()) {
+            null
+        } else if (questions.size == 1) {
+            combined.joinToString("、")
+        } else {
+            "${idx + 1}. ${q.question}\n答：${combined.joinToString("、")}"
+        }
+    }
+    return answers.joinToString("\n\n")
+}
+
+@Composable
+private fun InteractiveQuestionFormCard(
+    form: DisplayTimelineEntry.InteractiveQuestionForm,
+    onSubmitAnswer: (String) -> Unit
+) {
+    val isDark = LocalAgydDarkTheme.current
+    val onSurface = MiuixTheme.colorScheme.onSurface
+    val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val primary = MiuixTheme.colorScheme.primary
+    val outline = MiuixTheme.colorScheme.outline
+
+    var submittedLocally by remember(form.id) { mutableStateOf(false) }
+    val isCompleted = form.isAnswered || submittedLocally
+    var collapsedExpanded by remember(form.id) { mutableStateOf(false) }
+
+    val selectedMap = remember(form.id) {
+        mutableStateMapOf<Int, List<String>>().apply {
+            form.questions.forEachIndexed { idx, q ->
+                val rec = q.options.firstOrNull { it.isRecommended }?.displayLabel
+                if (rec != null) put(idx, listOf(rec))
+            }
+        }
+    }
+    val customMap = remember(form.id) { mutableStateMapOf<Int, String>() }
+
+    if (isCompleted && !collapsedExpanded) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(AgydColors.StatusConnected.copy(alpha = if (isDark) 0.11f else 0.08f))
+                .border(0.75.dp, AgydColors.StatusConnected.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                .clickable { collapsedExpanded = true }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "✓ 已提交交互提问（共 ${form.questions.size} 题）",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = AgydColors.StatusConnected,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "展开 ›",
+                fontSize = 11.sp,
+                color = muted
+            )
+        }
+        return
+    }
+
+    AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 18.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(primary.copy(alpha = if (isDark) 0.22f else 0.12f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "交互提问",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = primary
+                        )
+                    }
+                    Text(
+                        text = "共 ${form.questions.size} 题",
+                        fontSize = 11.5.sp,
+                        color = muted
+                    )
+                }
+                if (isCompleted) {
+                    Text(
+                        text = "收起",
+                        fontSize = 11.sp,
+                        color = primary,
+                        modifier = Modifier.clickable { collapsedExpanded = false }
+                    )
+                }
+            }
+
+            form.questions.forEachIndexed { qIdx, q ->
+                val picks = selectedMap[qIdx].orEmpty()
+                val customVal = customMap[qIdx].orEmpty()
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (form.questions.size > 1) "${qIdx + 1}. ${q.question}" else q.question,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 19.sp,
+                            color = onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(onSurface.copy(alpha = if (isDark) 0.08f else 0.055f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = if (q.isMultiSelect) "多选" else "单选",
+                                fontSize = 10.sp,
+                                color = muted
+                            )
+                        }
+                    }
+
+                    q.options.forEach { opt ->
+                        val isSelected = opt.displayLabel in picks
+                        val rowBg = if (isSelected) {
+                            primary.copy(alpha = if (isDark) 0.22f else 0.12f)
+                        } else {
+                            onSurface.copy(alpha = if (isDark) 0.05f else 0.035f)
+                        }
+                        val rowBorder = if (isSelected) {
+                            primary.copy(alpha = 0.58f)
+                        } else {
+                            outline.copy(alpha = if (isDark) 0.26f else 0.30f)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(rowBg)
+                                .border(0.75.dp, rowBorder, RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isCompleted) {
+                                    if (q.isMultiSelect) {
+                                        selectedMap[qIdx] = if (isSelected) {
+                                            picks - opt.displayLabel
+                                        } else {
+                                            picks + opt.displayLabel
+                                        }
+                                    } else {
+                                        selectedMap[qIdx] = listOf(opt.displayLabel)
+                                    }
+                                }
+                                .padding(horizontal = 11.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val indicatorShape = if (q.isMultiSelect) RoundedCornerShape(4.dp) else CircleShape
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(indicatorShape)
+                                    .background(if (isSelected) primary else Color.Transparent)
+                                    .border(
+                                        1.25.dp,
+                                        if (isSelected) primary else muted.copy(alpha = 0.55f),
+                                        indicatorShape
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isSelected) {
+                                    Text(
+                                        text = "✓",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                            Text(
+                                text = opt.displayLabel,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (opt.isRecommended) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(primary.copy(alpha = if (isDark) 0.24f else 0.13f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "推荐",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (!isCompleted) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(onSurface.copy(alpha = if (isDark) 0.055f else 0.04f))
+                                .border(0.75.dp, outline.copy(alpha = 0.24f), RoundedCornerShape(11.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            if (customVal.isEmpty()) {
+                                Text(
+                                    text = "其他 / 自定义补充（可选）…",
+                                    fontSize = 12.sp,
+                                    color = muted.copy(alpha = 0.72f)
+                                )
+                            }
+                            BasicTextField(
+                                value = customVal,
+                                onValueChange = { customMap[qIdx] = it },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = onSurface,
+                                    fontSize = 12.sp
+                                ),
+                                cursorBrush = SolidColor(primary),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!isCompleted) {
+                val formatted = formatInteractiveQuestionSubmission(
+                    questions = form.questions,
+                    selectedByIndex = selectedMap.toMap(),
+                    customByIndex = customMap.toMap()
+                )
+                AgydPrimaryButton(
+                    text = "提交回答",
+                    enabled = formatted.isNotBlank(),
+                    onClick = {
+                        if (formatted.isNotBlank()) {
+                            submittedLocally = true
+                            onSubmitAnswer(formatted)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
     }

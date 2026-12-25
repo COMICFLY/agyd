@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.IntOffset
 import io.github.comicfly.agyd.AgydApplication
 import io.github.comicfly.agyd.runtime.DaemonKeepAliveService
+import io.github.comicfly.agyd.runtime.LiveStatusNotificationManager
 import io.github.comicfly.agyd.state.AgydEffect
 import io.github.comicfly.agyd.state.AgydIntent
 import io.github.comicfly.agyd.state.AgydViewModel
@@ -50,16 +51,21 @@ import io.github.comicfly.agyd.ui.theme.AgydTheme
 class MainActivity : ComponentActivity() {
 
     private lateinit var vm: AgydViewModel
+    private lateinit var liveNotifications: LiveStatusNotificationManager
     private var pendingInstallApkPath: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        vm = (application as AgydApplication).container.viewModel
+        val container = (application as AgydApplication).container
+        vm = container.viewModel
+        liveNotifications = container.liveNotificationManager
+        liveNotifications.ensureStarted()
 
         setContent {
             val state by vm.state.collectAsState()
+            val liveCapabilities by liveNotifications.capabilities.collectAsState()
             val prefs = state.preferences
 
             val glassPolicy = remember(
@@ -179,9 +185,13 @@ class MainActivity : ComponentActivity() {
                         AppDestination.SETTINGS -> SettingsScreen(
                             state = state,
                             glassPolicy = glassPolicy,
+                            liveCapabilities = liveCapabilities,
                             onIntent = vm::dispatch,
                             onOpenBatteryWhitelist = ::openBatteryOptimizationWhitelist,
-                            onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded
+                            onRequestNotificationPermission = ::requestNotificationPermissionIfNeeded,
+                            onOpenLiveNotificationSettings = ::openPromotedNotificationSettings,
+                            onSendTestLiveNotification = ::sendTestLiveNotification,
+                            onSendTestApprovalNotification = ::sendTestApprovalNotification
                         )
                         AppDestination.UPDATES -> UpdatesScreen(
                             state = state,
@@ -206,6 +216,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::liveNotifications.isInitialized) {
+            liveNotifications.onAppResumed()
+        }
         if (::vm.isInitialized) {
             vm.dispatch(AgydIntent.EnsureConnected)
         }
@@ -218,6 +231,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        if (::liveNotifications.isInitialized) {
+            liveNotifications.onAppBackgrounded()
+        }
         if (::vm.isInitialized) {
             vm.dispatch(AgydIntent.OnAppBackgrounded)
         }
@@ -244,6 +260,48 @@ class MainActivity : ComponentActivity() {
                 requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
             }
         }
+    }
+
+    private fun openPromotedNotificationSettings() {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+            return
+        }
+        val candidates = buildList {
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                add(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_PROMOTION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    }
+                )
+            }
+            add(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+            )
+        }
+        for (intent in candidates) {
+            if (runCatching { startActivity(intent) }.isSuccess) return
+        }
+        Toast.makeText(this, "无法打开系统通知设置", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendTestLiveNotification() {
+        if (!::liveNotifications.isInitialized) return
+        requestNotificationPermissionIfNeeded()
+        val message = liveNotifications.triggerTestDemo()
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    private fun sendTestApprovalNotification() {
+        if (!::liveNotifications.isInitialized) return
+        requestNotificationPermissionIfNeeded()
+        val message = liveNotifications.triggerTestApprovalDemo()
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     @SuppressLint("BatteryLife")

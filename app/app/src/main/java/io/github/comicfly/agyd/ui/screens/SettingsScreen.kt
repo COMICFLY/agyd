@@ -43,6 +43,7 @@ import io.github.comicfly.agyd.R
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
 import io.github.comicfly.agyd.data.prefs.UpdateChannel
 import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
+import io.github.comicfly.agyd.runtime.LiveNotificationCapabilities
 import io.github.comicfly.agyd.state.AgydIntent
 import io.github.comicfly.agyd.state.AgydUiState
 import io.github.comicfly.agyd.state.AppDestination
@@ -70,9 +71,13 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun SettingsScreen(
     state: AgydUiState,
     glassPolicy: GlassRenderPolicy,
+    liveCapabilities: LiveNotificationCapabilities,
     onIntent: (AgydIntent) -> Unit,
     onOpenBatteryWhitelist: () -> Unit,
-    onRequestNotificationPermission: () -> Unit
+    onRequestNotificationPermission: () -> Unit,
+    onOpenLiveNotificationSettings: () -> Unit,
+    onSendTestLiveNotification: () -> Unit,
+    onSendTestApprovalNotification: () -> Unit
 ) {
     val prefs = state.preferences
     var showAccountDialog by remember { mutableStateOf(false) }
@@ -160,9 +165,9 @@ fun SettingsScreen(
                         SwitchPreference(
                             title = "后台保活",
                             summary = if (prefs.backgroundKeepAliveEnabled) {
-                                state.keepAliveStatus ?: "保持后台稳定运行，可在通知栏随时关闭"
+                                state.keepAliveStatus ?: "保持本地与远程任务在后台持续实时更新，可在通知栏随时关闭"
                             } else {
-                                "已关闭"
+                                "已关闭（关闭后远程任务在后台可能被系统挂起）"
                             },
                             checked = prefs.backgroundKeepAliveEnabled,
                             onCheckedChange = { enabled ->
@@ -172,18 +177,38 @@ fun SettingsScreen(
                         )
                         SwitchPreference(
                             title = "实时状态通知",
-                            summary = if (prefs.backgroundKeepAliveEnabled) {
-                                "在状态栏显示运行进度、一键停止与快捷确认"
+                            summary = if (prefs.liveNotificationEnabled) {
+                                "在状态栏与通知栏实时展示本地/远程进度、一键停止与快捷确认"
                             } else {
-                                "开启「后台保活」后生效"
+                                "已关闭"
                             },
                             checked = prefs.liveNotificationEnabled,
-                            enabled = prefs.backgroundKeepAliveEnabled,
                             onCheckedChange = { enabled ->
                                 if (enabled) onRequestNotificationPermission()
                                 onIntent(AgydIntent.SetLiveNotificationEnabled(enabled))
                             }
                         )
+                        ArrowPreference(
+                            title = if (liveCapabilities.android16Supported) {
+                                "实时更新权限"
+                            } else {
+                                "系统通知权限"
+                            },
+                            summary = liveCapabilities.statusSummary(),
+                            onClick = onOpenLiveNotificationSettings
+                        )
+                        if (prefs.liveNotificationEnabled) {
+                            ArrowPreference(
+                                title = "发送测试实时通知",
+                                summary = "模拟思考、命令、挂起等待、编辑文件与完成提醒",
+                                onClick = onSendTestLiveNotification
+                            )
+                            ArrowPreference(
+                                title = "测试审批与快捷回复",
+                                summary = "弹出批准通知，测试同步选项点击与直接打字回复",
+                                onClick = onSendTestApprovalNotification
+                            )
+                        }
                         ArrowPreference(
                             title = "电池优化白名单",
                             summary = "允许后台无限制运行",

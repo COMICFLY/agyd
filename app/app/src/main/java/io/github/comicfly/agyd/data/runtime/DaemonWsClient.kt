@@ -656,6 +656,9 @@ class DaemonWsClient(
                             _events.tryEmit(special)
                             return
                         }
+                        if (isSuppressedSpecialToolCall(update)) {
+                            return
+                        }
                         val parsed = parseAcpToolCall(seq, sid, updateKind, update)
                         if (parsed != null) {
                             _events.tryEmit(parsed)
@@ -726,6 +729,27 @@ class DaemonWsClient(
         )
     }
 
+    private fun isSuppressedSpecialToolCall(update: JsonObject): Boolean {
+        val name = update["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().lowercase()
+        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().lowercase()
+        return name in setOf("update_steps", "todo_write", "todowrite", "update_focus") ||
+            title.contains("update_steps") ||
+            title.contains("update_focus")
+    }
+
+    private fun extractArgsJsonObject(update: JsonObject): JsonObject? {
+        for (key in listOf("args", "rawInput", "arguments", "input")) {
+            val elem = update[key] ?: continue
+            if (elem is JsonObject) return elem
+            val str = (elem as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()
+            if (!str.isNullOrEmpty() && str.startsWith("{")) {
+                val parsed = runCatching { AgydJson.parseToJsonElement(str) as? JsonObject }.getOrNull()
+                if (parsed != null) return parsed
+            }
+        }
+        return null
+    }
+
     private fun parseSpecialToolCallEvent(
         seq: Long,
         sid: String?,
@@ -737,10 +761,7 @@ class DaemonWsClient(
             ?: update["callId"]?.jsonPrimitive?.contentOrNull
             ?: update["id"]?.jsonPrimitive?.contentOrNull
             ?: "special-$seq"
-        val argsObj = (update["args"] as? JsonObject)
-            ?: (update["rawInput"] as? JsonObject)
-            ?: (update["arguments"] as? JsonObject)
-            ?: (update["input"] as? JsonObject)
+        val argsObj = extractArgsJsonObject(update)
 
         val isUpdateSteps = name.equals("update_steps", ignoreCase = true) ||
             name.equals("todo_write", ignoreCase = true) ||
@@ -776,6 +797,17 @@ class DaemonWsClient(
         return null
     }
 
+    private fun normalizeTodoStatusString(raw: String?): String {
+        val low = raw?.trim()?.lowercase().orEmpty()
+        return when {
+            low.contains("done") || low.contains("complet") || low.contains("finish") -> "done"
+            low.contains("progress") || low.contains("running") || low.contains("active") -> "in_progress"
+            low.contains("skip") || low.contains("cancel") -> "skipped"
+            low.contains("fail") || low.contains("error") -> "failed"
+            else -> "pending"
+        }
+    }
+
     private fun parseTodoStepsArray(arr: JsonArray): List<TodoStepItem> {
         return arr.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
@@ -783,17 +815,20 @@ class DaemonWsClient(
                 ?: obj["content"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: obj["text"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: obj["label"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["description"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: return@mapNotNull null
             if (stepTitle.isEmpty()) return@mapNotNull null
-            val status = obj["status"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-                ?: obj["state"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
-                ?: if (obj["done"]?.jsonPrimitive?.booleanOrNull == true ||
-                    obj["completed"]?.jsonPrimitive?.booleanOrNull == true
-                ) {
-                    "done"
-                } else {
-                    "pending"
-                }
+            val rawStatus = obj["status"]?.jsonPrimitive?.contentOrNull
+                ?: obj["state"]?.jsonPrimitive?.contentOrNull
+            val status = if (!rawStatus.isNullOrBlank()) {
+                normalizeTodoStatusString(rawStatus)
+            } else if (obj["done"]?.jsonPrimitive?.booleanOrNull == true ||
+                obj["completed"]?.jsonPrimitive?.booleanOrNull == true
+            ) {
+                "done"
+            } else {
+                "pending"
+            }
             TodoStepItem(title = stepTitle, status = status)
         }
     }
@@ -853,13 +888,23 @@ class DaemonWsClient(
         val contentArg = rawInputObj?.get("Content")?.jsonPrimitive?.contentOrNull
             ?: rawInputObj?.get("CodeContent")?.jsonPrimitive?.contentOrNull
             ?: rawInputObj?.get("content")?.jsonPrimitive?.contentOrNull
+            ?: rawInputObj?.get("file_content")?.jsonPrimitive?.contentOrNull
         val hasEditsArg = rawInputObj != null && (
             rawInputObj.containsKey("Edits") ||
+                rawInputObj.containsKey("edits") ||
                 rawInputObj.containsKey("ReplacementChunks") ||
                 rawInputObj.containsKey("Target") ||
+                rawInputObj.containsKey("target") ||
                 rawInputObj.containsKey("Replacement") ||
+                rawInputObj.containsKey("replacement") ||
                 rawInputObj.containsKey("TargetContent") ||
-                rawInputObj.containsKey("ReplacementContent")
+                rawInputObj.containsKey("ReplacementContent") ||
+                rawInputObj.containsKey("old_string") ||
+                rawInputObj.containsKey("new_string") ||
+                rawInputObj.containsKey("oldString") ||
+                rawInputObj.containsKey("newString") ||
+                rawInputObj.containsKey("old_text") ||
+                rawInputObj.containsKey("new_text")
             )
 
         val isSubagent = rawTitle.contains("subagent", ignoreCase = true) ||
@@ -951,27 +996,63 @@ class DaemonWsClient(
         )
     }
 
+    private fun countChangedLines(oldText: String?, newText: String?): Pair<Int, Int> {
+        val oldLines = if (oldText.isNullOrEmpty()) emptyList() else oldText.replace("\r\n", "\n").lines()
+        val newLines = if (newText.isNullOrEmpty()) emptyList() else newText.replace("\r\n", "\n").lines()
+        if (oldLines.isEmpty() && newLines.isEmpty()) return 0 to 0
+        var prefix = 0
+        val minLen = minOf(oldLines.size, newLines.size)
+        while (prefix < minLen && oldLines[prefix] == newLines[prefix]) prefix++
+        var suffix = 0
+        while (suffix < (minLen - prefix) &&
+            oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
+        ) suffix++
+        val remCount = (oldLines.size - prefix - suffix).coerceAtLeast(0)
+        val addCount = (newLines.size - prefix - suffix).coerceAtLeast(0)
+        return addCount to remCount
+    }
+
     private fun computeEditLineCounts(rawInputObj: JsonObject): Pair<Int, Int> {
         var added = 0
         var removed = 0
-        val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
+        val editsArr = rawInputObj["Edits"] as? JsonArray
+            ?: rawInputObj["edits"] as? JsonArray
+            ?: rawInputObj["ReplacementChunks"] as? JsonArray
         if (editsArr != null && editsArr.isNotEmpty()) {
             for (elem in editsArr) {
                 val e = elem as? JsonObject ?: continue
                 val t = e["Target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
                     ?: e["TargetContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["old_string"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["oldString"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["old_text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
                 val r = e["Replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
                     ?: e["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-                if (t != null) removed += t.lines().size
-                if (r != null) added += r.lines().size
+                    ?: e["new_string"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["newString"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                    ?: e["new_text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                val (a, d) = countChangedLines(t, r)
+                added += a
+                removed += d
             }
         } else {
             val t = rawInputObj["Target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["target"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
                 ?: rawInputObj["TargetContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["old_string"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["oldString"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["old_text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
             val r = rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["replacement"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
                 ?: rawInputObj["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-            if (t != null) removed += t.lines().size
-            if (r != null) added += r.lines().size
+                ?: rawInputObj["new_string"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["newString"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: rawInputObj["new_text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            val (a, d) = countChangedLines(t, r)
+            added += a
+            removed += d
         }
         return added to removed
     }
@@ -982,8 +1063,10 @@ class DaemonWsClient(
         contentArg: String?
     ): String {
         val raw = rawInputObj.toString()
-        if (raw.length <= 2000) return raw
+        if (raw.length <= 4000) return raw
         val (computedAdded, computedRemoved) = if (contentArg == null) computeEditLineCounts(rawInputObj) else (0 to 0)
+        fun firstStr(obj: JsonObject, vararg keys: String): String? =
+            keys.firstNotNullOfOrNull { k -> obj[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } }
         return buildJsonObject {
             if (!pathArg.isNullOrBlank()) put("Path", pathArg)
             rawInputObj["Overwrite"]?.jsonPrimitive?.booleanOrNull?.let { put("Overwrite", it) }
@@ -996,52 +1079,31 @@ class DaemonWsClient(
             } else {
                 if (computedAdded > 0) put("AddedLines", computedAdded)
                 if (computedRemoved > 0) put("RemovedLines", computedRemoved)
-                rawInputObj["Target"]?.jsonPrimitive?.contentOrNull?.let { put("Target", it.take(900)) }
-                rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull?.let { put("Replacement", it.take(900)) }
-                rawInputObj["TargetContent"]?.jsonPrimitive?.contentOrNull?.let { put("TargetContent", it.take(900)) }
-                rawInputObj["ReplacementContent"]?.jsonPrimitive?.contentOrNull?.let { put("ReplacementContent", it.take(900)) }
-                val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
+                firstStr(rawInputObj, "Target", "target", "TargetContent", "old_string", "oldString", "old_text")
+                    ?.let { put("Target", it.take(1200)) }
+                firstStr(rawInputObj, "Replacement", "replacement", "ReplacementContent", "new_string", "newString", "new_text")
+                    ?.let { put("Replacement", it.take(1200)) }
+                val editsArr = rawInputObj["Edits"] as? JsonArray
+                    ?: rawInputObj["edits"] as? JsonArray
+                    ?: rawInputObj["ReplacementChunks"] as? JsonArray
                 if (editsArr != null) {
-                    put("Edits", editsArr)
+                    val trimmedEdits = kotlinx.serialization.json.buildJsonArray {
+                        editsArr.take(8).forEach { elem ->
+                            val e = elem as? JsonObject ?: return@forEach
+                            val t = firstStr(e, "Target", "target", "TargetContent", "old_string", "oldString", "old_text")
+                                ?.lines()?.take(24)?.joinToString("\n")?.take(750)
+                            val r = firstStr(e, "Replacement", "replacement", "ReplacementContent", "new_string", "newString", "new_text")
+                                ?.lines()?.take(24)?.joinToString("\n")?.take(750)
+                            add(buildJsonObject {
+                                if (!t.isNullOrBlank()) put("Target", t)
+                                if (!r.isNullOrBlank()) put("Replacement", r)
+                            })
+                        }
+                    }
+                    put("Edits", trimmedEdits)
                 }
             }
-        }.toString().let { compact ->
-            if (compact.length > 4200 && contentArg == null) {
-                buildJsonObject {
-                    if (!pathArg.isNullOrBlank()) put("Path", pathArg)
-                    rawInputObj["Overwrite"]?.jsonPrimitive?.booleanOrNull?.let { put("Overwrite", it) }
-                    if (computedAdded > 0) put("AddedLines", computedAdded)
-                    if (computedRemoved > 0) put("RemovedLines", computedRemoved)
-                    // Preserve a compact preview of the first edit chunks so red/green diff lines still render!
-                    val editsArr = rawInputObj["Edits"] as? JsonArray ?: rawInputObj["ReplacementChunks"] as? JsonArray
-                    if (editsArr != null && editsArr.isNotEmpty()) {
-                        val trimmedEdits = kotlinx.serialization.json.buildJsonArray {
-                            editsArr.take(4).forEach { elem ->
-                                val e = elem as? JsonObject ?: return@forEach
-                                val t = (e["Target"] ?: e["TargetContent"])?.jsonPrimitive?.contentOrNull
-                                    ?.lines()?.take(18)?.joinToString("\n")?.take(600)
-                                val r = (e["Replacement"] ?: e["ReplacementContent"])?.jsonPrimitive?.contentOrNull
-                                    ?.lines()?.take(18)?.joinToString("\n")?.take(600)
-                                add(buildJsonObject {
-                                    if (!t.isNullOrBlank()) put("Target", t)
-                                    if (!r.isNullOrBlank()) put("Replacement", r)
-                                })
-                            }
-                        }
-                        put("Edits", trimmedEdits)
-                    } else {
-                        rawInputObj["Target"]?.jsonPrimitive?.contentOrNull
-                            ?.lines()?.take(24)?.joinToString("\n")?.take(900)
-                            ?.let { put("Target", it) }
-                        rawInputObj["Replacement"]?.jsonPrimitive?.contentOrNull
-                            ?.lines()?.take(24)?.joinToString("\n")?.take(900)
-                            ?.let { put("Replacement", it) }
-                    }
-                }.toString()
-            } else {
-                compact
-            }
-        }
+        }.toString()
     }
 
     private fun extractToolCallContentText(contentElem: kotlinx.serialization.json.JsonElement?): String? {

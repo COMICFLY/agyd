@@ -19,6 +19,7 @@ local.properties
 
 # Android / Gradle
 /app/.gradle/
+/app/.kotlin/
 /app/build/
 /app/*/build/
 /app/.cxx/

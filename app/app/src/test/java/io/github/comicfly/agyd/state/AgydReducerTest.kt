@@ -2,6 +2,7 @@ package io.github.comicfly.agyd.state
 
 import io.github.comicfly.agyd.data.protocol.AccountQuotaBucket
 import io.github.comicfly.agyd.data.protocol.ActiveTurnStatus
+import io.github.comicfly.agyd.data.protocol.ApprovalOption
 import io.github.comicfly.agyd.data.protocol.ApprovalPayload
 import io.github.comicfly.agyd.data.protocol.ContextTokenGroup
 import io.github.comicfly.agyd.data.protocol.ContextWindowUsage
@@ -17,11 +18,21 @@ import io.github.comicfly.agyd.data.protocol.SlashCommandInfo
 import io.github.comicfly.agyd.data.protocol.TodoStepItem
 import io.github.comicfly.agyd.data.protocol.TurnUsage
 import io.github.comicfly.agyd.data.remote.AntigravityRemoteClient
+import io.github.comicfly.agyd.data.remote.RemoteBackgroundTask
+import io.github.comicfly.agyd.data.remote.RemoteBackgroundTaskCompletion
 import io.github.comicfly.agyd.data.remote.RemoteDiffLine
+import io.github.comicfly.agyd.data.remote.RemoteInstance
 import io.github.comicfly.agyd.data.remote.RemoteMessageStep
+import io.github.comicfly.agyd.data.remote.RemoteSession
 import io.github.comicfly.agyd.data.remote.RemoteStepRole
 import io.github.comicfly.agyd.data.remote.RemoteStepsBatch
 import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
+import io.github.comicfly.agyd.runtime.LiveNotificationCapabilities
+import io.github.comicfly.agyd.runtime.LiveNotificationModel
+import io.github.comicfly.agyd.runtime.LiveNotificationTracker
+import io.github.comicfly.agyd.runtime.LiveProgressStage
+import io.github.comicfly.agyd.runtime.compressCommandSnippet
+import io.github.comicfly.agyd.runtime.formatKeepAliveSummary
 import io.github.comicfly.agyd.ui.glass.CalloutKind
 import io.github.comicfly.agyd.ui.glass.MarkdownBlock
 import io.github.comicfly.agyd.ui.glass.TaskItemStatus
@@ -35,9 +46,12 @@ import io.github.comicfly.agyd.ui.screens.artifactKindShortBadge
 import io.github.comicfly.agyd.ui.screens.buildDisplayTimelineEntries
 import io.github.comicfly.agyd.ui.screens.detectArtifactPreviewKind
 import io.github.comicfly.agyd.ui.screens.detectComposerTrigger
+import io.github.comicfly.agyd.ui.screens.extractTaskLogPath
+import io.github.comicfly.agyd.ui.screens.formatInteractiveQuestionSubmission
 import io.github.comicfly.agyd.ui.screens.formatProcessGroupSummary
 import io.github.comicfly.agyd.ui.screens.groupSessionsByWorkDir
 import io.github.comicfly.agyd.ui.screens.highlightCodeLines
+import io.github.comicfly.agyd.ui.screens.parseAskQuestionItems
 import io.github.comicfly.agyd.ui.screens.summarizeSystemNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1419,6 +1433,566 @@ class AgydReducerTest {
         assertEquals(
             "agyd-v0.1.0-ci.1-arm64-v8a-ci.apk",
             RootRuntimeManager.selectMatchingApkAssetName(legacyCi, isDebugPackage = true)
+        )
+    }
+
+    @Test
+    fun liveNotificationTrackerAnchorsStartTimeAndExtractsRichExpandedDetails() {
+        val tracker = LiveNotificationTracker()
+        val base = AgydUiState(
+            currentSessionId = "s-1",
+            activeTurn = ActiveTurnStatus(
+                state = "running",
+                sessionId = "s-1",
+                turnId = "t-1",
+                startedAtMs = null,
+                stepCount = 3L
+            ),
+            modelPhase = ModelActivityPhase.THINKING,
+            sessionConfig = SessionConfigState(currentModelName = "Gemini 4 Neon"),
+            timeline = listOf(
+                ChatTimelineItem.UserParagraph(id = "u1", text = "优化实时通知"),
+                ChatTimelineItem.ToolCard(
+                    id = "edit-1",
+                    callId = "c-edit-1",
+                    toolName = "edit_file",
+                    stage = "completed",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "d:\\agyd\\app\\runtime\\LiveStatusNotificationManager.kt",
+                    fileEditAddedLines = 42,
+                    fileEditRemovedLines = 18
+                ),
+                ChatTimelineItem.ThinkingBlock(
+                    id = "th-1",
+                    text = "## 分析\n- 移除难看的进度条\n**展开后显示思考预览与编辑文件名**",
+                    isThinking = true
+                )
+            )
+        )
+
+        val first = tracker.project(base, isAppInForeground = true, nowMs = 10_000L)
+            as LiveNotificationModel.Running
+        assertEquals(ControlMode.LOCAL, first.mode)
+        assertEquals(LiveProgressStage.THINKING, first.stage)
+        assertEquals(10_000L, first.startedAtMs)
+        assertTrue(first.chipText.length <= 6)
+        assertTrue(first.expandedText.contains("展开后显示思考预览与编辑文件名"))
+        assertFalse(first.expandedText.contains("**"))
+        assertTrue(first.expandedText.contains("LiveStatusNotificationManager.kt"))
+
+        // Streaming thinking update 500ms later MUST preserve anchored startedAtMs while refreshing preview.
+        val streamed = base.copy(
+            timeline = base.timeline.dropLast(1) + ChatTimelineItem.ThinkingBlock(
+                id = "th-1",
+                text = "正在检查命令小标题和文件编辑详情展示",
+                isThinking = true
+            )
+        )
+        val second = tracker.project(streamed, isAppInForeground = true, nowMs = 10_500L)
+            as LiveNotificationModel.Running
+        assertEquals(10_000L, second.startedAtMs)
+        assertTrue(second.expandedText.contains("正在检查命令小标题"))
+
+        // Active file edit tool card shows filename + diff stats cleanly.
+        val editing = base.copy(
+            modelPhase = ModelActivityPhase.TOOL_CALLING,
+            timeline = listOf(
+                ChatTimelineItem.UserParagraph(id = "u1", text = "优化实时通知"),
+                ChatTimelineItem.ToolCard(
+                    id = "edit-2",
+                    callId = "c-edit-2",
+                    toolName = "edit_file",
+                    stage = "running",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "/workspace/app/SettingsScreen.kt",
+                    fileEditAddedLines = 12,
+                    fileEditRemovedLines = 4
+                )
+            )
+        )
+        val editModel = tracker.project(editing, isAppInForeground = true, nowMs = 11_000L)
+            as LiveNotificationModel.Running
+        assertEquals(LiveProgressStage.FILE_EDITING, editModel.stage)
+        assertEquals("编辑文件 · SettingsScreen.kt", editModel.title)
+        assertEquals("编辑中", editModel.chipText)
+        assertTrue(editModel.expandedText.contains("SettingsScreen.kt (+12 / -4)"))
+        assertTrue(editModel.detailLines.any { it.addedLines == 12 && it.removedLines == 4 })
+
+        // Finishing in foreground must NOT emit a completion alert.
+        val finishedFg = tracker.project(
+            streamed.copy(activeTurn = ActiveTurnStatus(), modelPhase = ModelActivityPhase.IDLE),
+            isAppInForeground = true,
+            nowMs = 12_000L
+        )
+        assertEquals(LiveNotificationModel.Idle, finishedFg)
+    }
+
+    @Test
+    fun liveNotificationTrackerCoversRemoteModeCommandSubtitlesApprovalsAndCompletion() {
+        val tracker = LiveNotificationTracker()
+        val remoteState = AgydUiState(
+            controlMode = ControlMode.REMOTE,
+            remoteHasCredentials = true,
+            remoteInstances = listOf(
+                RemoteInstance(
+                    uuid = "host-1",
+                    name = "COMICFLY",
+                    version = "1.23.2",
+                    statusCode = 1,
+                    isOnline = true,
+                    lastUpdatedSec = 100L
+                )
+            ),
+            remoteSelectedInstanceUuid = "host-1",
+            remoteSelectedCascadeId = "casc-1",
+            remoteSessions = listOf(
+                RemoteSession(
+                    cascadeId = "casc-1",
+                    title = "重构通知系统",
+                    stepCount = 12,
+                    status = "CASCADE_RUN_STATUS_RUNNING",
+                    workspaceUri = "file:///d:/agyd",
+                    lastModifiedTime = "2026-12-25T15:00:00Z"
+                )
+            ),
+            remoteTimeline = listOf(
+                ChatTimelineItem.UserParagraph(id = "ru-1", text = "修改通知并测试"),
+                ChatTimelineItem.ToolCard(
+                    id = "tc-edit",
+                    callId = "c-edit",
+                    toolName = "edit_file",
+                    stage = "completed",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "d:\\agyd\\app\\LiveNotificationState.kt"
+                ),
+                ChatTimelineItem.ToolCard(
+                    id = "tc-1",
+                    callId = "c-1",
+                    toolName = "run_command",
+                    stage = "running",
+                    title = "运行单元测试与构建",
+                    kind = "execute",
+                    outputText = "./gradlew :app:testDebugUnitTest --no-daemon"
+                )
+            ),
+            remoteBackgroundTasks = listOf(
+                RemoteBackgroundTask(taskId = "bg-1", label = "Gradle Build")
+            )
+        )
+
+        val running = tracker.project(remoteState, isAppInForeground = false, nowMs = 20_000L)
+            as LiveNotificationModel.Running
+        assertEquals(ControlMode.REMOTE, running.mode)
+        assertEquals(LiveProgressStage.TOOL_CALLING, running.stage)
+        assertEquals("远程 · COMICFLY", running.subText)
+        assertEquals("执行命令 · 运行单元测试与构建", running.title)
+        assertTrue(running.expandedText.contains("./gradlew :app:testDebugUnitTest --no-daemon"))
+        assertTrue(running.expandedText.contains("LiveNotificationState.kt"))
+
+        // Suspended / background waiting task must display as WAITING ("等待中"), NOT TOOL_CALLING ("执行中").
+        val waitingState = remoteState.copy(
+            remoteTimeline = listOf(
+                ChatTimelineItem.UserParagraph(id = "ru-1", text = "修改通知并测试"),
+                ChatTimelineItem.ToolCard(
+                    id = "tc-edit",
+                    callId = "c-edit",
+                    toolName = "edit_file",
+                    stage = "completed",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "d:\\agyd\\app\\LiveNotificationState.kt"
+                ),
+                ChatTimelineItem.ToolCard(
+                    id = "tc-bg",
+                    callId = "c-bg",
+                    toolName = "run_command",
+                    stage = "completed",
+                    title = "Gradle Build",
+                    kind = "execute",
+                    outputText = "Tool is running as a background task with task id: task-1"
+                )
+            ),
+            remoteBackgroundTasks = listOf(
+                RemoteBackgroundTask(taskId = "task-1", label = "Gradle Build")
+            )
+        )
+        val waitingModel = tracker.project(waitingState, isAppInForeground = false, nowMs = 20_500L)
+            as LiveNotificationModel.Running
+        assertEquals(LiveProgressStage.WAITING, waitingModel.stage)
+        assertEquals("等待中", waitingModel.chipText)
+        assertTrue(waitingModel.title.startsWith("等待中"))
+        assertTrue(waitingModel.expandedText.contains("Gradle Build"))
+
+        // Pending approval syncs exact in-app options and includes command detail.
+        val withApproval = remoteState.copy(
+            remotePendingApprovals = listOf(
+                ApprovalPayload(
+                    approvalId = "remote:casc-1:5",
+                    toolName = "run_command",
+                    riskCategory = "shell",
+                    riskLevel = "high",
+                    summary = "安装测试包到手机",
+                    argv = listOf("adb", "install", "-r", "app-coexist.apk"),
+                    options = listOf(
+                        ApprovalOption("opt-allow", "Allow once", kind = "allow_once"),
+                        ApprovalOption("opt-session", "Allow for session", kind = "allow_session"),
+                        ApprovalOption("opt-reject", "Reject", kind = "reject_once")
+                    ),
+                    isQuestion = false
+                )
+            )
+        )
+        val approvalModel = tracker.project(withApproval, isAppInForeground = false, nowMs = 21_000L)
+            as LiveNotificationModel.Approval
+        assertFalse(approvalModel.isQuestion)
+        assertEquals("待批准", approvalModel.chipText)
+        assertEquals("opt-reject", approvalModel.rejectOptionId)
+        assertEquals(listOf("允许一次", "本会话允许", "拒绝"), approvalModel.choices.map { it.label })
+        assertTrue(approvalModel.expandedText.contains("adb install -r app-coexist.apk"))
+
+        // Returning to idle while backgrounded emits Completed summary including edited files & reply preview.
+        val doneState = remoteState.copy(
+            remoteSessions = listOf(
+                remoteState.remoteSessions.first().copy(status = "CASCADE_RUN_STATUS_IDLE")
+            ),
+            remoteTimeline = remoteState.remoteTimeline + ChatTimelineItem.AssistantParagraph(
+                id = "ra-1",
+                text = "已完成实时通知展开详情改造并安装验证。"
+            ),
+            remoteBackgroundTasks = emptyList(),
+            remotePendingApprovals = emptyList()
+        )
+        val completed = tracker.project(doneState, isAppInForeground = false, nowMs = 25_000L)
+            as LiveNotificationModel.Completed
+        assertFalse(completed.isError)
+        assertEquals("任务已完成", completed.title)
+        assertEquals("远程 · COMICFLY", completed.subText)
+        assertTrue(completed.expandedText.contains("已完成实时通知展开详情改造"))
+        assertTrue(completed.expandedText.contains("LiveNotificationState.kt"))
+
+        // Subsequent idle poll stays Idle (completion is one-shot).
+        assertEquals(
+            LiveNotificationModel.Idle,
+            tracker.project(doneState, isAppInForeground = false, nowMs = 26_000L)
+        )
+    }
+
+    @Test
+    fun liveNotificationDisabledAndKeepAliveSummaryHaveCleanCopy() {
+        val tracker = LiveNotificationTracker()
+        val disabledState = AgydUiState(
+            preferences = AgydUiState().preferences.copy(liveNotificationEnabled = false),
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "s-1")
+        )
+        assertEquals(
+            LiveNotificationModel.Idle,
+            tracker.project(disabledState, isAppInForeground = false, nowMs = 1_000L)
+        )
+
+        // Verify all stages keep compact shortCriticalText suitable for Android 16 status pills.
+        LiveProgressStage.entries.forEach { stage ->
+            assertTrue(stage.chipText.length <= 6)
+        }
+
+        val keepAliveText = formatKeepAliveSummary(
+            AgydUiState(connectionState = DaemonConnectionState.CONNECTED)
+        )
+        assertFalse(keepAliveText.contains("Root"))
+        assertFalse(keepAliveText.contains("守护"))
+
+        val capsA16 = LiveNotificationCapabilities(
+            sdkInt = 36,
+            notificationsEnabled = true,
+            postNotificationsGranted = true,
+            android16Supported = true,
+            canPostPromotedNotifications = true
+        )
+        assertTrue(capsA16.statusSummary().contains("Android 16"))
+    }
+
+    @Test
+    fun askQuestionParsingAndTurnEndToolFinalizationWorkCleanly() {
+        val raw = """{"questions":[{"is_multi_select":false,"options":["(Recommended) 标准模式","紧凑模式"],"question":"请选择你希望测试的界面模式?"},{"is_multi_select":true,"options":["(Recommended) 单选交互","多选交互"],"question":"你想验证哪些功能?"}]}"""
+        val parsed = parseAskQuestionItems(raw)
+        assertNotNull(parsed)
+        assertEquals(2, parsed!!.size)
+        assertFalse(parsed[0].isMultiSelect)
+        assertTrue(parsed[0].options[0].isRecommended)
+        assertEquals("标准模式", parsed[0].options[0].displayLabel)
+        assertTrue(parsed[1].isMultiSelect)
+
+        val submitted = formatInteractiveQuestionSubmission(
+            questions = parsed,
+            selectedByIndex = mapOf(0 to listOf("标准模式"), 1 to listOf("单选交互", "多选交互")),
+            customByIndex = mapOf(1 to "额外备注")
+        )
+        assertTrue(submitted.contains("标准模式"))
+        assertTrue(submitted.contains("单选交互、多选交互、额外备注"))
+
+        // Hanging ask_question ToolCard must be finalized to completed when turn ends.
+        val timeline = listOf(
+            ChatTimelineItem.ToolCard(
+                id = "t-ask",
+                callId = "c-ask",
+                toolName = "Run ask_question",
+                stage = "in_progress",
+                title = "Run ask_question",
+                inputText = raw
+            )
+        )
+        val midTurn = AgydReducer.finalizeActiveTimelineItems(timeline, finalizeTools = false)
+        assertEquals("in_progress", (midTurn.single() as ChatTimelineItem.ToolCard).stage)
+        val endTurn = AgydReducer.finalizeActiveTimelineItems(timeline, finalizeTools = true)
+        assertEquals("completed", (endTurn.single() as ChatTimelineItem.ToolCard).stage)
+
+        // Snake-case old_string/new_string edit tool input must produce red/green diff lines.
+        val st = AgydReducer.reduceDaemonEvent(
+            AgydUiState(currentSessionId = "s-1"),
+            DaemonEvent.AcpToolCall(
+                seq = 50L,
+                sessionId = "s-1",
+                callId = "c-diff",
+                title = "edit_file",
+                kind = "edit",
+                status = "completed",
+                inputSummary = """{"file_path":"/workspace/Foo.kt","old_string":"val a = 1","new_string":"val a = 2\nval b = 3"}""",
+                outputSummary = "Applied 1 edit",
+                locations = listOf("/workspace/Foo.kt")
+            )
+        )
+        val card = st.timeline.single() as ChatTimelineItem.ToolCard
+        assertEquals("/workspace/Foo.kt", card.fileEditPath)
+        assertEquals(2, card.fileEditAddedLines)
+        assertEquals(1, card.fileEditRemovedLines)
+        assertEquals(3, card.fileEditDiffLines.size)
+    }
+
+    @Test
+    fun liveMonitorCompressesMiddleTelemetryAndSurfacesFooterQueueStats() {
+        // Boilerplate PowerShell directory/adb setup prefixes must be stripped to core command.
+        assertEquals(
+            "gradlew :app:testDebugUnitTest",
+            compressCommandSnippet("Set-Location d:\\agyd\\app; gradlew :app:testDebugUnitTest")
+        )
+        assertEquals(
+            "install -r app-coexist.apk",
+            compressCommandSnippet("\$adb = 'C:\\Sdk\\adb.exe'; & \$adb -s dev-1 install -r app-coexist.apk")
+        )
+
+        val tracker = LiveNotificationTracker()
+        val state = AgydUiState(
+            currentSessionId = "s-1",
+            activeTurn = ActiveTurnStatus(
+                state = "running",
+                sessionId = "s-1",
+                turnId = "t-2",
+                stepCount = 6L
+            ),
+            modelPhase = ModelActivityPhase.THINKING,
+            sessionConfig = SessionConfigState(currentModelName = "Gemini 4 Neon"),
+            contextWindow = ContextWindowUsage(usedTokens = 48_000L, maxTokens = 100_000L, fillRatio = 0.48),
+            queuedPrompts = listOf(
+                QueuedFollowUpPrompt(
+                    id = "q-1",
+                    text = "编译完顺便跑一下实机测试",
+                    mode = ControlMode.LOCAL,
+                    sessionId = "s-1"
+                )
+            ),
+            timeline = listOf(
+                ChatTimelineItem.UserParagraph(id = "u1", text = "重构监视面板"),
+                ChatTimelineItem.ToolCard(
+                    id = "e1",
+                    callId = "ce1",
+                    toolName = "edit_file",
+                    stage = "completed",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "d:\\agyd\\app\\LiveNotificationState.kt",
+                    fileEditAddedLines = 30,
+                    fileEditRemovedLines = 10
+                ),
+                ChatTimelineItem.ToolCard(
+                    id = "e2",
+                    callId = "ce2",
+                    toolName = "edit_file",
+                    stage = "completed",
+                    title = "edit_file",
+                    kind = "edit",
+                    fileEditPath = "d:\\agyd\\app\\LiveStatusNotificationManager.kt",
+                    fileEditAddedLines = 40,
+                    fileEditRemovedLines = 20
+                ),
+                ChatTimelineItem.ThinkingBlock(
+                    id = "th-long",
+                    text = "First old paragraph that should be dropped.\nSecond old paragraph also dropped.\n压缩中部信息并展示底部状态栏与快捷操作",
+                    isThinking = true
+                )
+            )
+        )
+
+        val model = tracker.project(state, isAppInForeground = false, nowMs = 50_000L)
+            as LiveNotificationModel.Running
+        // Middle must be tightly compressed (single latest thought line, compact multi-file summary).
+        assertFalse(model.primaryContent.contains("First old paragraph"))
+        assertTrue(model.primaryContent.contains("压缩中部信息并展示底部状态栏与快捷操作"))
+        val secondary = requireNotNull(model.secondaryContent)
+        assertTrue(secondary.contains("LiveStatusNotificationManager.kt 等 2 文件"))
+        assertTrue(secondary.contains("+70 / -30"))
+        // Bottom telemetry footer must include step, context %, and queued follow-up count.
+        assertTrue(model.footerStatus.contains("第 6 步"))
+        assertTrue(model.footerStatus.contains("上下文 48%"))
+        assertTrue(model.footerStatus.contains("待发 1 条"))
+        assertEquals(1, model.queuedPromptCount)
+        assertEquals("q-1", model.firstQueuedPromptId)
+        assertEquals("待发 1 条", model.islandRightText)
+        // Strict vertical budget: max 3 detail lines (primary + secondary + footer).
+        assertTrue(model.detailLines.size <= 3)
+    }
+
+    @Test
+    fun backgroundTaskCompletionBackfillDiffCountsPathMatchAndTodoIsolationWork() {
+        // 1. Incremental window must backfill SYSTEM_MESSAGE background completion onto earlier launch step.
+        val launchStep = RemoteMessageStep(
+            index = 10,
+            type = "CORTEX_STEP_TYPE_RUN_COMMAND",
+            status = "CORTEX_STEP_STATUS_RUNNING",
+            role = RemoteStepRole.TOOL,
+            text = "",
+            toolTitle = "Gradle Build",
+            toolDetail = "$ ./gradlew assembleDebug\n\nTool is running as a background task with task id: conv/task-42",
+            backgroundTaskId = "conv/task-42"
+        )
+        val merged = AgydReducer.mergeRemoteStepWindow(
+            existing = mapOf(10 to launchStep),
+            batch = RemoteStepsBatch(
+                steps = emptyList(),
+                pendingInteractions = emptyList(),
+                windowStartIndex = 12,
+                windowEndIndex = 15,
+                rawCount = 3,
+                completedBackgroundTasks = listOf(
+                    RemoteBackgroundTaskCompletion(
+                        taskId = "conv/task-42",
+                        succeeded = true,
+                        outputText = "Command exited with code 0.\nBUILD SUCCESSFUL",
+                        logPath = "C:/logs/task-42.log"
+                    )
+                )
+            ),
+            prevWindowStart = 0,
+            prevWindowEnd = 12
+        )
+        val backfilled = merged.stepsByIndex[10]!!
+        assertEquals("CORTEX_STEP_STATUS_DONE", backfilled.status)
+        assertTrue(backfilled.toolDetail.contains("BUILD SUCCESSFUL"))
+        assertEquals("C:/logs/task-42.log", backfilled.backgroundLogPath)
+
+        // Log path extraction works on local ToolCard output too.
+        val localBgCard = ChatTimelineItem.ToolCard(
+            id = "bg-local",
+            callId = "c-bg",
+            toolName = "run_command",
+            stage = "running",
+            title = "Build",
+            outputText = "Task logs are available at: file:///data/local/tmp/task-1.log"
+        )
+        assertEquals("/data/local/tmp/task-1.log", extractTaskLogPath(localBgCard))
+
+        // 2. Local diff counting trims unchanged context lines instead of counting whole Target/Replacement.
+        val localEdit = AgydReducer.reduceDaemonEvent(
+            AgydUiState(currentSessionId = "s-1"),
+            DaemonEvent.AcpToolCall(
+                seq = 60L,
+                sessionId = "s-1",
+                callId = "c-ctx-diff",
+                title = "edit_file",
+                kind = "edit",
+                status = "completed",
+                inputSummary = """{"Path":"/workspace/A.kt","Target":"line1\nline2\nold3\nline4","Replacement":"line1\nline2\nnew3a\nnew3b\nline4"}""",
+                outputSummary = "Applied 1 edit",
+                locations = listOf("/workspace/A.kt")
+            )
+        ).timeline.single() as ChatTimelineItem.ToolCard
+        assertEquals(2, localEdit.fileEditAddedLines)
+        assertEquals(1, localEdit.fileEditRemovedLines)
+
+        // 3. Cumulative trajectory diffs attached to multiple edits in the same turn must NOT multiply!
+        val timelineWithCumulative = listOf(
+            ChatTimelineItem.UserParagraph(id = "u1", text = "edit twice"),
+            ChatTimelineItem.ToolCard(
+                id = "tc-1",
+                callId = "1",
+                toolName = "edit",
+                stage = "completed",
+                title = "编辑 A.kt",
+                fileEditPath = "file:///d%3A/agyd/A.kt",
+                fileEditAddedLines = 300,
+                fileEditRemovedLines = 50,
+                fileEditDiffIsCumulative = true
+            ),
+            ChatTimelineItem.ToolCard(
+                id = "tc-2",
+                callId = "2",
+                toolName = "edit",
+                stage = "completed",
+                title = "编辑 A.kt",
+                fileEditPath = "D:\\agyd\\A.kt",
+                fileEditAddedLines = 300,
+                fileEditRemovedLines = 50,
+                fileEditDiffIsCumulative = true
+            ),
+            ChatTimelineItem.AssistantParagraph(id = "a1", text = "done")
+        )
+        val entries = buildDisplayTimelineEntries(timelineWithCumulative, isTurnActive = false)
+        val summary = entries.filterIsInstance<DisplayTimelineEntry.TurnFileChangesSummary>().single()
+        assertEquals(1, summary.files.size)
+        assertEquals(300, summary.files.single().addedLines)
+        assertEquals(50, summary.files.single().removedLines)
+        assertEquals(2, summary.files.single().editCount)
+
+        // 4. Cross-turn TodoListUpdated with the same plan callId MUST create a new card in Turn 2.
+        var todoState = AgydUiState(
+            currentSessionId = "s-1",
+            timeline = listOf(ChatTimelineItem.UserParagraph(id = "u1", text = "turn 1"))
+        )
+        todoState = AgydReducer.reduceDaemonEvent(
+            todoState,
+            DaemonEvent.TodoListUpdated(
+                seq = 1L,
+                sessionId = "s-1",
+                callId = "plan-s-1",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("Step A", "done"))
+            )
+        )
+        todoState = todoState.copy(
+            timeline = todoState.timeline + ChatTimelineItem.UserParagraph(id = "u2", text = "turn 2")
+        )
+        todoState = AgydReducer.reduceDaemonEvent(
+            todoState,
+            DaemonEvent.TodoListUpdated(
+                seq = 2L,
+                sessionId = "s-1",
+                callId = "plan-s-1",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("Step B", "in_progress"))
+            )
+        )
+        val todoCards = todoState.timeline.filterIsInstance<ChatTimelineItem.TodoChecklistCard>()
+        assertEquals(2, todoCards.size)
+        assertEquals("Step A", todoCards[0].steps.single().title)
+        assertEquals("Step B", todoCards[1].steps.single().title)
+
+        // 5. Remote Todo status normalization handles Protobuf enum variants & path normalization decodes URIs.
+        assertEquals("done", AntigravityRemoteClient.normalizeTodoStatus("TODO_STATUS_COMPLETED"))
+        assertEquals("in_progress", AntigravityRemoteClient.normalizeTodoStatus("STEP_STATUS_IN_PROGRESS"))
+        assertEquals(
+            AntigravityRemoteClient.normalizePathForMatch("file:///d%3A/agyd/Foo.kt"),
+            AntigravityRemoteClient.normalizePathForMatch("D:\\agyd\\Foo.kt")
         )
     }
 }

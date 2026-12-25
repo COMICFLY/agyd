@@ -17,6 +17,7 @@ import io.github.comicfly.agyd.data.protocol.ModelChoice
 import io.github.comicfly.agyd.data.protocol.ModelUsageSubtotal
 import io.github.comicfly.agyd.data.protocol.SessionConfigState
 import io.github.comicfly.agyd.data.protocol.SessionUsage
+import io.github.comicfly.agyd.data.protocol.TodoStepItem
 import io.github.comicfly.agyd.data.protocol.TurnUsage
 import io.github.comicfly.agyd.data.runtime.WorkspaceArtifactItem
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +81,17 @@ data class RemoteBackgroundTask(
     val taskId: String,
     val label: String,
     val startedAtMs: Long? = null,
-    val stepIndex: Int = -1
+    val stepIndex: Int = -1,
+    val logPath: String? = null,
+    val command: String? = null,
+    val outputPreview: String = ""
+)
+
+data class RemoteBackgroundTaskCompletion(
+    val taskId: String,
+    val succeeded: Boolean,
+    val outputText: String,
+    val logPath: String? = null
 )
 
 data class RemoteStepsBatch(
@@ -89,7 +100,8 @@ data class RemoteStepsBatch(
     val windowStartIndex: Int = 0,
     val windowEndIndex: Int = 0,
     val rawCount: Int = 0,
-    val backgroundTasks: List<RemoteBackgroundTask> = emptyList()
+    val backgroundTasks: List<RemoteBackgroundTask> = emptyList(),
+    val completedBackgroundTasks: List<RemoteBackgroundTaskCompletion> = emptyList()
 )
 
 data class RemoteTrajectoryFileDiff(
@@ -126,6 +138,10 @@ data class RemoteMessageStep(
     val fileEditAddedLines: Int = 0,
     val fileEditRemovedLines: Int = 0,
     val fileEditDiffLines: List<RemoteDiffLine> = emptyList(),
+    val fileEditDiffIsCumulative: Boolean = false,
+    val backgroundTaskId: String? = null,
+    val backgroundLogPath: String? = null,
+    val todoSteps: List<TodoStepItem> = emptyList(),
     val durationMs: Long? = null
 )
 
@@ -315,7 +331,9 @@ object AntigravityRemoteClient {
     private suspend fun postJspb(
         method: String,
         bodyJson: String,
-        queryString: String = ""
+        queryString: String = "",
+        connectTimeoutMs: Int = 20_000,
+        readTimeoutMs: Int = 90_000
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val cookieHeader = getCookieHeader()
@@ -327,8 +345,8 @@ object AntigravityRemoteClient {
             val url = URL("$RPC_BASE/$method$suffix")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 90_000
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json+protobuf")
                 setRequestProperty("Accept", "application/json+protobuf, application/json")
@@ -446,7 +464,9 @@ object AntigravityRemoteClient {
     suspend fun proxyJsonRpc(
         instanceUuid: String,
         methodName: String,
-        requestJson: JSONObject = JSONObject()
+        requestJson: JSONObject = JSONObject(),
+        connectTimeoutMs: Int = 20_000,
+        readTimeoutMs: Int = 90_000
     ): Result<JSONObject> {
         val rpcPath = if (methodName.startsWith("/")) methodName else "$LS_PREFIX/$methodName"
         val shortName = rpcPath.substringAfterLast('/')
@@ -469,12 +489,24 @@ object AntigravityRemoteClient {
         return postJspb(
             method = "ProxyCommand",
             bodyJson = body,
-            queryString = "\$unique=$shortName"
+            queryString = "\$unique=$shortName",
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs
         ).mapCatching { parseJspbProxyResponse(it, methodName) }
     }
 
-    suspend fun listSessions(instanceUuid: String): Result<List<RemoteSession>> {
-        return proxyJsonRpc(instanceUuid, "GetAllCascadeTrajectories", JSONObject()).mapCatching { json ->
+    suspend fun listSessions(
+        instanceUuid: String,
+        readTimeoutMs: Int = 90_000
+    ): Result<List<RemoteSession>> {
+        val connectTimeoutMs = minOf(20_000, readTimeoutMs)
+        return proxyJsonRpc(
+            instanceUuid = instanceUuid,
+            methodName = "GetAllCascadeTrajectories",
+            requestJson = JSONObject(),
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs
+        ).mapCatching { json ->
             val summaries = json.optJSONObject("trajectorySummaries") ?: JSONObject()
             val list = mutableListOf<RemoteSession>()
             val keys = summaries.keys()
@@ -565,7 +597,8 @@ object AntigravityRemoteClient {
         startIndex: Int,
         endIndex: Int,
         trajectoryId: String = cascadeId,
-        shrinkFromStart: Boolean = false
+        shrinkFromStart: Boolean = false,
+        readTimeoutMs: Int = 90_000
     ): Result<RemoteStepsBatch> {
         val safeStart = startIndex.coerceAtLeast(0)
         val safeEnd = endIndex.coerceAtLeast(safeStart + 1)
@@ -585,7 +618,8 @@ object AntigravityRemoteClient {
                 cascadeId = cascadeId,
                 stepOffset = reqStart,
                 endIndex = reqEnd,
-                trajectoryId = trajectoryId
+                trajectoryId = trajectoryId,
+                readTimeoutMs = readTimeoutMs
             )
             if (res.isSuccess) return res
             lastFailure = res
@@ -629,7 +663,8 @@ object AntigravityRemoteClient {
         cascadeId: String,
         stepOffset: Int,
         endIndex: Int,
-        trajectoryId: String
+        trajectoryId: String,
+        readTimeoutMs: Int = 90_000
     ): Result<RemoteStepsBatch> {
         val req = JSONObject()
             .put("cascadeId", cascadeId)
@@ -639,22 +674,39 @@ object AntigravityRemoteClient {
             .put("startIndex", stepOffset)
             .put("endIndex", endIndex)
 
-        return proxyJsonRpc(instanceUuid, "GetCascadeTrajectorySteps", req).mapCatching { json ->
+        val connectTimeoutMs = minOf(20_000, readTimeoutMs)
+        return proxyJsonRpc(
+            instanceUuid = instanceUuid,
+            methodName = "GetCascadeTrajectorySteps",
+            requestJson = req,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs
+        ).mapCatching { json ->
             val stepsArr = json.optJSONArray("steps") ?: JSONArray()
             val out = mutableListOf<RemoteMessageStep>()
             val pending = mutableListOf<RemotePendingInteraction>()
             val activeBgById = LinkedHashMap<String, RemoteBackgroundTask>()
+            val outIdxByTaskId = HashMap<String, Int>()
+            val completedBgTasks = mutableListOf<RemoteBackgroundTaskCompletion>()
             val bgLaunchIdRegex = Regex("""background task with task id:\s*([^\s"'<>]+)""", RegexOption.IGNORE_CASE)
             val bgDescRegex = Regex("""(?m)^Task Description:\s*(.+)$""")
+            val bgLogRegex = Regex("""(?:Task logs are available at|Log):\s*(file://[^\s"'<>]+|/[A-Za-z0-9._/\-:@%]+|[A-Za-z]:\\[^\s"'<>]+)""", RegexOption.IGNORE_CASE)
             val bgDoneRegex = Regex("""Task id\s+"([^"]+)"\s+(?:finished|was canceled|failed)""", RegexOption.IGNORE_CASE)
             val bgSenderRegex = Regex("""sender=([^\s<>]+)""")
+            val bgExitCodeRegex = Regex("""Command exited with code\s+(-?\d+)""", RegexOption.IGNORE_CASE)
 
             for (i in 0 until stepsArr.length()) {
                 val obj = stepsArr.optJSONObject(i) ?: continue
                 val absIdx = stepOffset + i
                 parseWaitingInteraction(cascadeId, trajectoryId, absIdx, obj)
                     ?.let { pending += it }
-                parseStep(absIdx, obj)?.let { out += it }
+                val parsedStep = parseStep(absIdx, obj)
+                val insertedOutIdx = if (parsedStep != null) {
+                    out += parsedStep
+                    out.lastIndex
+                } else {
+                    -1
+                }
 
                 // Track background tasks launched or finished inside this step slice
                 val stepType = obj.optString("type", "")
@@ -668,17 +720,39 @@ object AntigravityRemoteClient {
                     .ifBlank { obj.optString("content").orEmpty() }
                     .ifBlank { genericResult }
 
-                // 1. Check completion / cancellation in SYSTEM_MESSAGE
+                // 1. Check completion / cancellation in SYSTEM_MESSAGE and backfill task output
                 if (stepType.contains("SYSTEM_MESSAGE", ignoreCase = true) || rawContentText.contains("Task id ", ignoreCase = true)) {
-                    bgDoneRegex.find(rawContentText)?.groupValues?.getOrNull(1)?.let { doneId ->
+                    val doneId = bgDoneRegex.find(rawContentText)?.groupValues?.getOrNull(1)
+                        ?: if (rawContentText.contains("finished", ignoreCase = true) ||
+                            rawContentText.contains("canceled", ignoreCase = true) ||
+                            rawContentText.contains("completed", ignoreCase = true) ||
+                            rawContentText.contains("failed", ignoreCase = true)
+                        ) {
+                            bgSenderRegex.find(rawContentText)?.groupValues?.getOrNull(1)
+                        } else {
+                            null
+                        }
+                    if (!doneId.isNullOrBlank()) {
                         activeBgById.remove(doneId)
-                    }
-                    if (rawContentText.contains("finished", ignoreCase = true) ||
-                        rawContentText.contains("canceled", ignoreCase = true) ||
-                        rawContentText.contains("completed", ignoreCase = true)
-                    ) {
-                        bgSenderRegex.find(rawContentText)?.groupValues?.getOrNull(1)?.let { senderId ->
-                            activeBgById.remove(senderId)
+                        val exitCode = bgExitCodeRegex.find(rawContentText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        val failed = (exitCode != null && exitCode != 0) ||
+                            rawContentText.contains("was canceled", ignoreCase = true) ||
+                            rawContentText.contains("finished with error", ignoreCase = true) ||
+                            rawContentText.contains("\"$doneId\" failed", ignoreCase = true)
+                        val doneLogPath = bgLogRegex.find(rawContentText)?.groupValues?.getOrNull(1)
+                            ?.let { decodeFileUriToPath(it) }
+                        val cleanedCompletion = extractBackgroundCompletionOutput(rawContentText)
+                        val completion = RemoteBackgroundTaskCompletion(
+                            taskId = doneId,
+                            succeeded = !failed,
+                            outputText = cleanedCompletion,
+                            logPath = doneLogPath
+                        )
+                        completedBgTasks += completion
+                        val launchOutIdx = outIdxByTaskId[doneId]
+                        if (launchOutIdx != null && launchOutIdx in out.indices) {
+                            val prevStep = out[launchOutIdx]
+                            out[launchOutIdx] = mergeBackgroundCompletionIntoStep(prevStep, completion)
                         }
                     }
                 }
@@ -693,18 +767,34 @@ object AntigravityRemoteClient {
                         val rawArgs = toolCall?.optString("argumentsJson").orEmpty()
                         if (rawArgs.trimStart().startsWith("{")) JSONObject(rawArgs) else null
                     }.getOrNull() ?: genericObj?.optJSONObject("toolCallStep")?.optJSONObject("functionCall")?.optJSONObject("args")
+                    val cmdLine = argsObj?.optString("CommandLine").orEmpty()
+                        .ifBlank { argsObj?.optString("command").orEmpty() }
                     val label = bgDescRegex.find(genericResult)?.groupValues?.getOrNull(1)?.trim()
                         ?: argsObj?.optString("toolSummary")?.takeIf { it.isNotBlank() }
                         ?: argsObj?.optString("Description")?.takeIf { it.isNotBlank() }
                         ?: genericObj?.optJSONObject("result")?.optJSONObject("stepRenderInfo")?.optString("title")?.takeIf { it.isNotBlank() }
-                        ?: argsObj?.optString("CommandLine")?.lineSequence()?.firstOrNull()?.take(40)
+                        ?: cmdLine.lineSequence().firstOrNull()?.take(40)?.takeIf { it.isNotBlank() }
                         ?: toolCall?.optString("name")?.takeIf { it.isNotBlank() }
                         ?: "后台任务"
+                    val logPath = bgLogRegex.find(genericResult)?.groupValues?.getOrNull(1)
+                        ?.let { decodeFileUriToPath(it) }
+                        ?: bgLogRegex.find(rawContentText)?.groupValues?.getOrNull(1)
+                            ?.let { decodeFileUriToPath(it) }
+                    if (insertedOutIdx >= 0) {
+                        outIdxByTaskId[launchedTaskId] = insertedOutIdx
+                        out[insertedOutIdx] = out[insertedOutIdx].copy(
+                            backgroundTaskId = launchedTaskId,
+                            backgroundLogPath = logPath ?: out[insertedOutIdx].backgroundLogPath
+                        )
+                    }
                     activeBgById[launchedTaskId] = RemoteBackgroundTask(
                         taskId = launchedTaskId,
                         label = label,
                         startedAtMs = createdAtMs,
-                        stepIndex = absIdx
+                        stepIndex = absIdx,
+                        logPath = logPath,
+                        command = cmdLine.takeIf { it.isNotBlank() },
+                        outputPreview = truncateHeadAndTail(genericResult.ifBlank { rawContentText }, 3_200)
                     )
                 } else if (isStillRunning && (stepType.contains("GENERIC", true) || stepType.contains("RUN_COMMAND", true))) {
                     val toolCall = metaObj?.optJSONObject("toolCall")
@@ -712,17 +802,27 @@ object AntigravityRemoteClient {
                         ?.optJSONObject("stepRenderInfo")
                         ?.optString("title")
                         .orEmpty()
-                    val cmdLine = obj.optJSONObject("runCommand")?.optString("commandLine").orEmpty()
+                    val runCmdObj = obj.optJSONObject("runCommand")
+                    val cmdLine = runCmdObj?.optString("commandLine").orEmpty()
+                        .ifBlank { runCmdObj?.optString("command").orEmpty() }
+                    val runOut = runCmdObj?.optJSONObject("combinedOutput")?.optString("full").orEmpty()
+                        .ifBlank { runCmdObj?.optString("output").orEmpty() }
+                        .ifBlank { genericResult }
                     val label = renderTitle
                         .ifBlank { cmdLine.lineSequence().firstOrNull()?.take(40).orEmpty() }
                         .ifBlank { toolCall?.optString("name").orEmpty() }
                         .ifBlank { "后台任务" }
                     val syntheticId = "step-$absIdx"
+                    val logPath = bgLogRegex.find(runOut)?.groupValues?.getOrNull(1)
+                        ?.let { decodeFileUriToPath(it) }
                     activeBgById[syntheticId] = RemoteBackgroundTask(
                         taskId = syntheticId,
                         label = label,
                         startedAtMs = createdAtMs,
-                        stepIndex = absIdx
+                        stepIndex = absIdx,
+                        logPath = logPath,
+                        command = cmdLine.takeIf { it.isNotBlank() },
+                        outputPreview = truncateHeadAndTail(runOut, 3_200)
                     )
                 }
             }
@@ -733,7 +833,8 @@ object AntigravityRemoteClient {
                 windowStartIndex = stepOffset,
                 windowEndIndex = stepOffset + rawCount,
                 rawCount = rawCount,
-                backgroundTasks = activeBgById.values.toList()
+                backgroundTasks = activeBgById.values.toList(),
+                completedBackgroundTasks = completedBgTasks
             )
         }
     }
@@ -873,8 +974,14 @@ object AntigravityRemoteClient {
         } else {
             rawGitDiff
         }
-        val sections = text.replace("\r\n", "\n").split(Regex("(?m)(?=^diff --git )"))
-            .filter { it.isNotBlank() }
+        val normalizedText = text.replace("\r\n", "\n")
+        val sections = when {
+            normalizedText.contains("\ndiff --git ") || normalizedText.startsWith("diff --git ") ->
+                normalizedText.split(Regex("(?m)(?=^diff --git )"))
+            normalizedText.contains("\n--- a/") || normalizedText.startsWith("--- a/") ->
+                normalizedText.split(Regex("(?m)(?=^--- a/)"))
+            else -> listOf(normalizedText)
+        }.filter { it.isNotBlank() }
         val result = mutableListOf<RemoteTrajectoryFileDiff>()
         for (sec in sections) {
             var path = ""
@@ -914,6 +1021,13 @@ object AntigravityRemoteClient {
         maxLines: Int = 240
     ): Pair<Int, Int> {
         if (obj == null) return 0 to 0
+        // 0. Unwrap nested fileDiff object if present
+        val nestedFileDiff = obj.optJSONObject("fileDiff")
+        if (nestedFileDiff != null) {
+            val (na, nd) = parseAnyDiffObject(nestedFileDiff, outLines, maxLines)
+            if (outLines.isNotEmpty()) return na to nd
+        }
+
         // 1. Structured unifiedDiff.lines[] (legacy & codeAction)
         var (added, removed) = parseDiffBlock(obj, outLines)
         if (outLines.isNotEmpty()) return added to removed
@@ -922,7 +1036,12 @@ object AntigravityRemoteClient {
         val rawStr = listOf("unifiedDiff", "unifiedDiffText", "patch", "diffText", "diff", "gitDiff")
             .firstNotNullOfOrNull { key ->
                 val v = obj.opt(key)
-                (v as? String)?.takeIf { it.isNotBlank() }
+                when (v) {
+                    is String -> v.takeIf { it.isNotBlank() }
+                    is JSONObject -> listOf("unifiedDiff", "unifiedDiffText", "patch", "diffText", "text")
+                        .firstNotNullOfOrNull { inner -> (v.opt(inner) as? String)?.takeIf { it.isNotBlank() } }
+                    else -> null
+                }
             }.orEmpty()
         if (rawStr.isNotBlank()) {
             val (a, d) = parseUnifiedDiffText(rawStr, outLines, maxLines)
@@ -978,11 +1097,15 @@ object AntigravityRemoteClient {
             if (outLines.isNotEmpty()) return added to removed
         }
 
-        // 4. oldContent / originalContent + newContent / modifiedContent fallback
+        // 4. oldContent / originalContent / old_string + newContent / modifiedContent / new_string fallback
         val oldText = obj.optString("oldContent").ifBlank { obj.optString("originalContent") }
             .ifBlank { obj.optString("beforeContent") }
+            .ifBlank { obj.optString("old_string") }
+            .ifBlank { obj.optString("target") }
         val newText = obj.optString("newContent").ifBlank { obj.optString("modifiedContent") }
             .ifBlank { obj.optString("afterContent") }
+            .ifBlank { obj.optString("new_string") }
+            .ifBlank { obj.optString("replacement") }
         if (oldText.isNotEmpty() || newText.isNotEmpty()) {
             val (a, r) = computeLineDiff(oldText, newText, outLines, maxLines)
             if (outLines.isNotEmpty()) return a to r
@@ -990,7 +1113,10 @@ object AntigravityRemoteClient {
         return added to removed
     }
 
-    private fun parseTrajectoryFileDiffsJson(json: JSONObject): List<RemoteTrajectoryFileDiff> {
+    private fun parseTrajectoryFileDiffsJson(rawJson: JSONObject): List<RemoteTrajectoryFileDiff> {
+        val json = rawJson.optJSONObject("response")
+            ?: rawJson.optJSONObject("result")
+            ?: rawJson
         val arr = json.optJSONArray("fileDiffs")
             ?: json.optJSONArray("trajectoryFileDiffs")
             ?: json.optJSONArray("files")
@@ -1005,10 +1131,17 @@ object AntigravityRemoteClient {
                 .ifBlank { item.optString("path").orEmpty() }
                 .ifBlank { item.optString("filePath").orEmpty() }
                 .ifBlank { item.optString("relativePath").orEmpty() }
+                .ifBlank { item.optJSONObject("fileDiff")?.optString("uri").orEmpty() }
+                .ifBlank { item.optJSONObject("fileDiff")?.optString("path").orEmpty() }
             val cleanPath = decodeFileUriToPath(rawPath)
             if (cleanPath.isBlank()) continue
             val diffLines = mutableListOf<RemoteDiffLine>()
             var (added, removed) = parseAnyDiffObject(item.optJSONObject("diff"), diffLines)
+            if (diffLines.isEmpty()) {
+                val (a1, r1) = parseAnyDiffObject(item.optJSONObject("fileDiff"), diffLines)
+                if (added == 0) added = a1
+                if (removed == 0) removed = r1
+            }
             if (diffLines.isEmpty()) {
                 val (a2, r2) = parseAnyDiffObject(item, diffLines)
                 if (added == 0) added = a2
@@ -1078,20 +1211,18 @@ object AntigravityRemoteClient {
             parseTrajectoryFileDiffsJson(json)
         }
         val primaryList = primary.getOrNull().orEmpty()
-        if (primaryList.any { it.diffLines.isNotEmpty() }) {
-            return Result.success(primaryList)
-        }
-        // Fallback: official `GetTurnDiff` (returns FileDiffData[] with unified diffs for latest turn)
+        // Only merge GetTurnDiff for files missing from GetTrajectoryFileDiffs or missing diffLines
+        // so turn-level diffs never blindly overwrite trajectory diffs or vice versa.
         val turnDiff = proxyJsonRpc(instanceUuid, "GetTurnDiff", req).mapCatching { json ->
             parseTrajectoryFileDiffsJson(json)
         }.getOrNull().orEmpty()
-        if (turnDiff.isNotEmpty()) {
+        if (primaryList.isNotEmpty() || turnDiff.isNotEmpty()) {
             val byPath = LinkedHashMap<String, RemoteTrajectoryFileDiff>()
-            primaryList.forEach { byPath[it.path.replace('\\', '/').lowercase()] = it }
+            primaryList.forEach { byPath[normalizePathForMatch(it.path)] = it }
             turnDiff.forEach { td ->
-                val k = td.path.replace('\\', '/').lowercase()
+                val k = normalizePathForMatch(td.path)
                 val prev = byPath[k]
-                if (prev == null || td.diffLines.isNotEmpty()) {
+                if (prev == null || (prev.diffLines.isEmpty() && td.diffLines.isNotEmpty())) {
                     byPath[k] = td
                 }
             }
@@ -1631,13 +1762,21 @@ object AntigravityRemoteClient {
     suspend fun getSessionUsage(
         instanceUuid: String,
         cascadeId: String,
-        workspaceUri: String? = null
+        workspaceUri: String? = null,
+        readTimeoutMs: Int = 90_000
     ): Result<RemoteSessionUsageSnapshot> {
         val req = JSONObject()
             .put("cascadeId", cascadeId)
             .put("generatorMetadataOffset", 0)
             .put("includeMessages", false)
-        return proxyJsonRpc(instanceUuid, "GetCascadeTrajectoryGeneratorMetadata", req).mapCatching { json ->
+        val connectTimeoutMs = minOf(20_000, readTimeoutMs)
+        return proxyJsonRpc(
+            instanceUuid = instanceUuid,
+            methodName = "GetCascadeTrajectoryGeneratorMetadata",
+            requestJson = req,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs
+        ).mapCatching { json ->
             val list = json.optJSONArray("generatorMetadata") ?: JSONArray()
             if (list.length() == 0) {
                 return@mapCatching RemoteSessionUsageSnapshot(
@@ -2614,18 +2753,32 @@ object AntigravityRemoteClient {
                 val snap = arr.optJSONObject(i) ?: continue
                 val rawUri = snap.optString("artifactAbsoluteUri").trim()
                 val rawName = snap.optString("artifactName").trim()
-                val decodedPath = runCatching {
-                    java.net.URLDecoder.decode(rawUri, "UTF-8")
-                }.getOrDefault(rawUri)
-                    .removePrefix("file:///")
-                    .removePrefix("file://")
+                val decodedPath = decodeFileUriToPath(rawUri)
                 val name = rawName.ifBlank {
                     decodedPath.replace('\\', '/').substringAfterLast('/').ifBlank { "artifact-$i" }
                 }
-                val pathKey = rawUri.ifBlank { decodedPath }.ifBlank { name }
-                val content = snap.optString("content").orEmpty()
-                if (content.isNotBlank()) {
-                    inlineContents[pathKey] = content
+                val pathKey = decodedPath.ifBlank { rawUri }.ifBlank { name }
+                val rawContent = snap.optString("content").orEmpty()
+                val decodedContent = if (rawContent.isNotEmpty()) {
+                    decodeRemoteFilePayload(rawContent = rawContent)
+                } else {
+                    null
+                }
+                val contentText = decodedContent?.text.orEmpty()
+                if (contentText.isNotBlank()) {
+                    inlineContents[pathKey] = contentText
+                    if (rawUri.isNotBlank() && rawUri != pathKey) {
+                        inlineContents[rawUri] = contentText
+                    }
+                }
+                val metaSize = snap.optLongOrNull("sizeBytes")
+                    ?: snap.optLongOrNull("fileSize")
+                    ?: snap.optLongOrNull("byteSize")
+                    ?: snap.optJSONObject("metadata")?.optLongOrNull("sizeBytes")
+                val resolvedSize = when {
+                    metaSize != null && metaSize >= 0L -> metaSize
+                    decodedContent?.totalBytes != null && rawContent.isNotEmpty() -> decodedContent.totalBytes
+                    else -> -1L // Unknown size: UI displays "—" until probed via ReadFile
                 }
                 val lastEditedObj = snap.optJSONObject("lastEdited")
                 val modSec = lastEditedObj?.optLongOrNull("seconds")
@@ -2633,7 +2786,7 @@ object AntigravityRemoteClient {
                 items += WorkspaceArtifactItem(
                     name = name,
                     path = pathKey,
-                    sizeBytes = content.toByteArray(StandardCharsets.UTF_8).size.toLong(),
+                    sizeBytes = resolvedSize,
                     modifiedSec = modSec,
                     isDirectory = false
                 )
@@ -2932,13 +3085,14 @@ object AntigravityRemoteClient {
         return proxyJsonRpc(instanceUuid, "DeleteCascadeTrajectory", req).map { }
     }
 
-    private fun decodeFileUriToPath(uriOrPath: String): String {
+    internal fun decodeFileUriToPath(uriOrPath: String): String {
         val trimmed = uriOrPath.trim()
         if (trimmed.isEmpty()) return ""
         val decoded = runCatching { java.net.URLDecoder.decode(trimmed, "UTF-8") }
             .getOrDefault(trimmed)
             .substringBefore('#')
-        return when {
+            .replace(Regex(""":\d+(?::\d+)?$"""), "")
+        val stripped = when {
             decoded.startsWith("file:///") -> {
                 val rest = decoded.removePrefix("file:///")
                 if (rest.length >= 2 && rest[1] == ':') rest else "/$rest"
@@ -2946,6 +3100,83 @@ object AntigravityRemoteClient {
             decoded.startsWith("file://") -> decoded.removePrefix("file://")
             else -> decoded
         }
+        return if (stripped.length >= 3 && stripped[0] == '/' && stripped[2] == ':') {
+            stripped.drop(1)
+        } else {
+            stripped
+        }
+    }
+
+    internal fun normalizePathForMatch(raw: String): String {
+        return decodeFileUriToPath(raw).replace('\\', '/').trimEnd('/').lowercase()
+    }
+
+    internal fun truncateHeadAndTail(raw: String, maxChars: Int = 4_500): String {
+        val trimmed = raw.trim()
+        if (trimmed.length <= maxChars) return trimmed
+        val headLen = (maxChars * 0.30).toInt().coerceAtLeast(300)
+        val tailLen = (maxChars - headLen - 48).coerceAtLeast(600)
+        val omitted = trimmed.length - headLen - tailLen
+        return "${trimmed.take(headLen)}\n\n…（中间省略 $omitted 字符，点击查看实时日志可看完整内容）…\n\n${trimmed.takeLast(tailLen)}"
+    }
+
+    internal fun extractBackgroundCompletionOutput(rawSystemMessage: String): String {
+        val trimmed = rawSystemMessage.trim()
+        if (trimmed.isEmpty()) return ""
+        val body = trimmed
+            .substringAfter("finished with result:", trimmed)
+            .substringAfter("Command output:", trimmed.substringAfter("finished with result:", trimmed))
+            .trim()
+            .ifBlank { trimmed }
+        val exitLine = Regex("""(?im)^(?:Duration:.*|Command exited with code\s+-?\d+.*|Log:\s*\S+.*)$""")
+            .findAll(trimmed)
+            .map { it.value.trim() }
+            .distinct()
+            .joinToString("\n")
+        val combined = buildString {
+            if (exitLine.isNotBlank() && !body.startsWith(exitLine.lineSequence().firstOrNull().orEmpty())) {
+                append(exitLine)
+                append("\n\n")
+            }
+            append(body)
+        }.trim()
+        return truncateHeadAndTail(combined, 6_000)
+    }
+
+    internal fun mergeBackgroundCompletionIntoStep(
+        step: RemoteMessageStep,
+        completion: RemoteBackgroundTaskCompletion
+    ): RemoteMessageStep {
+        val nextStatus = if (completion.succeeded) {
+            "CORTEX_STEP_STATUS_DONE"
+        } else {
+            "CORTEX_STEP_STATUS_ERROR"
+        }
+        val cmdHeader = step.toolDetail
+            .lineSequence()
+            .takeWhile { it.startsWith("$ ") || it.startsWith("目录:") || it.startsWith("关键词:") }
+            .joinToString("\n")
+            .trim()
+        val mergedDetail = buildString {
+            if (cmdHeader.isNotBlank()) {
+                append(cmdHeader)
+                append("\n\n")
+            }
+            if (completion.outputText.isNotBlank()) {
+                append(completion.outputText)
+            } else {
+                append(step.toolDetail)
+            }
+            if (!completion.logPath.isNullOrBlank() && !this.contains(completion.logPath)) {
+                append("\n\nLog: ")
+                append(completion.logPath)
+            }
+        }.trim()
+        return step.copy(
+            status = nextStatus,
+            toolDetail = mergedDetail,
+            backgroundLogPath = completion.logPath ?: step.backgroundLogPath
+        )
     }
 
     private fun detectShellCommandFileMutation(cmd: String, cwd: String = ""): Pair<String, Boolean>? {
@@ -3318,14 +3549,34 @@ object AntigravityRemoteClient {
             }
         }
 
-        // 1a. Try universal diff parser on editFileResult / writeFileResult / resultObj
+        // 1a. Try universal diff parser on editFileResult / writeFileResult / toolResultStep / functionResponse / renderInfo / resultObj
         if (diffLines.isEmpty()) {
-            val (a, d) = parseAnyDiffObject(editFileResult, diffLines)
-                .takeIf { diffLines.isNotEmpty() }
-                ?: parseAnyDiffObject(writeFileResult, diffLines).takeIf { diffLines.isNotEmpty() }
-                ?: parseAnyDiffObject(resultObj, diffLines)
-            if (addedCount == 0) addedCount = a
-            if (removedCount == 0) removedCount = d
+            val renderFileDiffs = buildList {
+                renderInfo?.optJSONObject("fileDiff")?.let { add(it) }
+                if (titleParts != null) {
+                    for (tpIdx in 0 until titleParts.length()) {
+                        titleParts.optJSONObject(tpIdx)?.optJSONObject("fileDiff")?.let { add(it) }
+                    }
+                }
+            }
+            val candidates = buildList {
+                add(editFileResult)
+                add(writeFileResult)
+                add(toolResultStep)
+                add(functionResponse?.optJSONObject("response"))
+                addAll(renderFileDiffs)
+                add(renderInfo)
+                add(resultObj)
+            }
+            for (cand in candidates) {
+                if (cand == null) continue
+                val (a, d) = parseAnyDiffObject(cand, diffLines)
+                if (diffLines.isNotEmpty()) {
+                    if (addedCount == 0) addedCount = a
+                    if (removedCount == 0) removedCount = d
+                    break
+                }
+            }
         }
 
         // 1b. Check StepRenderInfo.contentBlocks[].markdown / codeBlock / markdown for diff or created content
@@ -3382,49 +3633,60 @@ object AntigravityRemoteClient {
             }
         }
 
-        // 2. Fallback: parse Edits[] / ReplacementChunks[] / Target/Replacement / Content from args
+        // 2. Fallback: parse Edits[] / ReplacementChunks[] / Target/Replacement / old_string/new_string / Content from args
+        var diffDerivedFromFullContent = false
         if (diffLines.isEmpty()) {
-            val editsArr = argsObj?.optJSONArray("Edits") ?: argsObj?.optJSONArray("ReplacementChunks")
+            val editsArr = argsObj?.optJSONArray("Edits")
+                ?: argsObj?.optJSONArray("edits")
+                ?: argsObj?.optJSONArray("ReplacementChunks")
             if (editsArr != null && editsArr.length() > 0) {
                 for (k in 0 until editsArr.length()) {
                     val e = editsArr.optJSONObject(k) ?: continue
-                    if (editsArr.length() > 1 && diffLines.size < 160) {
+                    if (editsArr.length() > 1 && diffLines.size < 200) {
                         diffLines += RemoteDiffLine("hunk", "@@ 修改 #${k + 1} @@")
                     }
-                    val target = e.optString("Target").ifBlank { e.optString("TargetContent") }
-                    val repl = e.optString("Replacement").ifBlank { e.optString("ReplacementContent") }
-                    if (target.isNotBlank()) {
-                        val tLines = target.lines()
-                        removedCount += tLines.size
-                        tLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("removed", it) }
-                    }
-                    if (repl.isNotBlank()) {
-                        val rLines = repl.lines()
-                        addedCount += rLines.size
-                        rLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("added", it) }
+                    val target = e.optString("Target")
+                        .ifBlank { e.optString("target") }
+                        .ifBlank { e.optString("TargetContent") }
+                        .ifBlank { e.optString("old_string") }
+                        .ifBlank { e.optString("oldString") }
+                        .ifBlank { e.optString("old_text") }
+                    val repl = e.optString("Replacement")
+                        .ifBlank { e.optString("replacement") }
+                        .ifBlank { e.optString("ReplacementContent") }
+                        .ifBlank { e.optString("new_string") }
+                        .ifBlank { e.optString("newString") }
+                        .ifBlank { e.optString("new_text") }
+                    if (target.isNotEmpty() || repl.isNotEmpty()) {
+                        val (a, r) = computeLineDiff(target, repl, diffLines, maxLines = 200)
+                        addedCount += a
+                        removedCount += r
                     }
                 }
             } else {
                 val target = argsObj?.optString("Target").orEmpty()
+                    .ifBlank { argsObj?.optString("target").orEmpty() }
                     .ifBlank { argsObj?.optString("TargetContent").orEmpty() }
+                    .ifBlank { argsObj?.optString("old_string").orEmpty() }
+                    .ifBlank { argsObj?.optString("oldString").orEmpty() }
+                    .ifBlank { argsObj?.optString("old_text").orEmpty() }
                 val repl = argsObj?.optString("Replacement").orEmpty()
+                    .ifBlank { argsObj?.optString("replacement").orEmpty() }
                     .ifBlank { argsObj?.optString("ReplacementContent").orEmpty() }
+                    .ifBlank { argsObj?.optString("new_string").orEmpty() }
+                    .ifBlank { argsObj?.optString("newString").orEmpty() }
+                    .ifBlank { argsObj?.optString("new_text").orEmpty() }
                 val content = argsObj?.optString("Content").orEmpty()
                     .ifBlank { argsObj?.optString("CodeContent").orEmpty() }
                     .ifBlank { argsObj?.optString("content").orEmpty() }
+                    .ifBlank { argsObj?.optString("file_content").orEmpty() }
                     .ifBlank { writeFileCall?.optString("content").orEmpty() }
-                if (target.isNotBlank() || repl.isNotBlank()) {
-                    if (target.isNotBlank()) {
-                        val tLines = target.lines()
-                        removedCount += tLines.size
-                        tLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("removed", it) }
-                    }
-                    if (repl.isNotBlank()) {
-                        val rLines = repl.lines()
-                        addedCount += rLines.size
-                        rLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("added", it) }
-                    }
+                if (target.isNotEmpty() || repl.isNotEmpty()) {
+                    val (a, r) = computeLineDiff(target, repl, diffLines, maxLines = 200)
+                    addedCount += a
+                    removedCount += r
                 } else if (content.isNotBlank()) {
+                    diffDerivedFromFullContent = true
                     val cLines = content.lines()
                     addedCount = cLines.size
                     cLines.take(120).forEach { diffLines += RemoteDiffLine("added", it) }
@@ -3435,10 +3697,21 @@ object AntigravityRemoteClient {
             }
         }
 
-        // Prefer StepRenderInfo diffStats (exact additions/deletions) or tool result / title (+N/-M)
+        // Prefer StepRenderInfo diffStats (exact additions/deletions), especially when write_file overwrote an existing file.
+        val isOverwriteCall = argsObj?.optBoolean("Overwrite", false) == true &&
+            !resultIndicatesCreate &&
+            !titleIndicatesCreate
         if (renderAdditions > 0 || renderDeletions > 0) {
-            if (addedCount == 0) addedCount = renderAdditions
-            if (removedCount == 0) removedCount = renderDeletions
+            if (isOverwriteCall && diffDerivedFromFullContent) {
+                addedCount = renderAdditions
+                removedCount = renderDeletions
+                // Do not show the entire overwritten file as all-green "+" lines when only a slice changed;
+                // let trajectory diff supply the real hunk instead.
+                diffLines.clear()
+            } else {
+                if (addedCount == 0) addedCount = renderAdditions
+                if (removedCount == 0) removedCount = renderDeletions
+            }
         }
         if (addedCount == 0 && removedCount == 0) {
             val (tAdd, tDel) = extractInlineDiffStatsFromText(resultText)
@@ -3462,7 +3735,7 @@ object AntigravityRemoteClient {
                 lower.contains("create_file") ||
                 titleIndicatesCreate ||
                 resultIndicatesCreate
-            ) && (removedCount == 0 || resultIndicatesCreate)
+            ) && !isOverwriteCall && (removedCount == 0 || resultIndicatesCreate)
 
         return buildFileEditStep(
             index = index,
@@ -3474,6 +3747,139 @@ object AntigravityRemoteClient {
             addedCount = addedCount,
             removedCount = removedCount,
             desc = resultText,
+            durationMs = durationMs
+        )
+    }
+
+    internal fun normalizeTodoStatus(raw: String?): String {
+        val low = raw?.trim()?.lowercase().orEmpty()
+        return when {
+            low.contains("done") || low.contains("complet") || low.contains("finish") -> "done"
+            low.contains("progress") || low.contains("running") || low.contains("active") -> "in_progress"
+            low.contains("skip") || low.contains("cancel") -> "skipped"
+            low.contains("fail") || low.contains("error") -> "failed"
+            else -> "pending"
+        }
+    }
+
+    internal fun parseTodoStepsFromJsonArray(arr: JSONArray?): List<TodoStepItem> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = mutableListOf<TodoStepItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val title = item.optString("title").trim()
+                .ifBlank { item.optString("content").trim() }
+                .ifBlank { item.optString("text").trim() }
+                .ifBlank { item.optString("label").trim() }
+                .ifBlank { item.optString("description").trim() }
+            if (title.isBlank()) continue
+            val rawStatus = item.optString("status").trim()
+                .ifBlank { item.optString("state").trim() }
+            val status = when {
+                rawStatus.isNotBlank() -> normalizeTodoStatus(rawStatus)
+                item.optBoolean("done", false) || item.optBoolean("completed", false) -> "done"
+                else -> "pending"
+            }
+            out += TodoStepItem(title = title, status = status)
+        }
+        return out
+    }
+
+    internal fun extractTodoStepsFromToolCallsArray(toolCalls: JSONArray?): List<TodoStepItem> {
+        if (toolCalls == null || toolCalls.length() == 0) return emptyList()
+        var latestSteps: List<TodoStepItem> = emptyList()
+        for (i in 0 until toolCalls.length()) {
+            val tc = toolCalls.optJSONObject(i) ?: continue
+            val name = tc.optString("name").trim().lowercase()
+            if (name !in setOf("update_steps", "todo_write", "todowrite", "update_todo") &&
+                !name.endsWith(":update_steps") &&
+                !name.endsWith(":todo_write")
+            ) {
+                continue
+            }
+            val argsObj = tc.optJSONObject("args")
+                ?: tc.optJSONObject("arguments")
+                ?: runCatching {
+                    val raw = tc.optString("argumentsJson").ifBlank { tc.optString("arguments") }.trim()
+                    if (raw.startsWith("{")) JSONObject(raw) else null
+                }.getOrNull()
+                ?: continue
+            val parsed = parseTodoStepsFromJsonArray(
+                argsObj.optJSONArray("steps")
+                    ?: argsObj.optJSONArray("todos")
+                    ?: argsObj.optJSONArray("items")
+                    ?: argsObj.optJSONArray("entries")
+            )
+            if (parsed.isNotEmpty()) {
+                latestSteps = parsed
+            }
+        }
+        return latestSteps
+    }
+
+    private fun extractGenericToolNameAndArgs(
+        genericObj: JSONObject?,
+        metaObj: JSONObject?
+    ): Pair<String, JSONObject?> {
+        val resultObj = genericObj?.optJSONObject("result")
+        val toolCallStep = genericObj?.optJSONObject("toolCallStep") ?: resultObj?.optJSONObject("toolCallStep")
+        val functionCall = toolCallStep?.optJSONObject("functionCall") ?: genericObj?.optJSONObject("functionCall")
+        val toolCall = metaObj?.optJSONObject("toolCall")
+        val rawName = toolCall?.optString("name").orEmpty()
+            .ifBlank { functionCall?.optString("name").orEmpty() }
+            .ifBlank { toolCallStep?.optString("toolName").orEmpty() }
+            .ifBlank { toolCallStep?.optString("name").orEmpty() }
+            .trim()
+        val argsObj = runCatching {
+            val rawArgs = toolCall?.optString("argumentsJson").orEmpty()
+            if (rawArgs.trimStart().startsWith("{")) JSONObject(rawArgs) else null
+        }.getOrNull()
+            ?: functionCall?.optJSONObject("args")
+            ?: runCatching {
+                val rawFc = functionCall?.optString("args").orEmpty()
+                if (rawFc.trimStart().startsWith("{")) JSONObject(rawFc) else null
+            }.getOrNull()
+            ?: genericObj?.optJSONObject("args")
+            ?: toolCallStep?.optJSONObject("args")
+        return rawName to argsObj
+    }
+
+    private fun isSuppressedInternalGenericTool(genericObj: JSONObject?, metaObj: JSONObject?): Boolean {
+        val (name, _) = extractGenericToolNameAndArgs(genericObj, metaObj)
+        val low = name.lowercase()
+        return low in setOf("update_focus", "update_steps", "todo_write", "todowrite", "update_todo") ||
+            low.endsWith(":update_focus") ||
+            low.endsWith(":update_steps")
+    }
+
+    private fun parseGenericTodoStep(
+        index: Int,
+        type: String,
+        status: String,
+        genericObj: JSONObject?,
+        metaObj: JSONObject?,
+        durationMs: Long?
+    ): RemoteMessageStep? {
+        val (rawName, argsObj) = extractGenericToolNameAndArgs(genericObj, metaObj)
+        val low = rawName.lowercase()
+        val isTodoTool = low in setOf("update_steps", "todo_write", "todowrite", "update_todo") ||
+            low.endsWith(":update_steps") ||
+            low.endsWith(":todo_write")
+        if (!isTodoTool) return null
+        val stepsArr = argsObj?.optJSONArray("steps")
+            ?: argsObj?.optJSONArray("todos")
+            ?: argsObj?.optJSONArray("items")
+            ?: argsObj?.optJSONArray("entries")
+        val parsed = parseTodoStepsFromJsonArray(stepsArr)
+        if (parsed.isEmpty()) return null
+        return RemoteMessageStep(
+            index = index,
+            type = type,
+            status = status,
+            role = RemoteStepRole.TOOL,
+            text = "",
+            toolTitle = "任务清单",
+            todoSteps = parsed,
             durationMs = durationMs
         )
     }
@@ -3549,10 +3955,13 @@ object AntigravityRemoteClient {
             }
             if (resultText.isNotBlank()) {
                 if (isNotEmpty()) append("\n\n")
-                append(resultText.take(600))
+                append(truncateHeadAndTail(resultText, 4_500))
             }
         }.trim()
 
+        val logPath = Regex("""(?:Task logs are available at|Log):\s*(file://[^\s"'<>]+|/[A-Za-z0-9._/\-:@%]+|[A-Za-z]:\\[^\s"'<>]+)""", RegexOption.IGNORE_CASE)
+            .find(resultText)?.groupValues?.getOrNull(1)
+            ?.let { decodeFileUriToPath(it) }
         val resolvedType = when {
             isSearchTool -> "CORTEX_STEP_TYPE_SEARCH_WEB"
             cmdLine.isNotBlank() -> "CORTEX_STEP_TYPE_RUN_COMMAND"
@@ -3566,6 +3975,7 @@ object AntigravityRemoteClient {
             text = "",
             toolTitle = summary,
             toolDetail = detail,
+            backgroundLogPath = logPath,
             durationMs = durationMs
         )
     }
@@ -3648,7 +4058,10 @@ object AntigravityRemoteClient {
                 .ifBlank { planner?.optString("response").orEmpty() }
                 .trim()
             val thinking = planner?.optString("thinking").orEmpty().trim()
-            if (resp.isBlank() && thinking.isBlank()) return null
+            val plannerTodos = extractTodoStepsFromToolCallsArray(
+                planner?.optJSONArray("toolCalls") ?: obj.optJSONArray("toolCalls")
+            )
+            if (resp.isBlank() && thinking.isBlank() && plannerTodos.isEmpty()) return null
             return RemoteMessageStep(
                 index = index,
                 type = type,
@@ -3656,6 +4069,7 @@ object AntigravityRemoteClient {
                 role = RemoteStepRole.ASSISTANT,
                 text = resp,
                 thinking = thinking,
+                todoSteps = plannerTodos,
                 durationMs = stepDurationMs
             )
         }
@@ -3672,7 +4086,7 @@ object AntigravityRemoteClient {
             val detail = buildString {
                 if (cwd.isNotBlank()) append("目录: $cwd\n")
                 if (cmd.isNotBlank()) append("$ $cmd")
-                if (out.isNotBlank()) append("\n\n${out.take(800)}")
+                if (out.isNotBlank()) append("\n\n${truncateHeadAndTail(out, 4_500)}")
             }.trim()
             val shellFile = detectShellCommandFileMutation(cmd, cwd)
             if (shellFile != null) {
@@ -3765,15 +4179,10 @@ object AntigravityRemoteClient {
                         val c = chunks.optJSONObject(k) ?: continue
                         val target = c.optString("targetContent")
                         val repl = c.optString("replacementContent")
-                        if (target.isNotBlank()) {
-                            val tLines = target.lines()
-                            removedCount += tLines.size
-                            tLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("removed", it) }
-                        }
-                        if (repl.isNotBlank()) {
-                            val rLines = repl.lines()
-                            addedCount += rLines.size
-                            rLines.forEach { if (diffLines.size < 160) diffLines += RemoteDiffLine("added", it) }
+                        if (target.isNotEmpty() || repl.isNotEmpty()) {
+                            val (a, r) = computeLineDiff(target, repl, diffLines, maxLines = 200)
+                            addedCount += a
+                            removedCount += r
                         }
                     }
                 }
@@ -3847,8 +4256,33 @@ object AntigravityRemoteClient {
             )
         }
 
+        val todoListObj = obj.optJSONObject("todoList") ?: obj.optJSONObject("plan")
+        if (todoListObj != null || type.contains("TODO", ignoreCase = true) || type.contains("UPDATE_STEPS", ignoreCase = true)) {
+            val parsedTodos = parseTodoStepsFromJsonArray(
+                todoListObj?.optJSONArray("steps")
+                    ?: todoListObj?.optJSONArray("todos")
+                    ?: todoListObj?.optJSONArray("items")
+                    ?: todoListObj?.optJSONArray("entries")
+                    ?: obj.optJSONArray("steps")
+            )
+            if (parsedTodos.isNotEmpty()) {
+                return RemoteMessageStep(
+                    index = index,
+                    type = type,
+                    status = status,
+                    role = RemoteStepRole.TOOL,
+                    text = "",
+                    toolTitle = todoListObj?.optString("title").orEmpty().ifBlank { "任务清单" },
+                    todoSteps = parsedTodos,
+                    durationMs = stepDurationMs
+                )
+            }
+        }
+
         val genericObj = obj.optJSONObject("generic")
         if (genericObj != null || type.contains("GENERIC", ignoreCase = true)) {
+            parseGenericTodoStep(index, type, status, genericObj, metaObj, stepDurationMs)?.let { return it }
+            if (isSuppressedInternalGenericTool(genericObj, metaObj)) return null
             parseGenericFileEditStep(index, type, status, genericObj, metaObj, stepDurationMs)?.let { return it }
             return parseGenericActiveOrBackgroundStep(index, type, status, genericObj, metaObj, stepDurationMs)
         }

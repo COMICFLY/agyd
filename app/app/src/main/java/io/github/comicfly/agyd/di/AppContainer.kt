@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.comicfly.agyd.data.prefs.AppPreferencesRepository
 import io.github.comicfly.agyd.data.runtime.DaemonWsClient
 import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
+import io.github.comicfly.agyd.runtime.LiveStatusNotificationManager
 import io.github.comicfly.agyd.state.AgydViewModel
 import java.io.File
 
@@ -24,6 +25,13 @@ class AppContainer(context: Context) {
             wsClient = wsClient,
             runtimeManager = runtimeManager,
             runtimeJsonFile = runtimeJsonFile
+        )
+    }
+
+    val liveNotificationManager: LiveStatusNotificationManager by lazy {
+        LiveStatusNotificationManager(
+            context = appContext,
+            stateFlowProvider = { viewModel.state }
         )
     }
 }

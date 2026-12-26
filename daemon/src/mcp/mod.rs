@@ -264,19 +264,30 @@ pub fn merge_and_write_mcp_config_with_owner(
     })
 }
 
-/// Phase 1 MCP `tools/list` definitions (7 Android device tools).
+/// MCP `tools/list` definitions (8 Android device tools).
 pub fn mcp_tools_list() -> Value {
     json!([
         {
             "name": "screen_capture",
-            "description": "Capture the Android display via screencap -p, proportionally scale the long edge (720-1080 px, default 1080), and return a JPEG image plus original/scaled dimensions for coordinate mapping.",
+            "description": "Capture the Android display via screencap -p, optionally crop a pixel region, proportionally scale the long edge (720-1080 px, default 1080), and return an inline JPEG image content block plus original/scaled dimensions for coordinate mapping.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080, "default": 1080 },
                     "jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95, "default": 70 },
-                    "display_id": { "type": "integer", "minimum": 0, "default": 0 }
+                    "display_id": { "type": "integer", "minimum": 0, "default": 0 },
+                    "crop": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        }
+                    }
                 }
             }
         },
@@ -294,7 +305,7 @@ pub fn mcp_tools_list() -> Value {
         },
         {
             "name": "input_action",
-            "description": "Dispatch Android input gestures (tap, long_press, swipe, keyevent) and broadcast normalized coordinate overlay events to connected App clients.",
+            "description": "Dispatch Android input gestures (tap, long_press, swipe, keyevent) and broadcast normalized coordinate overlay events. Optionally pass capture_after_ms to return a post-action screenshot and/or ui_tree in the same call.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -308,13 +319,30 @@ pub fn mcp_tools_list() -> Value {
                     "end_y": { "type": "integer", "minimum": 0 },
                     "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
                     "keycode": { "type": "string" },
-                    "long_press": { "type": "boolean", "default": false }
+                    "long_press": { "type": "boolean", "default": false },
+                    "capture_after_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+                    "capture_mode": { "type": "string", "enum": ["screenshot", "ui_tree", "both"], "default": "screenshot" },
+                    "capture_crop": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x", "y", "width", "height"],
+                        "properties": {
+                            "x": { "type": "integer", "minimum": 0 },
+                            "y": { "type": "integer", "minimum": 0 },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
+                        }
+                    },
+                    "capture_max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
+                    "capture_jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
+                    "capture_display_id": { "type": "integer", "minimum": 0 },
+                    "capture_max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }
             }
         },
         {
             "name": "input_unicode",
-            "description": "Input Unicode/CJK text via cmd clipboard + KEYCODE_PASTE (279), with optional fallback IME switching (never uses ASCII-only input text).",
+            "description": "Input Unicode/CJK text via cmd clipboard + KEYCODE_PASTE (279), automatically falling back to an installed Unicode IME (uiautomator2 AdbKeyboard or classic ADBKeyboard) or explicit fallback_ime on ROMs where cmd clipboard is unavailable.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -323,6 +351,59 @@ pub fn mcp_tools_list() -> Value {
                     "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
                     "fallback_ime": { "type": "string" },
                     "paste_delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 80 }
+                }
+            }
+        },
+        {
+            "name": "run_steps",
+            "description": "Execute a serial batch of Android input, wait, capture, and ui_tree steps in a single round-trip (up to 32 steps). Set abort_on_human_touch=true to stop immediately if a human touchscreen press is detected.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["steps"],
+                "properties": {
+                    "abort_on_human_touch": { "type": "boolean", "default": false },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["tap", "long_press", "swipe", "keyevent", "wait_ms", "capture", "ui_tree"]
+                                },
+                                "x": { "type": "integer", "minimum": 0 },
+                                "y": { "type": "integer", "minimum": 0 },
+                                "start_x": { "type": "integer", "minimum": 0 },
+                                "start_y": { "type": "integer", "minimum": 0 },
+                                "end_x": { "type": "integer", "minimum": 0 },
+                                "end_y": { "type": "integer", "minimum": 0 },
+                                "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
+                                "keycode": { "type": "string" },
+                                "long_press": { "type": "boolean", "default": false },
+                                "ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                                "max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
+                                "jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
+                                "display_id": { "type": "integer", "minimum": 0 },
+                                "crop": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["x", "y", "width", "height"],
+                                    "properties": {
+                                        "x": { "type": "integer", "minimum": 0 },
+                                        "y": { "type": "integer", "minimum": 0 },
+                                        "width": { "type": "integer", "minimum": 1 },
+                                        "height": { "type": "integer", "minimum": 1 }
+                                    }
+                                },
+                                "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                                "include_invisible": { "type": "boolean", "default": false }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -586,6 +667,7 @@ impl McpRouter {
             Ok(ExecutionOutput::Control(ctrl)) => {
                 let overlay = match &ctrl {
                     ControlResponse::InputAction(inp) => inp.overlay.clone(),
+                    ControlResponse::RunSteps(rs) => rs.last_overlay.clone(),
                     _ => None,
                 };
                 self.hub.publish_tool_progress(
@@ -602,6 +684,41 @@ impl McpRouter {
                     "id": id,
                     "result": {
                         "content": [
+                            {
+                                "type": "text",
+                                "text": text
+                            }
+                        ],
+                        "isError": false
+                    }
+                })
+            }
+            Ok(ExecutionOutput::ControlWithImage(ctrl, cap)) => {
+                let overlay = match &ctrl {
+                    ControlResponse::InputAction(inp) => inp.overlay.clone(),
+                    ControlResponse::RunSteps(rs) => rs.last_overlay.clone(),
+                    _ => None,
+                };
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&cap.image_bytes);
+                let text = serde_json::to_string(&ctrl).unwrap_or_else(|_| "{}".to_string());
+                self.hub.publish_tool_progress(
+                    active_turn.session_id,
+                    active_turn.turn_id,
+                    call_id,
+                    tool_name.to_string(),
+                    "completed".to_string(),
+                    overlay,
+                );
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "image",
+                                "mimeType": cap.mime_type,
+                                "data": b64
+                            },
                             {
                                 "type": "text",
                                 "text": text
@@ -628,7 +745,7 @@ impl McpRouter {
 
 fn should_probe_foreground(tool_name: &str, args: &Value) -> bool {
     match tool_name {
-        "screen_capture" | "ui_tree" | "input_action" | "input_unicode" => true,
+        "screen_capture" | "ui_tree" | "input_action" | "input_unicode" | "run_steps" => true,
         "app_control" => !matches!(
             args.get("action").and_then(Value::as_str),
             Some("current_focus" | "list_packages")
@@ -793,13 +910,13 @@ mod tests {
             .unwrap();
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "agyd");
 
-        // 2. tools/list returns all 7 tools
+        // 2. tools/list returns all 8 tools
         let list_resp = router
             .handle_jsonrpc_line(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
 
         // 3. tools/call input_action while foreground is Alipay -> suspended and denied on 40ms timeout
         let call_resp = router
@@ -811,5 +928,82 @@ mod tests {
         assert_eq!(call_resp["result"]["isError"], true);
         let err_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(err_text.contains("blocked by fail-closed policy"));
+
+        // 4. tools/call run_steps while foreground is Alipay -> also blocked by fail-closed policy
+        let steps_blocked = router
+            .handle_jsonrpc_line(
+                br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_steps","arguments":{"steps":[{"action":"tap","x":100,"y":200}]}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(steps_blocked["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_router_supports_screen_crop_input_capture_after_ms_and_run_steps() {
+        let policy = Arc::new(PolicyEngine::new(Duration::from_millis(100)));
+        policy.set_session_mode("s1", SessionPolicyMode::Auto);
+        let p_snap = Arc::clone(&policy);
+        let hub = Arc::new(AppWsHub::new(
+            "a".repeat(43),
+            vec!["app://agyd".into()],
+            true,
+            32,
+            Arc::new(move || p_snap.pending_snapshots()),
+        ));
+        let exec = Arc::new(StubExecutor::new().with_foreground_package("com.example.demo"));
+        let router = McpRouter::new(policy, hub, exec);
+
+        // 1. screen_capture with crop returns inline image + crop metadata
+        let cap_resp = router
+            .handle_jsonrpc_line(
+                br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"screen_capture","arguments":{"max_long_edge":800,"crop":{"x":100,"y":200,"width":600,"height":1200}}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cap_resp["result"]["isError"], false);
+        let cap_content = cap_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(cap_content[0]["type"], "image");
+        let cap_meta: Value =
+            serde_json::from_str(cap_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cap_meta["scaled_width"], 400);
+        assert_eq!(cap_meta["scaled_height"], 800);
+        assert_eq!(cap_meta["crop"]["width"], 600);
+
+        // 2. input_action with capture_after_ms returns inline image + control JSON
+        let input_resp = router
+            .handle_jsonrpc_line(
+                br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"input_action","arguments":{"action":"tap","x":200,"y":400,"capture_after_ms":0,"capture_mode":"both"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(input_resp["result"]["isError"], false);
+        let input_content = input_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(input_content[0]["type"], "image");
+        let input_json: Value =
+            serde_json::from_str(input_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(input_json["kind"], "input_action");
+        assert_eq!(input_json["ok"], true);
+        assert!(input_json["capture"].is_object());
+        assert!(input_json["ui_tree"].is_object());
+
+        // 3. run_steps executes tap -> wait_ms -> capture -> ui_tree in one call
+        let batch_resp = router
+            .handle_jsonrpc_line(
+                br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"run_steps","arguments":{"abort_on_human_touch":true,"steps":[{"action":"tap","x":120,"y":240},{"action":"wait_ms","ms":10},{"action":"capture","max_long_edge":720},{"action":"ui_tree","max_nodes":20}]}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp["result"]["isError"], false);
+        let batch_content = batch_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(batch_content[0]["type"], "image");
+        let batch_json: Value =
+            serde_json::from_str(batch_content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(batch_json["kind"], "run_steps");
+        assert_eq!(batch_json["ok"], true);
+        assert_eq!(batch_json["completed_steps"], 4);
+        assert_eq!(batch_json["aborted_by_human_touch"], false);
+        assert!(batch_json["capture"].is_object());
+        assert!(batch_json["ui_tree"].is_object());
     }
 }

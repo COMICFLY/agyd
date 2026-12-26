@@ -1,18 +1,30 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/COMICFLY/agyd/protocol/mcp-tools.schema.json",
-  "title": "agyd Phase 1 MCP Tools Schema",
-  "description": "Input parameter schemas for the 7 Phase 1 on-device Android MCP tools bridged by `agyd mcp --sock <path>` -> `mcp.sock` (default `/data/local/tmp/agyd/run/mcp.sock`) -> `agyd serve`. All tools execute via argv arrays (no shell string concatenation) and are subject to Fail-Closed high-risk interception in `agyd serve`.",
+  "title": "agyd MCP Tools Schema",
+  "description": "Input parameter schemas for the 8 on-device Android MCP tools bridged by `agyd mcp --sock <path>` -> `mcp.sock` (default `/data/local/tmp/agyd/run/mcp.sock`) -> `agyd serve`. All tools execute via argv arrays (no shell string concatenation) and are subject to Fail-Closed high-risk interception in `agyd serve`.",
   "oneOf": [
     { "$ref": "#/$defs/ScreenCaptureCall" },
     { "$ref": "#/$defs/UiTreeCall" },
     { "$ref": "#/$defs/InputActionCall" },
     { "$ref": "#/$defs/InputUnicodeCall" },
+    { "$ref": "#/$defs/RunStepsCall" },
     { "$ref": "#/$defs/AppControlCall" },
     { "$ref": "#/$defs/ReadNotificationsCall" },
     { "$ref": "#/$defs/RootShellCall" }
   ],
   "$defs": {
+    "ScreenCropRect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "width", "height"],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
     "ScreenCaptureCall": {
       "type": "object",
       "additionalProperties": false,
@@ -21,7 +33,7 @@
         "name": { "const": "screen_capture" },
         "arguments": {
           "type": "object",
-          "description": "Capture display via `screencap -p`, scale proportionally to `max_long_edge` (720-1080, default 1080), encode JPEG (default quality 70), and return image bytes plus original/scaled dimensions.",
+          "description": "Capture display via `screencap -p`, optionally crop a pixel region, scale proportionally to `max_long_edge` (720-1080, default 1080), encode JPEG (default quality 70), and return an inline MCP image block plus original/scaled dimensions.",
           "additionalProperties": false,
           "properties": {
             "max_long_edge": {
@@ -40,7 +52,8 @@
               "type": "integer",
               "minimum": 0,
               "default": 0
-            }
+            },
+            "crop": { "$ref": "#/$defs/ScreenCropRect" }
           }
         }
       }
@@ -94,7 +107,18 @@
             "end_y": { "type": "integer", "minimum": 0 },
             "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
             "keycode": { "type": "string", "minLength": 1, "maxLength": 64 },
-            "long_press": { "type": "boolean", "default": false }
+            "long_press": { "type": "boolean", "default": false },
+            "capture_after_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+            "capture_mode": {
+              "type": "string",
+              "enum": ["screenshot", "ui_tree", "both"],
+              "default": "screenshot"
+            },
+            "capture_crop": { "$ref": "#/$defs/ScreenCropRect" },
+            "capture_max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
+            "capture_jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
+            "capture_display_id": { "type": "integer", "minimum": 0 },
+            "capture_max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 }
           }
         }
       }
@@ -107,13 +131,61 @@
         "name": { "const": "input_unicode" },
         "arguments": {
           "type": "object",
-          "description": "Input Unicode/CJK text via `cmd clipboard` + `input keyevent 279` (paste), with optional fallback IME switching (never uses ASCII-only `input text`).",
+          "description": "Input Unicode/CJK text via `cmd clipboard` + `input keyevent 279` (paste), automatically falling back to an installed Unicode IME (`com.github.uiautomator2/.AdbKeyboard` or `com.android.adbkeyboard/.AdbIME`) or explicit `fallback_ime` when `cmd clipboard` is unavailable.",
           "additionalProperties": false,
           "required": ["text"],
           "properties": {
             "text": { "type": "string", "minLength": 1, "maxLength": 4096 },
             "fallback_ime": { "type": "string", "minLength": 1 },
             "paste_delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 80 }
+          }
+        }
+      }
+    },
+    "RunStepsCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "arguments"],
+      "properties": {
+        "name": { "const": "run_steps" },
+        "arguments": {
+          "type": "object",
+          "description": "Execute a serial batch of Android input, wait, capture, and ui_tree steps (up to 32 steps), optionally aborting on live human touchscreen input.",
+          "additionalProperties": false,
+          "required": ["steps"],
+          "properties": {
+            "abort_on_human_touch": { "type": "boolean", "default": false },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": ["tap", "long_press", "swipe", "keyevent", "wait_ms", "capture", "ui_tree"]
+                  },
+                  "x": { "type": "integer", "minimum": 0 },
+                  "y": { "type": "integer", "minimum": 0 },
+                  "start_x": { "type": "integer", "minimum": 0 },
+                  "start_y": { "type": "integer", "minimum": 0 },
+                  "end_x": { "type": "integer", "minimum": 0 },
+                  "end_y": { "type": "integer", "minimum": 0 },
+                  "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000 },
+                  "keycode": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "long_press": { "type": "boolean", "default": false },
+                  "ms": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                  "max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
+                  "jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
+                  "display_id": { "type": "integer", "minimum": 0 },
+                  "crop": { "$ref": "#/$defs/ScreenCropRect" },
+                  "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                  "include_invisible": { "type": "boolean", "default": false }
+                }
+              }
+            }
           }
         }
       }

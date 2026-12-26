@@ -1,9 +1,10 @@
 use crate::executor::{
     AppControlOutput, AppControlParams, BoxFuture, Executor, ExecutorError, FocusInfo,
-    InputActionOutput, InputActionParams, InputOverlayEvent, InputUnicodeOutput,
+    HumanTouchGuard, InputActionOutput, InputActionParams, InputOverlayEvent, InputUnicodeOutput,
     InputUnicodeParams, MAX_SCREEN_LONG_EDGE, MIN_SCREEN_LONG_EDGE, NotificationEntry,
     ROOT_SHELL_INLINE_LIMIT, ReadNotificationsOutput, ReadNotificationsParams, RootShellOutput,
-    RootShellParams, ScreenCaptureOutput, ScreenCaptureParams, UiNode, UiTreeOutput, UiTreeParams,
+    RootShellParams, ScreenCaptureOutput, ScreenCaptureParams, ScreenCropRect, UiNode,
+    UiTreeOutput, UiTreeParams, validate_crop_rect,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -14,9 +15,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -187,11 +189,12 @@ impl Executor for CliExecutor {
                 .max_long_edge
                 .clamp(MIN_SCREEN_LONG_EDGE, MAX_SCREEN_LONG_EDGE);
             let quality = params.jpeg_quality.clamp(30, 95);
+            let crop = params.crop;
             let png_bytes = out.stdout;
 
-            // Offload PNG decode, proportional resize, and JPEG encode to blocking threadpool.
+            // Offload PNG decode, optional crop, proportional resize, and JPEG encode to blocking threadpool.
             let encoded = tokio::task::spawn_blocking(move || {
-                encode_screencap_png_to_jpeg(&png_bytes, max_long_edge, quality)
+                encode_screencap_png_to_jpeg_with_crop(&png_bytes, max_long_edge, quality, crop)
             })
             .await
             .map_err(|e| ExecutorError::Failed(format!("image worker join error: {e}")))??;
@@ -378,6 +381,8 @@ impl Executor for CliExecutor {
                 ok: true,
                 action: action_name,
                 overlay: Some(overlay),
+                capture: None,
+                ui_tree: None,
             })
         })
     }
@@ -435,12 +440,32 @@ impl Executor for CliExecutor {
                 });
             }
 
-            // Optional fallback: temporarily switch to a configured Unicode-capable IME (e.g. ADBKeyboard).
-            if let Some(fallback_ime) = params
+            // Fallback: use an explicit or auto-detected Unicode-capable IME
+            // (e.g. `com.github.uiautomator2/.AdbKeyboard` or `com.android.adbkeyboard/.AdbIME`).
+            let resolved_ime = if let Some(explicit) = params
                 .fallback_ime
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
+                detect_unicode_fallback_ime("", Some(explicit))
+            } else {
+                let ime_list = self
+                    .run_cmd(
+                        "ime",
+                        &["list".to_string(), "-a".to_string(), "-s".to_string()],
+                        None,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                    .ok()
+                    .filter(|o| !o.timed_out && o.exit_code == Some(0))
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                detect_unicode_fallback_ime(&ime_list, None)
+            };
+
+            if let Some((fallback_ime, protocol)) = resolved_ime {
                 let prev_ime = self
                     .run_cmd(
                         "settings",
@@ -460,7 +485,7 @@ impl Executor for CliExecutor {
                 let _ = self
                     .run_cmd(
                         "ime",
-                        &["enable".to_string(), fallback_ime.to_string()],
+                        &["enable".to_string(), fallback_ime.clone()],
                         None,
                         Duration::from_secs(3),
                     )
@@ -468,39 +493,61 @@ impl Executor for CliExecutor {
                 let set_out = self
                     .run_cmd(
                         "ime",
-                        &["set".to_string(), fallback_ime.to_string()],
+                        &["set".to_string(), fallback_ime.clone()],
                         None,
                         Duration::from_secs(3),
                     )
                     .await?;
-                if set_out.exit_code != Some(0) {
+                if set_out.timed_out || set_out.exit_code != Some(0) {
                     return Err(ExecutorError::Failed(format!(
                         "fallback IME `{fallback_ime}` activation failed: {}",
                         String::from_utf8_lossy(&set_out.stderr).trim()
                     )));
                 }
 
-                // Dispatch UTF-8 text as Base64 via ADBKeyboard-compatible broadcast without shell quoting.
+                // Wait briefly for InputMethodManagerService to bind the fallback IME InputConnection.
+                let mut ime_ready = false;
+                for attempt in 0..6 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if let Ok(dump) = self
+                        .run_cmd(
+                            "dumpsys",
+                            &["input_method".to_string()],
+                            None,
+                            Duration::from_secs(2),
+                        )
+                        .await
+                        && !dump.timed_out
+                        && dump.exit_code == Some(0)
+                        && parse_ime_ready_from_dumpsys(
+                            &String::from_utf8_lossy(&dump.stdout),
+                            &fallback_ime,
+                        )
+                    {
+                        ime_ready = true;
+                        break;
+                    }
+                }
+                if !ime_ready {
+                    tracing::debug!(
+                        ime = %fallback_ime,
+                        "fallback IME readiness not confirmed via dumpsys within 600ms; proceeding with broadcast"
+                    );
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+
+                // Dispatch UTF-8 text as Base64 via the matched IME broadcast protocol without shell quoting.
                 use base64::Engine;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(params.text.as_bytes());
+                let bc_args = protocol.broadcast_args(&b64);
                 let bc_out = self
-                    .run_cmd(
-                        "am",
-                        &[
-                            "broadcast".to_string(),
-                            "-a".to_string(),
-                            "ADB_INPUT_B64".to_string(),
-                            "--es".to_string(),
-                            "msg".to_string(),
-                            b64,
-                        ],
-                        None,
-                        Duration::from_secs(5),
-                    )
+                    .run_cmd("am", &bc_args, None, Duration::from_secs(5))
                     .await;
 
                 // Always attempt to restore previous IME.
-                if let Some(prev) = prev_ime {
+                if let Some(prev) = prev_ime.filter(|p| p != &fallback_ime) {
                     let _ = self
                         .run_cmd(
                             "ime",
@@ -512,10 +559,17 @@ impl Executor for CliExecutor {
                 }
 
                 let bc_out = bc_out?;
-                if bc_out.timed_out || bc_out.exit_code != Some(0) {
+                let bc_stdout = String::from_utf8_lossy(&bc_out.stdout);
+                let bc_stderr = String::from_utf8_lossy(&bc_out.stderr);
+                if bc_out.timed_out
+                    || bc_out.exit_code != Some(0)
+                    || !parse_broadcast_completed_ok(&bc_stdout)
+                {
                     return Err(ExecutorError::Failed(format!(
-                        "fallback IME broadcast failed (exit={:?})",
-                        bc_out.exit_code
+                        "fallback IME `{fallback_ime}` broadcast failed (exit={:?}, stdout={}, stderr={})",
+                        bc_out.exit_code,
+                        bc_stdout.trim(),
+                        bc_stderr.trim()
                     )));
                 }
 
@@ -528,8 +582,9 @@ impl Executor for CliExecutor {
             }
 
             Err(ExecutorError::Failed(format!(
-                "`cmd clipboard set-text` is unavailable on this ROM ({}); configure `fallback_ime` \
-                 or use Phase 2 `helper.dex` ClipboardManager",
+                "`cmd clipboard set-text` is unavailable on this ROM ({}) and no supported Unicode IME \
+                 (`com.github.uiautomator2/.AdbKeyboard` or `com.android.adbkeyboard/.AdbIME`) was detected; \
+                 install a supported Unicode IME or pass `fallback_ime`",
                 clip_stdout.trim()
             )))
         })
@@ -815,6 +870,80 @@ impl Executor for CliExecutor {
             count
         })
     }
+
+    fn start_human_touch_monitor(&self) -> Option<Box<dyn HumanTouchGuard>> {
+        GeteventTouchMonitor::try_start().map(|m| Box::new(m) as Box<dyn HumanTouchGuard>)
+    }
+}
+
+const SELF_INPUT_QUIET_WINDOW_MS: u64 = 250;
+
+/// Live `getevent -lq` monitor that flags non-synthetic touchscreen presses during `run_steps`.
+struct GeteventTouchMonitor {
+    epoch: Instant,
+    last_self_input_ms: Arc<AtomicU64>,
+    human_touched: Arc<AtomicBool>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl GeteventTouchMonitor {
+    fn try_start() -> Option<Self> {
+        let mut cmd = Command::new("getevent");
+        cmd.args(["-lq"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+
+        let epoch = Instant::now();
+        let last_self_input_ms = Arc::new(AtomicU64::new(0));
+        let human_touched = Arc::new(AtomicBool::new(false));
+        let self_ms = Arc::clone(&last_self_input_ms);
+        let touched = Arc::clone(&human_touched);
+
+        let reader_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !parse_getevent_touch_down(&line) {
+                    continue;
+                }
+                let now_ms = epoch.elapsed().as_millis() as u64;
+                let last_self = self_ms.load(Ordering::Relaxed);
+                if last_self == 0 || now_ms.saturating_sub(last_self) > SELF_INPUT_QUIET_WINDOW_MS {
+                    touched.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        });
+
+        Some(Self {
+            epoch,
+            last_self_input_ms,
+            human_touched,
+            reader_task,
+        })
+    }
+}
+
+impl HumanTouchGuard for GeteventTouchMonitor {
+    fn mark_self_input(&self) {
+        let now_ms = (self.epoch.elapsed().as_millis() as u64).max(1);
+        self.last_self_input_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    fn human_touch_detected(&self) -> bool {
+        self.human_touched.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for GeteventTouchMonitor {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
 }
 
 #[cfg(unix)]
@@ -843,20 +972,41 @@ pub fn encode_screencap_png_to_jpeg(
     max_long_edge: u32,
     quality: u8,
 ) -> Result<ScreenCaptureOutput, ExecutorError> {
+    encode_screencap_png_to_jpeg_with_crop(png_bytes, max_long_edge, quality, None)
+}
+
+/// Decode PNG bytes from `screencap -p`, apply an optional pixel crop rectangle in original
+/// display coordinates, scale proportionally to `max_long_edge`, and encode as JPEG with `quality`.
+pub fn encode_screencap_png_to_jpeg_with_crop(
+    png_bytes: &[u8],
+    max_long_edge: u32,
+    quality: u8,
+    crop: Option<ScreenCropRect>,
+) -> Result<ScreenCaptureOutput, ExecutorError> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
         .map_err(|e| ExecutorError::Failed(format!("failed to decode screencap PNG: {e}")))?;
 
     let orig_width = img.width();
     let orig_height = img.height();
-    let long_edge = orig_width.max(orig_height);
+
+    let working = if let Some(rect) = crop {
+        validate_crop_rect(rect, orig_width, orig_height)?;
+        img.crop_imm(rect.x, rect.y, rect.width, rect.height)
+    } else {
+        img
+    };
+
+    let work_width = working.width();
+    let work_height = working.height();
+    let long_edge = work_width.max(work_height);
 
     let resized = if long_edge > max_long_edge && long_edge > 0 {
         let scale = f64::from(max_long_edge) / f64::from(long_edge);
-        let new_w = ((f64::from(orig_width) * scale).round() as u32).max(1);
-        let new_h = ((f64::from(orig_height) * scale).round() as u32).max(1);
-        img.resize_exact(new_w, new_h, FilterType::Triangle)
+        let new_w = ((f64::from(work_width) * scale).round() as u32).max(1);
+        let new_h = ((f64::from(work_height) * scale).round() as u32).max(1);
+        working.resize_exact(new_w, new_h, FilterType::Triangle)
     } else {
-        img
+        working
     };
 
     let scaled_width = resized.width();
@@ -876,7 +1026,152 @@ pub fn encode_screencap_png_to_jpeg(
         orig_height,
         scaled_width,
         scaled_height,
+        crop,
     })
+}
+
+/// Supported Base64 broadcast protocols for fallback Unicode IMEs on ROMs without `cmd clipboard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnicodeImeProtocol {
+    /// `com.github.uiautomator2/.AdbKeyboard` (`ADB_KEYBOARD_INPUT_TEXT` `--es text <b64>`).
+    Uiautomator2AdbKeyboard,
+    /// `com.android.adbkeyboard/.AdbIME` (`ADB_INPUT_B64` `--es msg <b64>`).
+    ClassicAdbKeyboard,
+}
+
+impl UnicodeImeProtocol {
+    pub fn from_ime_id(ime_id: &str) -> Self {
+        let lower = ime_id.to_ascii_lowercase();
+        if lower.contains("uiautomator2") || lower.ends_with(".adbkeyboard") {
+            Self::Uiautomator2AdbKeyboard
+        } else {
+            Self::ClassicAdbKeyboard
+        }
+    }
+
+    pub fn broadcast_args(self, base64_text: &str) -> Vec<String> {
+        match self {
+            Self::Uiautomator2AdbKeyboard => vec![
+                "broadcast".to_string(),
+                "-a".to_string(),
+                "ADB_KEYBOARD_INPUT_TEXT".to_string(),
+                "--es".to_string(),
+                "text".to_string(),
+                base64_text.to_string(),
+            ],
+            Self::ClassicAdbKeyboard => vec![
+                "broadcast".to_string(),
+                "-a".to_string(),
+                "ADB_INPUT_B64".to_string(),
+                "--es".to_string(),
+                "msg".to_string(),
+                base64_text.to_string(),
+            ],
+        }
+    }
+}
+
+/// Resolve the fallback Unicode IME from an explicit override or `ime list -a -s` output.
+pub fn detect_unicode_fallback_ime(
+    ime_list_stdout: &str,
+    explicit_ime: Option<&str>,
+) -> Option<(String, UnicodeImeProtocol)> {
+    if let Some(explicit) = explicit_ime.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((
+            explicit.to_string(),
+            UnicodeImeProtocol::from_ime_id(explicit),
+        ));
+    }
+
+    let entries: Vec<&str> = ime_list_stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if let Some(ime) = entries.iter().copied().find(|id| {
+        *id == "com.github.uiautomator2/.AdbKeyboard"
+            || id.ends_with("/.AdbKeyboard")
+            || id.ends_with(".AdbKeyboard")
+    }) {
+        return Some((ime.to_string(), UnicodeImeProtocol::Uiautomator2AdbKeyboard));
+    }
+
+    if let Some(ime) = entries.iter().copied().find(|id| {
+        *id == "com.android.adbkeyboard/.AdbIME"
+            || id.ends_with("/.AdbIME")
+            || id.ends_with(".AdbIME")
+    }) {
+        return Some((ime.to_string(), UnicodeImeProtocol::ClassicAdbKeyboard));
+    }
+
+    None
+}
+
+/// Inspect `dumpsys input_method` output to check whether `expected_ime` is active and bound.
+pub fn parse_ime_ready_from_dumpsys(dumpsys_stdout: &str, expected_ime: &str) -> bool {
+    let expected_trimmed = expected_ime.trim();
+    if expected_trimmed.is_empty() {
+        return false;
+    }
+    let expected_pkg = expected_trimmed.split('/').next().unwrap_or("");
+    let expected_suffix = expected_trimmed
+        .rsplit('.')
+        .next()
+        .unwrap_or(expected_trimmed);
+
+    let has_cur_method = dumpsys_stdout.lines().any(|line| {
+        let Some((_, rest)) = line.split_once("mCurMethodId=") else {
+            return false;
+        };
+        let cur = rest.split_whitespace().next().unwrap_or("").trim();
+        cur == expected_trimmed
+            || (!expected_pkg.is_empty()
+                && cur.starts_with(expected_pkg)
+                && cur.ends_with(expected_suffix))
+    });
+    if !has_cur_method {
+        return false;
+    }
+
+    if dumpsys_stdout.contains("mBoundToMethod=true") {
+        return true;
+    }
+    if dumpsys_stdout.contains("mBoundToMethod=false") {
+        return false;
+    }
+    dumpsys_stdout.contains("mInputShown=true")
+        || dumpsys_stdout.contains("mServedInputConnection")
+}
+
+/// Verify `am broadcast` stdout indicates successful dispatch without framework errors.
+pub fn parse_broadcast_completed_ok(stdout: &str) -> bool {
+    stdout.contains("Broadcast completed:")
+        && !stdout.contains("Error:")
+        && !stdout.contains("Exception")
+}
+
+/// Parse a single `getevent -lq` output line and return true on touchscreen touch-down events.
+pub fn parse_getevent_touch_down(line: &str) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return false;
+    }
+    let ev_type = tokens[tokens.len() - 3];
+    let ev_code = tokens[tokens.len() - 2];
+    let ev_val = tokens[tokens.len() - 1];
+
+    if ev_type == "EV_KEY" && ev_code == "BTN_TOUCH" && ev_val == "DOWN" {
+        return true;
+    }
+    if ev_type == "EV_ABS"
+        && ev_code == "ABS_MT_TRACKING_ID"
+        && !ev_val.eq_ignore_ascii_case("ffffffff")
+        && ev_val != "-1"
+    {
+        return true;
+    }
+    false
 }
 
 /// Extract the `<hierarchy ...>...</hierarchy>` XML document from noisy `uiautomator dump /dev/tty` output.
@@ -1427,6 +1722,156 @@ UI hierchary dumped to: /dev/tty
         assert_eq!(out.scaled_width, 1000);
         assert_eq!(out.scaled_height, 500);
         assert_eq!(out.mime_type, "image/jpeg");
+        assert!(out.crop.is_none());
         assert!(out.image_bytes.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn screencap_png_to_jpeg_applies_crop_before_scaling_and_validates_bounds() {
+        let img = image::RgbImage::from_fn(1200, 2400, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test png");
+
+        let rect = ScreenCropRect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 1600,
+        };
+        let out = encode_screencap_png_to_jpeg_with_crop(&png_bytes, 800, 70, Some(rect))
+            .expect("cropped jpeg");
+        assert_eq!(out.orig_width, 1200);
+        assert_eq!(out.orig_height, 2400);
+        assert_eq!(out.scaled_width, 400);
+        assert_eq!(out.scaled_height, 800);
+        assert_eq!(out.crop, Some(rect));
+        assert!(out.image_bytes.starts_with(&[0xFF, 0xD8]));
+
+        let bad_bounds = ScreenCropRect {
+            x: 1000,
+            y: 0,
+            width: 300,
+            height: 200,
+        };
+        assert!(matches!(
+            encode_screencap_png_to_jpeg_with_crop(&png_bytes, 800, 70, Some(bad_bounds)),
+            Err(ExecutorError::InvalidParams(_))
+        ));
+
+        let zero_size = ScreenCropRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 100,
+        };
+        assert!(matches!(
+            encode_screencap_png_to_jpeg_with_crop(&png_bytes, 800, 70, Some(zero_size)),
+            Err(ExecutorError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn unicode_fallback_ime_detects_uiautomator2_and_classic_protocols() {
+        let ime_list = "\
+com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME
+com.android.adbkeyboard/.AdbIME
+com.github.uiautomator2/.AdbKeyboard
+";
+        let (ime, proto) = detect_unicode_fallback_ime(ime_list, None).expect("detected");
+        assert_eq!(ime, "com.github.uiautomator2/.AdbKeyboard");
+        assert_eq!(proto, UnicodeImeProtocol::Uiautomator2AdbKeyboard);
+        assert_eq!(
+            proto.broadcast_args("5L2g5aW9"),
+            vec![
+                "broadcast",
+                "-a",
+                "ADB_KEYBOARD_INPUT_TEXT",
+                "--es",
+                "text",
+                "5L2g5aW9"
+            ]
+        );
+
+        let classic_only = "com.android.adbkeyboard/.AdbIME\n";
+        let (ime2, proto2) = detect_unicode_fallback_ime(classic_only, None).expect("classic");
+        assert_eq!(ime2, "com.android.adbkeyboard/.AdbIME");
+        assert_eq!(proto2, UnicodeImeProtocol::ClassicAdbKeyboard);
+        assert_eq!(
+            proto2.broadcast_args("5L2g5aW9"),
+            vec!["broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", "5L2g5aW9"]
+        );
+
+        let (explicit, proto3) =
+            detect_unicode_fallback_ime("", Some("com.github.uiautomator2/.AdbKeyboard"))
+                .expect("explicit");
+        assert_eq!(explicit, "com.github.uiautomator2/.AdbKeyboard");
+        assert_eq!(proto3, UnicodeImeProtocol::Uiautomator2AdbKeyboard);
+
+        assert!(detect_unicode_fallback_ime("com.google.android.inputmethod.latin/.LatinIME", None).is_none());
+    }
+
+    #[test]
+    fn dumpsys_ime_ready_and_broadcast_status_parsers_work() {
+        let ready_dump = "\
+  mCurMethodId=com.github.uiautomator2/.AdbKeyboard
+  mBoundToMethod=true
+  mInputShown=false
+";
+        assert!(parse_ime_ready_from_dumpsys(
+            ready_dump,
+            "com.github.uiautomator2/.AdbKeyboard"
+        ));
+
+        let unbound_dump = "\
+  mCurMethodId=com.github.uiautomator2/.AdbKeyboard
+  mBoundToMethod=false
+";
+        assert!(!parse_ime_ready_from_dumpsys(
+            unbound_dump,
+            "com.github.uiautomator2/.AdbKeyboard"
+        ));
+
+        let other_ime_dump = "\
+  mCurMethodId=com.google.android.inputmethod.latin/.LatinIME
+  mBoundToMethod=true
+";
+        assert!(!parse_ime_ready_from_dumpsys(
+            other_ime_dump,
+            "com.github.uiautomator2/.AdbKeyboard"
+        ));
+
+        assert!(parse_broadcast_completed_ok(
+            "Broadcasting: Intent { act=ADB_KEYBOARD_INPUT_TEXT }\nBroadcast completed: result=0\n"
+        ));
+        assert!(!parse_broadcast_completed_ok(
+            "Error: SecurityException: Permission Denial"
+        ));
+        assert!(!parse_broadcast_completed_ok(""));
+    }
+
+    #[test]
+    fn getevent_touch_down_parser_detects_finger_down_and_ignores_lift() {
+        assert!(parse_getevent_touch_down(
+            "/dev/input/event3: EV_KEY       BTN_TOUCH            DOWN"
+        ));
+        assert!(!parse_getevent_touch_down(
+            "/dev/input/event3: EV_KEY       BTN_TOUCH            UP"
+        ));
+        assert!(parse_getevent_touch_down(
+            "/dev/input/event3: EV_ABS       ABS_MT_TRACKING_ID   0000001a"
+        ));
+        assert!(!parse_getevent_touch_down(
+            "/dev/input/event3: EV_ABS       ABS_MT_TRACKING_ID   ffffffff"
+        ));
+        assert!(!parse_getevent_touch_down(
+            "/dev/input/event3: EV_SYN       SYN_REPORT           00000000"
+        ));
     }
 }

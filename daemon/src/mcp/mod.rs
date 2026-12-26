@@ -935,6 +935,10 @@ mod tests {
             32,
             Arc::new(move || p_snap.pending_snapshots()),
         ));
+        hub.update_active_turn(ActiveTurnStatus {
+            session_id: Some("s1".to_string()),
+            ..ActiveTurnStatus::default()
+        });
         let exec = Arc::new(StubExecutor::new().with_foreground_package("com.example.demo"));
         let router = McpRouter::new(policy, hub, exec);
 

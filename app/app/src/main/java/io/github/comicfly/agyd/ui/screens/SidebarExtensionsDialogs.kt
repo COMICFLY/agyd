@@ -52,6 +52,7 @@ import io.github.comicfly.agyd.data.prefs.normalizeWorkDirPath
 import io.github.comicfly.agyd.data.protocol.SessionSummary
 import io.github.comicfly.agyd.data.protocol.SlashCommandInfo
 import io.github.comicfly.agyd.data.runtime.ConfiguredMcpServerInfo
+import io.github.comicfly.agyd.data.runtime.McpServerHealth
 import io.github.comicfly.agyd.data.runtime.DirectoryEntry
 import io.github.comicfly.agyd.data.runtime.InstalledPluginInfo
 import io.github.comicfly.agyd.data.runtime.LocalSkillInfo
@@ -887,14 +888,17 @@ internal fun SidebarExtensionsDialog(
                                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                                             modifier = Modifier.weight(1f)
                                         ) {
+                                            val dotColor = when (srv.health) {
+                                                McpServerHealth.CONNECTED -> AgydColors.StatusConnected
+                                                McpServerHealth.ERROR -> AgydColors.StatusDisconnected
+                                                McpServerHealth.CHECKING, McpServerHealth.UNKNOWN -> AgydColors.StatusConnecting
+                                                McpServerHealth.DISABLED -> muted.copy(alpha = 0.45f)
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .size(7.dp)
                                                     .clip(CircleShape)
-                                                    .background(
-                                                        if (srv.enabled) AgydColors.StatusConnected
-                                                        else AgydColors.StatusDisconnected
-                                                    )
+                                                    .background(dotColor)
                                             )
                                             Text(
                                                 text = srv.name,

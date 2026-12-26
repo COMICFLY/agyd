@@ -39,9 +39,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.comicfly.agyd.data.runtime.McpProbeHelper
+import io.github.comicfly.agyd.data.runtime.McpServerHealth
 import io.github.comicfly.agyd.state.AgydIntent
 import io.github.comicfly.agyd.state.AgydUiState
 import io.github.comicfly.agyd.state.AppDestination
@@ -76,6 +80,10 @@ fun ExtensionsScreen(
     var mcpTypeInput by remember { mutableStateOf("stdio") }
     var mcpTargetInput by remember { mutableStateOf("") }
     var mcpArgsInput by remember { mutableStateOf("") }
+    var mcpBearerTokenInput by remember { mutableStateOf("") }
+    var mcpHeadersInput by remember { mutableStateOf("") }
+    var showSecretInputs by remember { mutableStateOf(false) }
+    var mcpFormError by remember { mutableStateOf<String?>(null) }
     var expandedMcpServers by remember { mutableStateOf(setOf("agyd")) }
     var pluginInstallInput by remember { mutableStateOf("") }
 
@@ -234,28 +242,173 @@ fun ExtensionsScreen(
                                             placeholder = "可选参数（空格分隔）",
                                             singleLine = true
                                         )
-                                    }
-                                    AgydPrimaryButton(
-                                        text = "添加 MCP 服务",
-                                        enabled = mcpNameInput.isNotBlank() && mcpTargetInput.isNotBlank(),
-                                        height = 40.dp,
-                                        onClick = {
-                                            val args = mcpArgsInput.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-                                            onIntent(
-                                                AgydIntent.RunMcpAction(
-                                                    action = "add",
-                                                    name = mcpNameInput.trim(),
-                                                    serverType = mcpTypeInput,
-                                                    commandOrUrl = mcpTargetInput.trim(),
-                                                    args = args
-                                                )
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "鉴权与请求头（脱敏存储，不写日志）",
+                                                fontSize = 11.5.sp,
+                                                color = muted
                                             )
-                                            mcpNameInput = ""
-                                            mcpTargetInput = ""
-                                            mcpArgsInput = ""
-                                            showAddMcpForm = false
+                                            Text(
+                                                text = if (showSecretInputs) "隐藏凭据" else "显示凭据",
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = primary,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable { showSecretInputs = !showSecretInputs }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
                                         }
-                                    )
+                                        val secretTransform = if (showSecretInputs) {
+                                            VisualTransformation.None
+                                        } else {
+                                            PasswordVisualTransformation()
+                                        }
+                                        AgydInputField(
+                                            value = mcpBearerTokenInput,
+                                            onValueChange = {
+                                                mcpBearerTokenInput = it
+                                                mcpFormError = null
+                                            },
+                                            placeholder = "Bearer Token（可选，自动补 Authorization 头）",
+                                            singleLine = true,
+                                            visualTransformation = secretTransform
+                                        )
+                                        AgydInputField(
+                                            value = mcpHeadersInput,
+                                            onValueChange = {
+                                                mcpHeadersInput = it
+                                                mcpFormError = null
+                                            },
+                                            placeholder = "自定义请求头（可选，每行 Key: Value）",
+                                            singleLine = false,
+                                            maxLines = 4,
+                                            visualTransformation = secretTransform
+                                        )
+                                    }
+                                    mcpFormError?.let { err ->
+                                        Text(
+                                            text = err,
+                                            fontSize = 11.5.sp,
+                                            color = AgydColors.RiskCritical
+                                        )
+                                    }
+                                    state.mcpTestResult?.let { testRes ->
+                                        val ok = testRes.health == McpServerHealth.CONNECTED
+                                        val accent = if (ok) AgydColors.StatusConnected else AgydColors.RiskCritical
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(accent.copy(alpha = 0.10f))
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = if (ok) {
+                                                    "连接测试通过：握手成功，发现 ${testRes.tools.size} 个工具"
+                                                } else {
+                                                    "连接测试失败：${testRes.errorSummary ?: "未知错误"}"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = accent
+                                            )
+                                            if (!ok && !testRes.remediationHint.isNullOrBlank()) {
+                                                Text(
+                                                    text = testRes.remediationHint,
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 15.sp,
+                                                    color = onSurface.copy(alpha = 0.80f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        AgydSecondaryButton(
+                                            text = if (state.isTestingMcpConnection) "测试中…" else "测试连接",
+                                            enabled = mcpTargetInput.isNotBlank() && !state.isTestingMcpConnection,
+                                            height = 40.dp,
+                                            modifier = Modifier.weight(0.9f),
+                                            onClick = {
+                                                val parsedHeaders = if (mcpTypeInput == "http") {
+                                                    McpProbeHelper.parseCustomHeaders(
+                                                        rawLines = mcpHeadersInput,
+                                                        bearerToken = mcpBearerTokenInput
+                                                    )
+                                                } else {
+                                                    Result.success(emptyMap())
+                                                }
+                                                parsedHeaders.fold(
+                                                    onSuccess = { hdrs ->
+                                                        mcpFormError = null
+                                                        val args = mcpArgsInput.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                                        onIntent(
+                                                            AgydIntent.TestMcpConnection(
+                                                                serverType = mcpTypeInput,
+                                                                commandOrUrl = mcpTargetInput.trim(),
+                                                                args = args,
+                                                                headers = hdrs
+                                                            )
+                                                        )
+                                                    },
+                                                    onFailure = { e ->
+                                                        mcpFormError = e.message ?: "请求头格式无效"
+                                                    }
+                                                )
+                                            }
+                                        )
+                                        AgydPrimaryButton(
+                                            text = "添加服务",
+                                            enabled = mcpNameInput.isNotBlank() && mcpTargetInput.isNotBlank(),
+                                            height = 40.dp,
+                                            modifier = Modifier.weight(1.1f),
+                                            onClick = {
+                                                val parsedHeaders = if (mcpTypeInput == "http") {
+                                                    McpProbeHelper.parseCustomHeaders(
+                                                        rawLines = mcpHeadersInput,
+                                                        bearerToken = mcpBearerTokenInput
+                                                    )
+                                                } else {
+                                                    Result.success(emptyMap())
+                                                }
+                                                parsedHeaders.fold(
+                                                    onSuccess = { hdrs ->
+                                                        mcpFormError = null
+                                                        val args = mcpArgsInput.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                                        onIntent(
+                                                            AgydIntent.RunMcpAction(
+                                                                action = "add",
+                                                                name = mcpNameInput.trim(),
+                                                                serverType = mcpTypeInput,
+                                                                commandOrUrl = mcpTargetInput.trim(),
+                                                                args = args,
+                                                                headers = hdrs
+                                                            )
+                                                        )
+                                                        mcpNameInput = ""
+                                                        mcpTargetInput = ""
+                                                        mcpArgsInput = ""
+                                                        mcpBearerTokenInput = ""
+                                                        mcpHeadersInput = ""
+                                                        showSecretInputs = false
+                                                        showAddMcpForm = false
+                                                    },
+                                                    onFailure = { e ->
+                                                        mcpFormError = e.message ?: "请求头格式无效"
+                                                    }
+                                                )
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -302,14 +455,17 @@ fun ExtensionsScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                                                     modifier = Modifier.weight(1f)
                                                 ) {
+                                                    val dotColor = when (srv.health) {
+                                                        McpServerHealth.CONNECTED -> AgydColors.StatusConnected
+                                                        McpServerHealth.ERROR -> AgydColors.StatusDisconnected
+                                                        McpServerHealth.CHECKING, McpServerHealth.UNKNOWN -> AgydColors.StatusConnecting
+                                                        McpServerHealth.DISABLED -> muted.copy(alpha = 0.45f)
+                                                    }
                                                     Box(
                                                         modifier = Modifier
                                                             .size(8.dp)
                                                             .clip(CircleShape)
-                                                            .background(
-                                                                if (srv.enabled) AgydColors.StatusConnected
-                                                                else AgydColors.StatusDisconnected
-                                                            )
+                                                            .background(dotColor)
                                                     )
                                                     Text(
                                                         text = srv.name,
@@ -329,7 +485,29 @@ fun ExtensionsScreen(
                                                             .background(onSurface.copy(alpha = 0.07f))
                                                             .padding(horizontal = 5.dp, vertical = 1.dp)
                                                     )
-                                                    if (srv.tools.isNotEmpty()) {
+                                                    if (srv.hasAuthHeader || srv.headerNames.isNotEmpty()) {
+                                                        Text(
+                                                            text = if (srv.hasAuthHeader) "已鉴权" else "请求头(${srv.headerNames.size})",
+                                                            fontSize = 10.sp,
+                                                            color = muted,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(5.dp))
+                                                                .background(onSurface.copy(alpha = 0.07f))
+                                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        )
+                                                    }
+                                                    if (srv.health == McpServerHealth.ERROR) {
+                                                        Text(
+                                                            text = "连接失败",
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            color = AgydColors.RiskCritical,
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(5.dp))
+                                                                .background(AgydColors.RiskCritical.copy(alpha = 0.12f))
+                                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                        )
+                                                    } else if (srv.tools.isNotEmpty()) {
                                                         Text(
                                                             text = "${srv.tools.size} 工具 ${if (isExpanded) "▴" else "▾"}",
                                                             fontSize = 10.5.sp,
@@ -401,6 +579,33 @@ fun ExtensionsScreen(
                                                     maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                            }
+
+                                            if (srv.health == McpServerHealth.ERROR && !srv.errorSummary.isNullOrBlank()) {
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(AgydColors.RiskCritical.copy(alpha = 0.09f))
+                                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = srv.errorSummary,
+                                                        fontSize = 11.5.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        lineHeight = 15.sp,
+                                                        color = AgydColors.RiskCritical
+                                                    )
+                                                    if (!srv.remediationHint.isNullOrBlank()) {
+                                                        Text(
+                                                            text = srv.remediationHint,
+                                                            fontSize = 11.sp,
+                                                            lineHeight = 15.sp,
+                                                            color = onSurface.copy(alpha = 0.78f)
+                                                        )
+                                                    }
+                                                }
                                             }
 
                                             AnimatedVisibility(visible = isExpanded && srv.tools.isNotEmpty()) {

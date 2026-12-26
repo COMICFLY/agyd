@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -319,7 +320,8 @@ fun AgydInputField(
     label: String? = null,
     placeholder: String? = null,
     singleLine: Boolean = true,
-    maxLines: Int = if (singleLine) 1 else 4
+    maxLines: Int = if (singleLine) 1 else 4,
+    visualTransformation: VisualTransformation = VisualTransformation.None
 ) {
     val isDark = LocalAgydDarkTheme.current
     var focused by remember { mutableStateOf(false) }
@@ -371,6 +373,7 @@ fun AgydInputField(
                 onValueChange = onValueChange,
                 singleLine = singleLine,
                 maxLines = maxLines,
+                visualTransformation = visualTransformation,
                 textStyle = TextStyle(
                     color = MiuixTheme.colorScheme.onSurface,
                     fontSize = 14.5.sp,

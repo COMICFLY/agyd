@@ -264,10 +264,24 @@ pub fn merge_and_write_mcp_config_with_owner(
     })
 }
 
+fn crop_rect_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["x", "y", "width", "height"],
+        "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+        }
+    })
+}
+
 /// MCP `tools/list` definitions (8 Android device tools).
 pub fn mcp_tools_list() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "screen_capture",
             "description": "Capture the Android display via screencap -p, optionally crop a pixel region, proportionally scale the long edge (720-1080 px, default 1080), and return an inline JPEG image content block plus original/scaled dimensions for coordinate mapping.",
             "inputSchema": {
@@ -277,21 +291,11 @@ pub fn mcp_tools_list() -> Value {
                     "max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080, "default": 1080 },
                     "jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95, "default": 70 },
                     "display_id": { "type": "integer", "minimum": 0, "default": 0 },
-                    "crop": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["x", "y", "width", "height"],
-                        "properties": {
-                            "x": { "type": "integer", "minimum": 0 },
-                            "y": { "type": "integer", "minimum": 0 },
-                            "width": { "type": "integer", "minimum": 1 },
-                            "height": { "type": "integer", "minimum": 1 }
-                        }
-                    }
+                    "crop": crop_rect_schema()
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "ui_tree",
             "description": "Dump the Android UI hierarchy via uiautomator dump /dev/tty, stream-parse with quick-xml, prune invisible and empty non-clickable container nodes, and return compact JSON with bounds and center [x, y].",
             "inputSchema": {
@@ -302,8 +306,8 @@ pub fn mcp_tools_list() -> Value {
                     "include_invisible": { "type": "boolean", "default": false }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "input_action",
             "description": "Dispatch Android input gestures (tap, long_press, swipe, keyevent) and broadcast normalized coordinate overlay events. Optionally pass capture_after_ms to return a post-action screenshot and/or ui_tree in the same call.",
             "inputSchema": {
@@ -322,25 +326,15 @@ pub fn mcp_tools_list() -> Value {
                     "long_press": { "type": "boolean", "default": false },
                     "capture_after_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
                     "capture_mode": { "type": "string", "enum": ["screenshot", "ui_tree", "both"], "default": "screenshot" },
-                    "capture_crop": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["x", "y", "width", "height"],
-                        "properties": {
-                            "x": { "type": "integer", "minimum": 0 },
-                            "y": { "type": "integer", "minimum": 0 },
-                            "width": { "type": "integer", "minimum": 1 },
-                            "height": { "type": "integer", "minimum": 1 }
-                        }
-                    },
+                    "capture_crop": crop_rect_schema(),
                     "capture_max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
                     "capture_jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
                     "capture_display_id": { "type": "integer", "minimum": 0 },
                     "capture_max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "input_unicode",
             "description": "Input Unicode/CJK text via cmd clipboard + KEYCODE_PASTE (279), automatically falling back to an installed Unicode IME (uiautomator2 AdbKeyboard or classic ADBKeyboard) or explicit fallback_ime on ROMs where cmd clipboard is unavailable.",
             "inputSchema": {
@@ -353,8 +347,8 @@ pub fn mcp_tools_list() -> Value {
                     "paste_delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 80 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "run_steps",
             "description": "Execute a serial batch of Android input, wait, capture, and ui_tree steps in a single round-trip (up to 32 steps). Set abort_on_human_touch=true to stop immediately if a human touchscreen press is detected.",
             "inputSchema": {
@@ -388,17 +382,7 @@ pub fn mcp_tools_list() -> Value {
                                 "max_long_edge": { "type": "integer", "minimum": 720, "maximum": 1080 },
                                 "jpeg_quality": { "type": "integer", "minimum": 30, "maximum": 95 },
                                 "display_id": { "type": "integer", "minimum": 0 },
-                                "crop": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["x", "y", "width", "height"],
-                                    "properties": {
-                                        "x": { "type": "integer", "minimum": 0 },
-                                        "y": { "type": "integer", "minimum": 0 },
-                                        "width": { "type": "integer", "minimum": 1 },
-                                        "height": { "type": "integer", "minimum": 1 }
-                                    }
-                                },
+                                "crop": crop_rect_schema(),
                                 "max_nodes": { "type": "integer", "minimum": 1, "maximum": 1000 },
                                 "include_invisible": { "type": "boolean", "default": false }
                             }
@@ -406,8 +390,8 @@ pub fn mcp_tools_list() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "app_control",
             "description": "Launch an app/activity, force-stop a package, list installed packages, or inspect current_focus foreground package and activity.",
             "inputSchema": {
@@ -422,8 +406,8 @@ pub fn mcp_tools_list() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "read_notifications",
             "description": "Read active Android notifications via dumpsys notification --noredact with structured trimming and entry caps.",
             "inputSchema": {
@@ -435,8 +419,8 @@ pub fn mcp_tools_list() -> Value {
                     "max_text_chars": { "type": "integer", "minimum": 32, "maximum": 2000, "default": 240 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "root_shell",
             "description": "Execute a Root (UID 0) command on this rooted Android device via explicit program + args array (zero shell string concatenation). Note: the agent's built-in shell runs unprivileged as UID 2000; ALWAYS use this root_shell tool whenever root/su privileges are required (e.g. reading /data/adb, managing system props, dumpsys, pm, or privileged files). Output > 16 KiB spills to an isolated file.",
             "inputSchema": {
@@ -450,7 +434,7 @@ pub fn mcp_tools_list() -> Value {
                     "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 60000, "default": 15000 }
                 }
             }
-        }
+        }),
     ])
 }
 

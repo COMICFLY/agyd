@@ -1140,8 +1140,7 @@ pub fn parse_ime_ready_from_dumpsys(dumpsys_stdout: &str, expected_ime: &str) ->
     if dumpsys_stdout.contains("mBoundToMethod=false") {
         return false;
     }
-    dumpsys_stdout.contains("mInputShown=true")
-        || dumpsys_stdout.contains("mServedInputConnection")
+    dumpsys_stdout.contains("mInputShown=true") || dumpsys_stdout.contains("mServedInputConnection")
 }
 
 /// Verify `am broadcast` stdout indicates successful dispatch without framework errors.
@@ -1805,7 +1804,14 @@ com.github.uiautomator2/.AdbKeyboard
         assert_eq!(proto2, UnicodeImeProtocol::ClassicAdbKeyboard);
         assert_eq!(
             proto2.broadcast_args("5L2g5aW9"),
-            vec!["broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", "5L2g5aW9"]
+            vec![
+                "broadcast",
+                "-a",
+                "ADB_INPUT_B64",
+                "--es",
+                "msg",
+                "5L2g5aW9"
+            ]
         );
 
         let (explicit, proto3) =
@@ -1814,7 +1820,10 @@ com.github.uiautomator2/.AdbKeyboard
         assert_eq!(explicit, "com.github.uiautomator2/.AdbKeyboard");
         assert_eq!(proto3, UnicodeImeProtocol::Uiautomator2AdbKeyboard);
 
-        assert!(detect_unicode_fallback_ime("com.google.android.inputmethod.latin/.LatinIME", None).is_none());
+        assert!(
+            detect_unicode_fallback_ime("com.google.android.inputmethod.latin/.LatinIME", None)
+                .is_none()
+        );
     }
 
     #[test]

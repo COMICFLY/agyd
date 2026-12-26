@@ -1995,4 +1995,180 @@ class AgydReducerTest {
             AntigravityRemoteClient.normalizePathForMatch("D:\\agyd\\Foo.kt")
         )
     }
+
+    @Test
+    fun todoListParsesMarkdownStepsLocalTwoPhaseAcpFrontierOrderingAndUnifiedProcessGroups() {
+        // 1. Remote PROD_UI StepRenderInfo markdown checklist parsing (all status markers)
+        val mdSteps = AntigravityRemoteClient.parseTodoStepsFromMarkdown(
+            """
+            - [x] 定位原因
+            - [/] 修复实现
+            - [•] 进行中变体
+            - [-] 已跳过步骤
+            - [!] 失败步骤
+            - [ ] 编译验证
+            """.trimIndent()
+        )
+        assertEquals(6, mdSteps.size)
+        assertEquals("done", mdSteps[0].status)
+        assertEquals("in_progress", mdSteps[1].status)
+        assertEquals("in_progress", mdSteps[2].status)
+        assertEquals("skipped", mdSteps[3].status)
+        assertEquals("failed", mdSteps[4].status)
+        assertEquals("pending", mdSteps[5].status)
+
+        // 2. Local DaemonWsClient two-phase ACP tool_call (empty rawInput) -> tool_call_update (omits title/name, string-encoded steps)
+        val wsClient = io.github.comicfly.agyd.data.runtime.DaemonWsClient(java.io.File("nonexistent-runtime.json"))
+        val phase1 = io.github.comicfly.agyd.data.protocol.AgydJson.parseToJsonElement(
+            """{"sessionUpdate":"tool_call","toolCallId":"tc-steps-1","title":"Update steps","status":"pending"}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val (ev1, sup1) = wsClient.parseAcpTodoOrFocusForTest(1L, "s-local", "tool_call", phase1)
+        assertNull(ev1)
+        assertTrue(sup1)
+
+        val phase2 = io.github.comicfly.agyd.data.protocol.AgydJson.parseToJsonElement(
+            """{"sessionUpdate":"tool_call_update","toolCallId":"tc-steps-1","status":"in_progress","rawInput":{"steps":"[{\"title\":\"第一步\",\"status\":\"done\"},{\"title\":\"第二步\",\"status\":\"in_progress\"}]"}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val (ev2, sup2) = wsClient.parseAcpTodoOrFocusForTest(2L, "s-local", "tool_call_update", phase2)
+        assertTrue(sup2)
+        assertTrue(ev2 is DaemonEvent.TodoListUpdated)
+        val todoEv = ev2 as DaemonEvent.TodoListUpdated
+        assertEquals(2, todoEv.steps.size)
+        assertEquals("第一步", todoEv.steps[0].title)
+        assertEquals("done", todoEv.steps[0].status)
+        assertEquals("in_progress", todoEv.steps[1].status)
+
+        // Subsequent completion update without title/rawInput stays suppressed and never leaks a raw ToolCard
+        val phase3 = io.github.comicfly.agyd.data.protocol.AgydJson.parseToJsonElement(
+            """{"sessionUpdate":"tool_call_update","toolCallId":"tc-steps-1","status":"completed","rawOutput":"OK"}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val (ev3, sup3) = wsClient.parseAcpTodoOrFocusForTest(3L, "s-local", "tool_call_update", phase3)
+        assertNull(ev3)
+        assertTrue(sup3)
+
+        // Prefixed default_api:update_steps & ACP plan update with string-encoded entries
+        val prefixed = io.github.comicfly.agyd.data.protocol.AgydJson.parseToJsonElement(
+            """{"sessionUpdate":"tool_call","toolCallId":"tc-steps-2","name":"default_api:update_steps","args":{"steps":"[{\"title\":\"A\",\"status\":\"done\"}]"}}"""
+        ) as kotlinx.serialization.json.JsonObject
+        val (evPref, supPref) = wsClient.parseAcpTodoOrFocusForTest(4L, "s-local", "tool_call", prefixed)
+        assertTrue(supPref)
+        assertEquals("A", (evPref as DaemonEvent.TodoListUpdated).steps.single().title)
+
+        // 3. AgydReducer moves updated TodoChecklistCard to turn frontier while preserving stable id
+        var st = AgydUiState(
+            currentSessionId = "s-local",
+            timeline = listOf(
+                ChatTimelineItem.UserParagraph("u1", "work"),
+                ChatTimelineItem.TodoChecklistCard("todo-stable", "tc-1", "任务清单", listOf(TodoStepItem("A", "in_progress"))),
+                ChatTimelineItem.ToolCard("tool-1", "c1", "run_command", "completed", "Run")
+            )
+        )
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.TodoListUpdated(
+                seq = 5L,
+                sessionId = "s-local",
+                callId = "tc-2",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("A", "done"))
+            )
+        )
+        assertTrue(st.timeline.last() is ChatTimelineItem.TodoChecklistCard)
+        assertEquals("todo-stable", (st.timeline.last() as ChatTimelineItem.TodoChecklistCard).id)
+
+        // 4. buildDisplayTimelineEntries keeps ProcessGroup unified when TodoChecklistCard appears mid-turn
+        val timeline = listOf(
+            ChatTimelineItem.UserParagraph("u1", "do work"),
+            ChatTimelineItem.ThinkingBlock("th1", "thinking", isThinking = false),
+            ChatTimelineItem.TodoChecklistCard(
+                id = "todo-1",
+                callId = "tc-1",
+                title = "任务清单",
+                steps = listOf(TodoStepItem("A", "done"), TodoStepItem("B", "in_progress"))
+            ),
+            ChatTimelineItem.ToolCard("t1", "c1", "run_command", "completed", "Run tests"),
+            ChatTimelineItem.AssistantParagraph("a1", "all good")
+        )
+        val entries = buildDisplayTimelineEntries(timeline, isTurnActive = false)
+        val procGroups = entries.filterIsInstance<DisplayTimelineEntry.ProcessGroup>()
+        assertEquals(1, procGroups.size)
+        assertEquals(2, procGroups.single().items.size)
+        val todoIdx = entries.indexOfFirst { it is DisplayTimelineEntry.Single && it.item is ChatTimelineItem.TodoChecklistCard }
+        val procIdx = entries.indexOfFirst { it is DisplayTimelineEntry.ProcessGroup }
+        val replyIdx = entries.indexOfFirst { it is DisplayTimelineEntry.Single && it.item is ChatTimelineItem.AssistantParagraph }
+        assertTrue(procIdx in 0 until todoIdx && todoIdx < replyIdx)
+
+        // 5. Extended Markdown task markers parse cleanly
+        val mdBlocks = io.github.comicfly.agyd.ui.glass.parseMarkdownBlocks(
+            "- [✓] 完成项\n- [•] 进行项\n- [✗] 失败项\n- [ ] 待办项"
+        )
+        val taskList = mdBlocks.filterIsInstance<io.github.comicfly.agyd.ui.glass.MarkdownBlock.TaskList>().single()
+        assertEquals(4, taskList.items.size)
+        assertEquals(io.github.comicfly.agyd.ui.glass.TaskItemStatus.DONE, taskList.items[0].status)
+        assertEquals(io.github.comicfly.agyd.ui.glass.TaskItemStatus.IN_PROGRESS, taskList.items[1].status)
+        assertEquals(io.github.comicfly.agyd.ui.glass.TaskItemStatus.FAILED, taskList.items[2].status)
+        assertEquals(io.github.comicfly.agyd.ui.glass.TaskItemStatus.PENDING, taskList.items[3].status)
+    }
+
+    @Test
+    fun localLoadingStatesTransitionCleanlyAcrossConnectSessionsAndReplay() {
+        // Initial cold-start state assumes local sessions are still loading until daemon responds
+        var st = AgydUiState()
+        assertTrue(st.isLoadingLocalSessions)
+        assertNull(st.loadingLocalSessionId)
+
+        // Connected with no sessions yet keeps isLoadingLocalSessions = true while session/list is in flight
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.Connected(
+                hello = io.github.comicfly.agyd.data.protocol.ServerHello(
+                    daemonVersion = "0.2.0",
+                    agyVersion = "1.6.4",
+                    activeTurn = ActiveTurnStatus(),
+                    pendingApprovals = emptyList()
+                )
+            )
+        )
+        assertTrue(st.isLoadingLocalSessions)
+
+        // SessionsLoaded clears isLoadingLocalSessions
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.SessionsLoaded(
+                sessions = listOf(
+                    io.github.comicfly.agyd.data.protocol.SessionSummary(
+                        sessionId = "s-1",
+                        title = "示例会话"
+                    )
+                )
+            )
+        )
+        assertFalse(st.isLoadingLocalSessions)
+        assertEquals(1, st.sessions.size)
+
+        // Selecting an uncached session marks loadingLocalSessionId, which clears on first replay or SessionLoadCompleted
+        st = st.copy(currentSessionId = "s-1", loadingLocalSessionId = "s-1")
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.UserMessageReplay(seq = 1L, sessionId = "s-1", text = "你好")
+        )
+        assertNull(st.loadingLocalSessionId)
+
+        // SessionLoadCompleted also clears loadingLocalSessionId for empty sessions
+        st = st.copy(currentSessionId = "s-2", loadingLocalSessionId = "s-2")
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.SessionLoadCompleted(sessionId = "s-2")
+        )
+        assertNull(st.loadingLocalSessionId)
+
+        // Disconnected clears both loading flags so sidebar does not spin forever
+        st = st.copy(isLoadingLocalSessions = true, loadingLocalSessionId = "s-3")
+        st = AgydReducer.reduceDaemonEvent(
+            st,
+            DaemonEvent.Disconnected(reason = "EOF")
+        )
+        assertFalse(st.isLoadingLocalSessions)
+        assertNull(st.loadingLocalSessionId)
+    }
 }

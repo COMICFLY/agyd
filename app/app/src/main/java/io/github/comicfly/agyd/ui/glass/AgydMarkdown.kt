@@ -92,7 +92,7 @@ sealed interface MarkdownBlock {
 }
 
 private val HEADING_REGEX = Regex("""^(#{1,6})\s+(.*)$""")
-private val TASK_REGEX = Regex("""^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX/~!\-])\]\s+(.*)$""")
+private val TASK_REGEX = Regex("""^(\s*)(?:[-*+]|\d+[.)])\s+\[([ xX/~!\->•·●*✓✔☑✗✘×])\]\s+(.*)$""")
 private val CALLOUT_HEADER_REGEX = Regex("""^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$""", RegexOption.IGNORE_CASE)
 private val DETAILS_OPEN_REGEX = Regex("""^<details(?:\s+open)?>\s*$""", RegexOption.IGNORE_CASE)
 private val SUMMARY_INLINE_REGEX = Regex("""<summary>(.*?)</summary>""", RegexOption.IGNORE_CASE)
@@ -231,10 +231,10 @@ fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
                 val indent = (m.groupValues[1].length / 2).coerceIn(0, 3)
                 val marker = m.groupValues[2]
                 val status = when (marker) {
-                    "x", "X" -> TaskItemStatus.DONE
-                    "/", "~" -> TaskItemStatus.IN_PROGRESS
+                    "x", "X", "✓", "✔", "☑" -> TaskItemStatus.DONE
+                    "/", "~", ">", "•", "·", "●", "*" -> TaskItemStatus.IN_PROGRESS
                     "-" -> TaskItemStatus.CANCELLED
-                    "!" -> TaskItemStatus.FAILED
+                    "!", "✗", "✘", "×" -> TaskItemStatus.FAILED
                     else -> TaskItemStatus.PENDING
                 }
                 entries.add(MarkdownBlock.TaskEntry(indent, status, m.groupValues[3].trim()))
@@ -559,7 +559,8 @@ fun AgydMarkdownText(
                             onSurface = onSurface,
                             muted = muted,
                             codeBg = codeBg,
-                            outline = outline
+                            outline = outline,
+                            onFileLinkClick = onFileLinkClick
                         )
                     }
 
@@ -792,11 +793,13 @@ private fun MarkdownTaskListCard(
     onSurface: Color,
     muted: Color,
     codeBg: Color,
-    outline: Color
+    outline: Color,
+    onFileLinkClick: ((path: String, label: String) -> Unit)? = null
 ) {
     val total = items.size
     val doneCount = items.count { it.status == TaskItemStatus.DONE }
     val inProgressCount = items.count { it.status == TaskItemStatus.IN_PROGRESS }
+    val failedCount = items.count { it.status == TaskItemStatus.FAILED }
     val progressFrac = if (total > 0) (doneCount.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     val doneGreen = Color(0xFF22C55E)
 
@@ -824,7 +827,30 @@ private fun MarkdownTaskListCard(
                     fontWeight = FontWeight.SemiBold,
                     color = onSurface
                 )
-                if (inProgressCount > 0) {
+                if (total > 0 && doneCount == total) {
+                    Text(
+                        text = "全部完成",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = doneGreen,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(doneGreen.copy(alpha = 0.13f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                } else if (failedCount > 0) {
+                    val failRed = Color(0xFFEF4444)
+                    Text(
+                        text = "$failedCount 失败",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = failRed,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(failRed.copy(alpha = 0.13f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                } else if (inProgressCount > 0) {
                     Text(
                         text = "$inProgressCount 进行中",
                         fontSize = 10.5.sp,
@@ -865,8 +891,8 @@ private fun MarkdownTaskListCard(
 
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             items.forEach { entry ->
-                val annotated = remember(entry.text, primary, codeBg, onSurface) {
-                    parseInlineMarkdown(entry.text, primary, codeBg, onSurface)
+                val annotated = remember(entry.text, primary, codeBg, onSurface, onFileLinkClick) {
+                    parseInlineMarkdown(entry.text, primary, codeBg, onSurface, onFileLinkClick)
                 }
                 val isDoneOrCancelled = entry.status == TaskItemStatus.DONE || entry.status == TaskItemStatus.CANCELLED
                 Row(

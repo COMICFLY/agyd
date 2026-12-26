@@ -758,8 +758,18 @@ object AntigravityRemoteClient {
                 }
 
                 // 2. Check background task launch or still-RUNNING generic/command step
-                val launchedTaskId = bgLaunchIdRegex.find(genericResult)?.groupValues?.getOrNull(1)
-                    ?: bgLaunchIdRegex.find(rawContentText)?.groupValues?.getOrNull(1)
+                val genericResultObj = genericObj?.optJSONObject("result")
+                val renderInfoObj = genericResultObj?.optJSONObject("stepRenderInfo")
+                val stepLiveSnippet = extractStepInlineOutput(obj, genericObj, genericResultObj, renderInfoObj)
+                val fullOutputUri = genericResultObj?.optString("fullOutputUri").orEmpty()
+                    .ifBlank { obj.optJSONObject("runCommand")?.optString("fullOutputUri").orEmpty() }
+                    .trim()
+                    .takeIf { it.isNotBlank() }
+                    ?.let { decodeFileUriToPath(it) }
+                val combinedSearchText = listOf(genericResult, rawContentText, stepLiveSnippet)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n")
+                val launchedTaskId = bgLaunchIdRegex.find(combinedSearchText)?.groupValues?.getOrNull(1)
                 val isStillRunning = stepStatus.contains("RUNNING") || stepStatus.contains("PENDING")
                 if (launchedTaskId != null) {
                     val toolCall = metaObj?.optJSONObject("toolCall")
@@ -769,17 +779,16 @@ object AntigravityRemoteClient {
                     }.getOrNull() ?: genericObj?.optJSONObject("toolCallStep")?.optJSONObject("functionCall")?.optJSONObject("args")
                     val cmdLine = argsObj?.optString("CommandLine").orEmpty()
                         .ifBlank { argsObj?.optString("command").orEmpty() }
-                    val label = bgDescRegex.find(genericResult)?.groupValues?.getOrNull(1)?.trim()
+                    val label = bgDescRegex.find(combinedSearchText)?.groupValues?.getOrNull(1)?.trim()
                         ?: argsObj?.optString("toolSummary")?.takeIf { it.isNotBlank() }
                         ?: argsObj?.optString("Description")?.takeIf { it.isNotBlank() }
-                        ?: genericObj?.optJSONObject("result")?.optJSONObject("stepRenderInfo")?.optString("title")?.takeIf { it.isNotBlank() }
+                        ?: renderInfoObj?.optString("title")?.takeIf { it.isNotBlank() }
                         ?: cmdLine.lineSequence().firstOrNull()?.take(40)?.takeIf { it.isNotBlank() }
                         ?: toolCall?.optString("name")?.takeIf { it.isNotBlank() }
                         ?: "后台任务"
-                    val logPath = bgLogRegex.find(genericResult)?.groupValues?.getOrNull(1)
+                    val logPath = bgLogRegex.find(combinedSearchText)?.groupValues?.getOrNull(1)
                         ?.let { decodeFileUriToPath(it) }
-                        ?: bgLogRegex.find(rawContentText)?.groupValues?.getOrNull(1)
-                            ?.let { decodeFileUriToPath(it) }
+                        ?: fullOutputUri
                     if (insertedOutIdx >= 0) {
                         outIdxByTaskId[launchedTaskId] = insertedOutIdx
                         out[insertedOutIdx] = out[insertedOutIdx].copy(
@@ -794,20 +803,18 @@ object AntigravityRemoteClient {
                         stepIndex = absIdx,
                         logPath = logPath,
                         command = cmdLine.takeIf { it.isNotBlank() },
-                        outputPreview = truncateHeadAndTail(genericResult.ifBlank { rawContentText }, 3_200)
+                        outputPreview = truncateHeadAndTail(
+                            stepLiveSnippet.ifBlank { genericResult }.ifBlank { rawContentText },
+                            3_200
+                        )
                     )
                 } else if (isStillRunning && (stepType.contains("GENERIC", true) || stepType.contains("RUN_COMMAND", true))) {
                     val toolCall = metaObj?.optJSONObject("toolCall")
-                    val renderTitle = genericObj?.optJSONObject("result")
-                        ?.optJSONObject("stepRenderInfo")
-                        ?.optString("title")
-                        .orEmpty()
+                    val renderTitle = renderInfoObj?.optString("title").orEmpty()
                     val runCmdObj = obj.optJSONObject("runCommand")
                     val cmdLine = runCmdObj?.optString("commandLine").orEmpty()
                         .ifBlank { runCmdObj?.optString("command").orEmpty() }
-                    val runOut = runCmdObj?.optJSONObject("combinedOutput")?.optString("full").orEmpty()
-                        .ifBlank { runCmdObj?.optString("output").orEmpty() }
-                        .ifBlank { genericResult }
+                    val runOut = stepLiveSnippet.ifBlank { genericResult }
                     val label = renderTitle
                         .ifBlank { cmdLine.lineSequence().firstOrNull()?.take(40).orEmpty() }
                         .ifBlank { toolCall?.optString("name").orEmpty() }
@@ -815,6 +822,10 @@ object AntigravityRemoteClient {
                     val syntheticId = "step-$absIdx"
                     val logPath = bgLogRegex.find(runOut)?.groupValues?.getOrNull(1)
                         ?.let { decodeFileUriToPath(it) }
+                        ?: fullOutputUri
+                    if (insertedOutIdx >= 0 && logPath != null && out[insertedOutIdx].backgroundLogPath.isNullOrBlank()) {
+                        out[insertedOutIdx] = out[insertedOutIdx].copy(backgroundLogPath = logPath)
+                    }
                     activeBgById[syntheticId] = RemoteBackgroundTask(
                         taskId = syntheticId,
                         label = label,
@@ -837,6 +848,190 @@ object AntigravityRemoteClient {
                 completedBackgroundTasks = completedBgTasks
             )
         }
+    }
+
+    private val LIVE_LOG_PATH_REGEX = Regex(
+        """(?:Task logs are available at|Log):\s*(file://[^\s"'<>]+|/[A-Za-z0-9._/\-:@%]+|[A-Za-z]:\\[^\s"'<>]+)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    data class RemoteStepLiveOutput(
+        val text: String,
+        val logPath: String? = null,
+        val command: String? = null,
+        val isTerminal: Boolean = false
+    )
+
+    private fun extractStepInlineOutput(
+        stepObj: JSONObject,
+        genericObj: JSONObject? = stepObj.optJSONObject("generic"),
+        resultObj: JSONObject? = genericObj?.optJSONObject("result"),
+        renderInfo: JSONObject? = resultObj?.optJSONObject("stepRenderInfo")
+    ): String {
+        val runCmd = stepObj.optJSONObject("runCommand")
+        val runOut = runCmd?.optJSONObject("combinedOutput")?.optString("full").orEmpty()
+            .ifBlank { runCmd?.optJSONObject("combinedOutput")?.optString("output").orEmpty() }
+            .ifBlank { runCmd?.optString("combinedOutput").orEmpty().takeUnless { it.trimStart().startsWith("{") }.orEmpty() }
+            .ifBlank { runCmd?.optString("output").orEmpty() }
+            .ifBlank {
+                listOfNotNull(
+                    runCmd?.optString("stdout")?.takeIf { it.isNotBlank() },
+                    runCmd?.optString("stderr")?.takeIf { it.isNotBlank() }
+                ).joinToString("\n")
+            }
+            .trim()
+        if (runOut.isNotBlank()) return runOut
+
+        val directGeneric = resultObj?.optString("result").orEmpty().trim()
+        if (directGeneric.isNotBlank()) return directGeneric
+
+        val toolRes = resultObj?.optJSONObject("toolResultStep") ?: genericObj?.optJSONObject("toolResultStep")
+        val codeExec = toolRes?.optJSONObject("codeExecutionResult")
+            ?: toolRes?.optJSONObject("commandResult")
+            ?: toolRes?.optJSONObject("shellResult")
+        val execOut = codeExec?.optString("output").orEmpty()
+            .ifBlank {
+                listOfNotNull(
+                    codeExec?.optString("stdout")?.takeIf { it.isNotBlank() },
+                    codeExec?.optString("stderr")?.takeIf { it.isNotBlank() }
+                ).joinToString("\n")
+            }
+            .ifBlank { toolRes?.optJSONObject("functionResponse")?.optJSONObject("response")?.optString("output").orEmpty() }
+            .ifBlank { toolRes?.optJSONObject("functionResponse")?.optJSONObject("response")?.optString("result").orEmpty() }
+            .trim()
+        if (execOut.isNotBlank()) return execOut
+
+        val blocks = renderInfo?.optJSONArray("contentBlocks")
+        val blockText = buildString {
+            if (blocks != null) {
+                for (i in 0 until blocks.length()) {
+                    val cb = blocks.optJSONObject(i) ?: continue
+                    val piece = cb.optJSONObject("codeBlock")?.optString("content").orEmpty()
+                        .ifBlank { cb.optJSONObject("code")?.optString("content").orEmpty() }
+                        .ifBlank { cb.optString("markdown").orEmpty() }
+                        .ifBlank { cb.optString("text").orEmpty() }
+                        .trim()
+                    if (piece.isNotBlank()) {
+                        if (isNotEmpty()) append("\n\n")
+                        append(piece)
+                    }
+                }
+            }
+            if (isEmpty()) {
+                val md = renderInfo?.optString("markdown").orEmpty().trim()
+                if (md.isNotBlank()) append(md)
+            }
+            if (isEmpty()) {
+                val prog = renderInfo?.optJSONObject("progress")?.optString("progressMessage").orEmpty().trim()
+                if (prog.isNotBlank()) append(prog)
+            }
+        }.trim()
+        if (blockText.isNotBlank()) return blockText
+
+        return stepObj.optJSONObject("commandStatus")?.optString("output").orEmpty().trim()
+    }
+
+    /**
+     * Fetch live output for a single remote background/running step.
+     *
+     * Because the main chat window requests `trajectoryVerbosity = 2 (PROD_UI)` (which strips
+     * `generic.result.result` and `args`), querying JUST this single step `[stepIndex, stepIndex + 1)`
+     * at `trajectoryVerbosity = 3 (FULL)` is tiny & fast while uncovering unstripped terminal output
+     * and the exact `Task logs are available at:` / `fullOutputUri` path so we can read the live
+     * log file directly from the remote host via `ReadFile`.
+     */
+    suspend fun fetchRemoteStepLiveOutput(
+        instanceUuid: String,
+        cascadeId: String,
+        stepIndex: Int,
+        trajectoryId: String = cascadeId,
+        workspaceUri: String? = null
+    ): Result<RemoteStepLiveOutput> {
+        val safeIdx = stepIndex.coerceAtLeast(0)
+        val req = JSONObject()
+            .put("cascadeId", cascadeId)
+            .put("stepOffset", safeIdx)
+            .put("trajectoryVerbosity", 3) // CLIENT_TRAJECTORY_VERBOSITY_FULL (single step only)
+            .put("verbosity", 3)
+            .put("startIndex", safeIdx)
+            .put("endIndex", safeIdx + 1)
+
+        val stepRes = proxyJsonRpc(
+            instanceUuid = instanceUuid,
+            methodName = "GetCascadeTrajectorySteps",
+            requestJson = req,
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 25_000
+        )
+        val stepObj = stepRes.getOrNull()?.optJSONArray("steps")?.optJSONObject(0)
+            ?: return Result.failure(stepRes.exceptionOrNull() ?: IllegalStateException("未获取到任务步骤详情"))
+
+        val stepStatus = stepObj.optString("status", "").uppercase()
+        val isStepTerminal = stepStatus.contains("DONE") ||
+            stepStatus.contains("COMPLET") ||
+            stepStatus.contains("ERROR") ||
+            stepStatus.contains("FAIL") ||
+            stepStatus.contains("CANCEL")
+        val genericObj = stepObj.optJSONObject("generic")
+        val resultObj = genericObj?.optJSONObject("result")
+        val renderInfo = resultObj?.optJSONObject("stepRenderInfo")
+        val metaObj = stepObj.optJSONObject("metadata")
+        val toolCall = metaObj?.optJSONObject("toolCall")
+        val argsObj = runCatching {
+            val raw = toolCall?.optString("argumentsJson").orEmpty()
+            if (raw.trimStart().startsWith("{")) JSONObject(raw) else null
+        }.getOrNull()
+            ?: genericObj?.optJSONObject("args")
+            ?: genericObj?.optJSONObject("toolCallStep")?.optJSONObject("functionCall")?.optJSONObject("args")
+
+        val cmdLine = stepObj.optJSONObject("runCommand")?.optString("commandLine").orEmpty()
+            .ifBlank { stepObj.optJSONObject("runCommand")?.optString("command").orEmpty() }
+            .ifBlank { argsObj?.optString("CommandLine").orEmpty() }
+            .ifBlank { argsObj?.optString("command").orEmpty() }
+            .trim()
+            .removeSurrounding("\"")
+            .takeIf { it.isNotBlank() }
+
+        val inlineOut = extractStepInlineOutput(stepObj, genericObj, resultObj, renderInfo)
+        val fullUri = resultObj?.optString("fullOutputUri").orEmpty()
+            .ifBlank { stepObj.optJSONObject("runCommand")?.optString("fullOutputUri").orEmpty() }
+            .trim()
+            .takeIf { it.isNotBlank() }
+            ?.let { decodeFileUriToPath(it) }
+        val logPath = LIVE_LOG_PATH_REGEX.find(inlineOut)?.groupValues?.getOrNull(1)
+            ?.let { decodeFileUriToPath(it) }
+            ?: fullUri
+
+        // If a log file path is present on the remote host, read its freshest contents directly!
+        val liveFileText = if (!logPath.isNullOrBlank()) {
+            readRemoteFileDetailed(
+                instanceUuid = instanceUuid,
+                cascadeId = cascadeId,
+                pathOrUri = logPath,
+                workspaceUri = workspaceUri,
+                isImage = false
+            ).getOrNull()?.text?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val finalBody = liveFileText ?: inlineOut
+        val combined = buildString {
+            if (!cmdLine.isNullOrBlank() && !finalBody.startsWith("$ $cmdLine")) {
+                append("$ $cmdLine")
+                if (finalBody.isNotBlank()) append("\n\n")
+            }
+            append(finalBody)
+        }.trim()
+
+        return Result.success(
+            RemoteStepLiveOutput(
+                text = combined,
+                logPath = logPath,
+                command = cmdLine,
+                isTerminal = isStepTerminal
+            )
+        )
     }
 
     private fun isRetryablePayloadError(msg: String): Boolean {
@@ -3762,6 +3957,44 @@ object AntigravityRemoteClient {
         }
     }
 
+    private fun parseJsonArrayFlexible(rawValue: Any?): JSONArray? {
+        return when (rawValue) {
+            is JSONArray -> rawValue
+            is String -> {
+                val trimmed = rawValue.trim()
+                if (trimmed.isEmpty()) return null
+                if (trimmed.startsWith("[")) {
+                    runCatching { JSONArray(trimmed) }.getOrNull()
+                } else if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+                    // Handle double-encoded JSON array strings ("\"[{...}]\"")
+                    runCatching {
+                        val unwrapped = JSONObject("{\"v\":$trimmed}").optString("v").trim()
+                        if (unwrapped.startsWith("[")) JSONArray(unwrapped) else null
+                    }.getOrNull()
+                } else if (trimmed.startsWith("{")) {
+                    runCatching {
+                        val obj = JSONObject(trimmed)
+                        extractFlexibleJsonArray(obj, "steps", "todos", "items", "entries", "tasks")
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            }
+            is JSONObject -> extractFlexibleJsonArray(rawValue, "steps", "todos", "items", "entries", "tasks")
+            else -> null
+        }
+    }
+
+    private fun extractFlexibleJsonArray(obj: JSONObject?, vararg keys: String): JSONArray? {
+        if (obj == null) return null
+        for (key in keys) {
+            if (!obj.has(key)) continue
+            val parsed = parseJsonArrayFlexible(obj.opt(key))
+            if (parsed != null && parsed.length() > 0) return parsed
+        }
+        return null
+    }
+
     internal fun parseTodoStepsFromJsonArray(arr: JSONArray?): List<TodoStepItem> {
         if (arr == null || arr.length() == 0) return emptyList()
         val out = mutableListOf<TodoStepItem>()
@@ -3772,9 +4005,14 @@ object AntigravityRemoteClient {
                 .ifBlank { item.optString("text").trim() }
                 .ifBlank { item.optString("label").trim() }
                 .ifBlank { item.optString("description").trim() }
+                .ifBlank { item.optString("subject").trim() }
+                .ifBlank { item.optString("task").trim() }
+                .ifBlank { item.optString("activeForm").trim() }
             if (title.isBlank()) continue
             val rawStatus = item.optString("status").trim()
                 .ifBlank { item.optString("state").trim() }
+                .ifBlank { item.optString("stepStatus").trim() }
+                .ifBlank { item.optString("todoStatus").trim() }
             val status = when {
                 rawStatus.isNotBlank() -> normalizeTodoStatus(rawStatus)
                 item.optBoolean("done", false) || item.optBoolean("completed", false) -> "done"
@@ -3785,30 +4023,72 @@ object AntigravityRemoteClient {
         return out
     }
 
+    private val REMOTE_MD_TODO_LINE_REGEX = Regex(
+        """^\s*(?:[-*+]|\d+[.)])\s+\[([ xX/~!\->•·●*✓✔☑✗✘×])\]\s+(.+)$"""
+    )
+
+    internal fun parseTodoStepsFromMarkdown(markdown: String?): List<TodoStepItem> {
+        if (markdown.isNullOrBlank()) return emptyList()
+        val out = mutableListOf<TodoStepItem>()
+        for (rawLine in markdown.lineSequence()) {
+            val m = REMOTE_MD_TODO_LINE_REGEX.matchEntire(rawLine) ?: continue
+            val marker = m.groupValues[1]
+            val title = m.groupValues[2].trim()
+            if (title.isBlank()) continue
+            val status = when (marker) {
+                "x", "X", "✓", "✔", "☑" -> "done"
+                "/", "~", ">", "•", "·", "●", "*" -> "in_progress"
+                "-" -> "skipped"
+                "!", "✗", "✘", "×" -> "failed"
+                else -> "pending"
+            }
+            out += TodoStepItem(title = title, status = status)
+        }
+        return out
+    }
+
+    private fun isTodoToolName(rawName: String): Boolean {
+        val low = rawName.trim().lowercase()
+        if (low.isEmpty()) return false
+        val short = low.substringAfterLast(':')
+        return short in setOf("update_steps", "todo_write", "todowrite", "update_todo", "write_todos", "manage_task") ||
+            low.contains("update_steps") ||
+            low.contains("todo_write") ||
+            low.contains("write_todos")
+    }
+
+    private fun isSuppressedInternalToolName(rawName: String): Boolean {
+        val low = rawName.trim().lowercase()
+        if (low.isEmpty()) return false
+        val short = low.substringAfterLast(':')
+        return isTodoToolName(low) ||
+            short == "update_focus" ||
+            low.contains("update_focus")
+    }
+
     internal fun extractTodoStepsFromToolCallsArray(toolCalls: JSONArray?): List<TodoStepItem> {
         if (toolCalls == null || toolCalls.length() == 0) return emptyList()
         var latestSteps: List<TodoStepItem> = emptyList()
         for (i in 0 until toolCalls.length()) {
             val tc = toolCalls.optJSONObject(i) ?: continue
-            val name = tc.optString("name").trim().lowercase()
-            if (name !in setOf("update_steps", "todo_write", "todowrite", "update_todo") &&
-                !name.endsWith(":update_steps") &&
-                !name.endsWith(":todo_write")
-            ) {
-                continue
-            }
+            val fnCall = tc.optJSONObject("functionCall")
+            val name = tc.optString("name").trim()
+                .ifBlank { tc.optString("toolName").trim() }
+                .ifBlank { fnCall?.optString("name").orEmpty().trim() }
+            if (!isTodoToolName(name)) continue
             val argsObj = tc.optJSONObject("args")
+                ?: fnCall?.optJSONObject("args")
                 ?: tc.optJSONObject("arguments")
                 ?: runCatching {
-                    val raw = tc.optString("argumentsJson").ifBlank { tc.optString("arguments") }.trim()
+                    val raw = tc.optString("argumentsJson")
+                        .ifBlank { tc.optString("arguments") }
+                        .ifBlank { fnCall?.optString("args").orEmpty() }
+                        .trim()
                     if (raw.startsWith("{")) JSONObject(raw) else null
                 }.getOrNull()
                 ?: continue
             val parsed = parseTodoStepsFromJsonArray(
-                argsObj.optJSONArray("steps")
-                    ?: argsObj.optJSONArray("todos")
-                    ?: argsObj.optJSONArray("items")
-                    ?: argsObj.optJSONArray("entries")
+                extractFlexibleJsonArray(argsObj, "steps", "todos", "items", "entries", "tasks")
             )
             if (parsed.isNotEmpty()) {
                 latestSteps = parsed
@@ -3829,6 +4109,9 @@ object AntigravityRemoteClient {
             .ifBlank { functionCall?.optString("name").orEmpty() }
             .ifBlank { toolCallStep?.optString("toolName").orEmpty() }
             .ifBlank { toolCallStep?.optString("name").orEmpty() }
+            .ifBlank {
+                if (toolCallStep?.optJSONObject("manageTaskCall") != null) "manage_task" else ""
+            }
             .trim()
         val argsObj = runCatching {
             val rawArgs = toolCall?.optString("argumentsJson").orEmpty()
@@ -3841,15 +4124,13 @@ object AntigravityRemoteClient {
             }.getOrNull()
             ?: genericObj?.optJSONObject("args")
             ?: toolCallStep?.optJSONObject("args")
+            ?: toolCallStep?.optJSONObject("manageTaskCall")
         return rawName to argsObj
     }
 
     private fun isSuppressedInternalGenericTool(genericObj: JSONObject?, metaObj: JSONObject?): Boolean {
         val (name, _) = extractGenericToolNameAndArgs(genericObj, metaObj)
-        val low = name.lowercase()
-        return low in setOf("update_focus", "update_steps", "todo_write", "todowrite", "update_todo") ||
-            low.endsWith(":update_focus") ||
-            low.endsWith(":update_steps")
+        return isSuppressedInternalToolName(name)
     }
 
     private fun parseGenericTodoStep(
@@ -3861,24 +4142,117 @@ object AntigravityRemoteClient {
         durationMs: Long?
     ): RemoteMessageStep? {
         val (rawName, argsObj) = extractGenericToolNameAndArgs(genericObj, metaObj)
-        val low = rawName.lowercase()
-        val isTodoTool = low in setOf("update_steps", "todo_write", "todowrite", "update_todo") ||
-            low.endsWith(":update_steps") ||
-            low.endsWith(":todo_write")
-        if (!isTodoTool) return null
-        val stepsArr = argsObj?.optJSONArray("steps")
-            ?: argsObj?.optJSONArray("todos")
-            ?: argsObj?.optJSONArray("items")
-            ?: argsObj?.optJSONArray("entries")
-        val parsed = parseTodoStepsFromJsonArray(stepsArr)
+        val resultObj = genericObj?.optJSONObject("result")
+        val renderInfo = resultObj?.optJSONObject("stepRenderInfo")
+        val renderTitle = renderInfo?.optString("title").orEmpty().trim()
+        val toolCallStep = genericObj?.optJSONObject("toolCallStep") ?: resultObj?.optJSONObject("toolCallStep")
+        val toolResultStep = resultObj?.optJSONObject("toolResultStep") ?: genericObj?.optJSONObject("toolResultStep")
+        val fnRespObj = toolResultStep?.optJSONObject("functionResponse")?.optJSONObject("response")
+        val isTodoTool = isTodoToolName(rawName)
+
+        // 1. Check structured args / result payloads (supports both real JSON arrays and
+        //    string-encoded JSON arrays inside CortexStepGeneric.args map<string, string>!)
+        val candidateObjs = listOfNotNull(
+            argsObj,
+            genericObj?.optJSONObject("args"),
+            toolCallStep?.optJSONObject("manageTaskCall"),
+            resultObj?.optJSONObject("resultStruct"),
+            resultObj?.optJSONObject("resultValue"),
+            fnRespObj
+        )
+        var parsed: List<TodoStepItem> = emptyList()
+        for (cand in candidateObjs) {
+            val arr = extractFlexibleJsonArray(cand, "steps", "todos", "items", "entries", "tasks")
+            val items = parseTodoStepsFromJsonArray(arr)
+            if (items.isNotEmpty()) {
+                // If tool name was stripped (PROD_UI), guard against unrelated tools accidentally having an `items` array.
+                val looksLikeTodo = isTodoTool ||
+                    cand.has("steps") ||
+                    cand.has("todos") ||
+                    items.any { it.status != "pending" } ||
+                    renderTitle.contains("step", ignoreCase = true) ||
+                    renderTitle.contains("todo", ignoreCase = true) ||
+                    renderTitle.contains("plan", ignoreCase = true) ||
+                    renderTitle.contains("任务") ||
+                    renderTitle.contains("步骤") ||
+                    renderTitle.contains("清单")
+                if (looksLikeTodo) {
+                    parsed = items
+                    break
+                }
+            }
+        }
+
+        // 2. Fallback for PROD_UI where raw args & toolCall metadata are stripped:
+        //    inspect StepRenderInfo.contentBlocks / markdown (never stripped in PROD_UI).
+        if (parsed.isEmpty() && renderInfo != null) {
+            val contentBlocks = renderInfo.optJSONArray("contentBlocks")
+            if (contentBlocks != null) {
+                for (cbIdx in 0 until contentBlocks.length()) {
+                    val cb = contentBlocks.optJSONObject(cbIdx) ?: continue
+                    val cbArr = extractFlexibleJsonArray(
+                        cb,
+                        "steps",
+                        "todos",
+                        "items",
+                        "entries",
+                        "tasks",
+                        "checklist"
+                    ) ?: extractFlexibleJsonArray(
+                        cb.optJSONObject("todoList") ?: cb.optJSONObject("checklist") ?: cb.optJSONObject("stepsList"),
+                        "steps",
+                        "todos",
+                        "items",
+                        "entries",
+                        "tasks"
+                    )
+                    val cbParsed = parseTodoStepsFromJsonArray(cbArr)
+                    if (cbParsed.isNotEmpty()) {
+                        parsed = cbParsed
+                        break
+                    }
+                    val cbMd = cb.optString("markdown").orEmpty()
+                    val mdParsed = parseTodoStepsFromMarkdown(cbMd)
+                    if (mdParsed.isNotEmpty()) {
+                        parsed = mdParsed
+                        break
+                    }
+                }
+            }
+            if (parsed.isEmpty()) {
+                val mdParsed = parseTodoStepsFromMarkdown(renderInfo.optString("markdown"))
+                if (mdParsed.isNotEmpty()) {
+                    parsed = mdParsed
+                }
+            }
+        }
+
         if (parsed.isEmpty()) return null
+        val lowTitle = renderTitle.lowercase()
+        val genericTodoTitles = setOf(
+            "update_steps",
+            "update steps",
+            "updated steps",
+            "updating steps",
+            "steps",
+            "todo_write",
+            "todowrite",
+            "todo",
+            "todos",
+            "todo list",
+            "task list",
+            "plan"
+        )
+        val displayTitle = renderTitle.takeIf {
+            it.isNotBlank() && lowTitle !in genericTodoTitles && !lowTitle.endsWith(":update_steps")
+        } ?: "任务清单"
         return RemoteMessageStep(
             index = index,
             type = type,
             status = status,
             role = RemoteStepRole.TOOL,
             text = "",
-            toolTitle = "任务清单",
+            toolTitle = displayTitle,
             todoSteps = parsed,
             durationMs = durationMs
         )
@@ -3953,15 +4327,23 @@ object AntigravityRemoteClient {
                 if (isNotEmpty()) append("\n")
                 append("$ $cmdLine")
             }
-            if (resultText.isNotBlank()) {
+            val effectiveOut = resultText.ifBlank {
+                extractStepInlineOutput(
+                    stepObj = JSONObject(),
+                    genericObj = genericObj,
+                    resultObj = resultObj,
+                    renderInfo = renderInfo
+                )
+            }
+            if (effectiveOut.isNotBlank()) {
                 if (isNotEmpty()) append("\n\n")
-                append(truncateHeadAndTail(resultText, 4_500))
+                append(truncateHeadAndTail(effectiveOut, 4_500))
             }
         }.trim()
 
-        val logPath = Regex("""(?:Task logs are available at|Log):\s*(file://[^\s"'<>]+|/[A-Za-z0-9._/\-:@%]+|[A-Za-z]:\\[^\s"'<>]+)""", RegexOption.IGNORE_CASE)
-            .find(resultText)?.groupValues?.getOrNull(1)
+        val logPath = LIVE_LOG_PATH_REGEX.find(resultText)?.groupValues?.getOrNull(1)
             ?.let { decodeFileUriToPath(it) }
+            ?: resultObj?.optString("fullOutputUri")?.trim()?.takeIf { it.isNotBlank() }?.let { decodeFileUriToPath(it) }
         val resolvedType = when {
             isSearchTool -> "CORTEX_STEP_TYPE_SEARCH_WEB"
             cmdLine.isNotBlank() -> "CORTEX_STEP_TYPE_RUN_COMMAND"
@@ -3980,7 +4362,7 @@ object AntigravityRemoteClient {
         )
     }
 
-    private fun parseStep(index: Int, obj: JSONObject): RemoteMessageStep? {
+    internal fun parseStep(index: Int, obj: JSONObject): RemoteMessageStep? {
         val type = obj.optString("type", "")
         val status = obj.optString("status", "")
         val metaObj = obj.optJSONObject("metadata")
@@ -4256,14 +4638,16 @@ object AntigravityRemoteClient {
             )
         }
 
-        val todoListObj = obj.optJSONObject("todoList") ?: obj.optJSONObject("plan")
+        val todoListObj = obj.optJSONObject("todoList")
+            ?: obj.optJSONObject("plan")
+            ?: obj.optJSONObject("updateSteps")
+            ?: obj.optJSONObject("stepsUpdate")
+            ?: obj.optJSONObject("todo")
+            ?: obj.optJSONObject("checklist")
         if (todoListObj != null || type.contains("TODO", ignoreCase = true) || type.contains("UPDATE_STEPS", ignoreCase = true)) {
             val parsedTodos = parseTodoStepsFromJsonArray(
-                todoListObj?.optJSONArray("steps")
-                    ?: todoListObj?.optJSONArray("todos")
-                    ?: todoListObj?.optJSONArray("items")
-                    ?: todoListObj?.optJSONArray("entries")
-                    ?: obj.optJSONArray("steps")
+                extractFlexibleJsonArray(todoListObj, "steps", "todos", "items", "entries", "tasks")
+                    ?: extractFlexibleJsonArray(obj, "steps", "todos", "items", "entries", "tasks")
             )
             if (parsedTodos.isNotEmpty()) {
                 return RemoteMessageStep(

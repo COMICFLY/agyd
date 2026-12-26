@@ -110,6 +110,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -382,15 +383,50 @@ fun ChatScreen(
             if (activeTimeline.isEmpty()) {
                 item(key = "empty-placeholder") {
                     if (isRemote) {
-                        RemoteEmptyStateCard(
-                            hasCredentials = state.remoteHasCredentials,
-                            isLoading = state.remoteIsLoading,
-                            error = state.remoteError,
-                            selectedInstance = selectedRemoteInstance,
-                            instanceCount = state.remoteInstances.size,
-                            onLoginClick = { onIntent(AgydIntent.SetShowRemoteLoginDialog(true)) },
-                            onRefreshClick = { onIntent(AgydIntent.RefreshRemoteInstances) },
-                            onOpenDrawer = { onIntent(AgydIntent.SetDrawerOpen(true)) }
+                        val isLoadingRemoteView = state.remoteHasCredentials && (
+                            state.remoteIsLoadingSteps ||
+                                (state.remoteSelectedCascadeId != null && state.remoteIsLoadingSessions) ||
+                                (state.remoteInstances.isEmpty() && state.remoteIsLoadingHosts) ||
+                                (state.remoteSessions.isEmpty() && state.remoteIsLoadingSessions && selectedRemoteInstance != null)
+                            )
+                        if (isLoadingRemoteView) {
+                            val loadingTitle = when {
+                                state.remoteIsLoadingSteps -> "正在加载远程对话…"
+                                state.remoteIsLoadingSessions -> "正在加载远程会话…"
+                                else -> "正在发现远程主机…"
+                            }
+                            val loadingSubtitle = when {
+                                state.remoteIsLoadingSteps -> selectedRemoteSession?.title?.takeIf { it.isNotBlank() }
+                                    ?: selectedRemoteInstance?.name?.let { "正在从 $it 同步消息记录" }
+                                    ?: "正在同步消息记录"
+                                state.remoteIsLoadingSessions -> selectedRemoteInstance?.name?.let { "正在同步 $it 上的会话列表" }
+                                    ?: "正在同步远程会话列表"
+                                else -> "正在连接并获取在线主机列表"
+                            }
+                            AgydLoadingStateCard(
+                                title = loadingTitle,
+                                subtitle = loadingSubtitle
+                            )
+                        } else {
+                            RemoteEmptyStateCard(
+                                hasCredentials = state.remoteHasCredentials,
+                                isLoading = state.remoteIsLoading,
+                                error = state.remoteError,
+                                selectedInstance = selectedRemoteInstance,
+                                instanceCount = state.remoteInstances.size,
+                                onLoginClick = { onIntent(AgydIntent.SetShowRemoteLoginDialog(true)) },
+                                onRefreshClick = { onIntent(AgydIntent.RefreshRemoteInstances) },
+                                onOpenDrawer = { onIntent(AgydIntent.SetDrawerOpen(true)) }
+                            )
+                        }
+                    } else if (state.loadingLocalSessionId != null && state.loadingLocalSessionId == state.currentSessionId) {
+                        val loadingTitle = state.currentSessionId?.let { sid ->
+                            state.preferences.customSessionTitles[sid]?.takeIf { it.isNotBlank() }
+                                ?: state.sessions.firstOrNull { it.sessionId == sid }?.title?.takeIf { it.isNotBlank() }
+                        }
+                        AgydLoadingStateCard(
+                            title = "正在加载会话记录…",
+                            subtitle = loadingTitle ?: "正在读取历史对话内容"
                         )
                     } else {
                         EmptySessionWelcomeView(
@@ -439,7 +475,8 @@ fun ChatScreen(
                                         title = item.title.ifBlank { item.toolName },
                                         logPath = logPath,
                                         fallbackOutput = item.outputText,
-                                        isRemote = isRemote
+                                        isRemote = isRemote,
+                                        stepIndex = item.backgroundStepIndex
                                     )
                                 )
                             },
@@ -485,7 +522,8 @@ fun ChatScreen(
                                     title = card.title.ifBlank { card.toolName },
                                     logPath = logPath,
                                     fallbackOutput = card.outputText,
-                                    isRemote = isRemote
+                                    isRemote = isRemote,
+                                    stepIndex = card.backgroundStepIndex
                                 )
                             )
                         },
@@ -577,7 +615,10 @@ fun ChatScreen(
                     }
                     val activeBgLogPath = latestBgTask?.logPath
                         ?: latestRunningTool?.let { extractTaskLogPath(it) }
-                    val canInspectBgOutput = latestBgTask != null || activeBgLogPath != null
+                    val activeBgStepIndex = latestBgTask?.stepIndex ?: latestRunningTool?.backgroundStepIndex
+                    val canInspectBgOutput = latestBgTask != null ||
+                        activeBgLogPath != null ||
+                        (isRemote && activeBgStepIndex != null)
                     val inspectBgFallback = buildString {
                         latestBgTask?.command?.takeIf { it.isNotBlank() }?.let { append("$ $it\n\n") }
                         val body = latestBgTask?.outputPreview?.takeIf { it.isNotBlank() }
@@ -591,6 +632,13 @@ fun ChatScreen(
                         backgroundTaskLabel = if (!isCurrentSessionTurnActive || latestRunningTool == null) bgTaskLabel else null,
                         isRemoteWaiting = isRemoteWaiting,
                         startedAtMs = activeStartedAtMs,
+                        isRemoteMode = isRemote,
+                        isRemoteSyncing = isRemote && state.remoteIsSyncing,
+                        remoteLastSyncedAtMs = if (isRemote) state.remoteLastSyncedAtMs else null,
+                        remoteSyncRetrying = isRemote && state.remoteConsecutiveSyncFailures >= 2,
+                        onManualRefreshRemote = if (isRemote) {
+                            { onIntent(AgydIntent.RefreshRemoteNow) }
+                        } else null,
                         onInspectBackgroundOutput = if (canInspectBgOutput) {
                             {
                                 onIntent(
@@ -598,7 +646,8 @@ fun ChatScreen(
                                         title = latestBgTask?.label ?: effectiveToolTitle ?: "后台任务输出",
                                         logPath = activeBgLogPath,
                                         fallbackOutput = inspectBgFallback,
-                                        isRemote = isRemote
+                                        isRemote = isRemote,
+                                        stepIndex = activeBgStepIndex
                                     )
                                 )
                             }
@@ -661,13 +710,25 @@ fun ChatScreen(
                 custom ?: fromSummary ?: fromFirstUser ?: "新会话"
             }
         }
+        val topLoadingLabel = when {
+            isRemote && state.remoteIsLoadingSteps -> "加载对话中…"
+            isRemote && state.remoteIsLoadingSessions -> "加载会话中…"
+            isRemote && state.remoteIsLoadingHosts -> "发现主机中…"
+            isRemote && state.remoteConsecutiveSyncFailures >= 2 -> "同步重试中…"
+            !isRemote && state.loadingLocalSessionId != null && state.loadingLocalSessionId == state.currentSessionId -> "加载会话中…"
+            !isRemote && state.isLoadingLocalSessions && state.sessions.isEmpty() && state.connectionState == DaemonConnectionState.CONNECTED -> "加载会话列表…"
+            else -> null
+        }
         TopSessionGlassPill(
             title = currentSessionTitle,
             connectionState = effectiveConnectionState,
             isTurnActive = isCurrentSessionTurnActive,
             modelPhase = if (isRemote && isCurrentSessionTurnActive) ModelActivityPhase.RESPONDING else state.modelPhase,
             activeToolTitle = if (isRemote) selectedRemoteInstance?.name else (state.activeToolTitle ?: state.activeTurn.activeTool),
-            pendingApprovalCount = if (isRemote) 0 else state.pendingApprovals.size,
+            pendingApprovalCount = if (isRemote) state.remotePendingApprovals.size else state.pendingApprovals.size,
+            loadingLabel = topLoadingLabel,
+            isSyncing = isRemote && state.remoteIsSyncing,
+            isSyncRetrying = isRemote && state.remoteConsecutiveSyncFailures >= 2,
             onClick = { onIntent(AgydIntent.SetDrawerOpen(true)) },
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -1464,7 +1525,9 @@ fun ChatScreen(
     val previewImageBytes = state.previewArtifactImageBytes
     val previewDiffLines = state.previewArtifactDiffLines
     if (previewTitle != null && (previewContent != null || previewImageBytes != null || previewDiffLines.isNotEmpty())) {
-        val canRefreshPreview = !state.previewArtifactPath.isNullOrBlank()
+        val canRefreshPreview = !state.previewArtifactPath.isNullOrBlank() ||
+            state.previewBackgroundStepIndex != null ||
+            state.previewIsLiveActive
         EnhancedArtifactPreviewDialog(
             path = state.previewArtifactPath.orEmpty(),
             title = previewTitle,
@@ -1473,6 +1536,9 @@ fun ChatScreen(
             diffLines = previewDiffLines,
             addedLines = state.previewArtifactAddedLines,
             removedLines = state.previewArtifactRemovedLines,
+            isLiveActive = state.previewIsLiveActive,
+            isLiveRefreshing = state.previewIsLiveRefreshing,
+            lastUpdatedAtMs = state.previewLastUpdatedAtMs,
             onRefresh = if (canRefreshPreview) {
                 { onIntent(AgydIntent.RefreshArtifactPreview) }
             } else null,
@@ -1516,13 +1582,19 @@ private fun TopSessionGlassPill(
     modelPhase: ModelActivityPhase,
     activeToolTitle: String?,
     pendingApprovalCount: Int,
+    loadingLabel: String? = null,
+    isSyncing: Boolean = false,
+    isSyncRetrying: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isBusy = isTurnActive || modelPhase != ModelActivityPhase.IDLE
+    val isLoadingStage = !loadingLabel.isNullOrBlank() && !isBusy && pendingApprovalCount == 0
     val shouldPulse = pendingApprovalCount > 0 ||
         connectionState == DaemonConnectionState.CONNECTING ||
-        isBusy
+        isBusy ||
+        isLoadingStage ||
+        isSyncing
     val pulseTransition = rememberInfiniteTransition(label = "top_session_status_pulse")
     val pulseAlpha by pulseTransition.animateFloat(
         initialValue = 0.35f,
@@ -1538,8 +1610,10 @@ private fun TopSessionGlassPill(
         pendingApprovalCount > 0 -> AgydColors.RiskCritical
         connectionState == DaemonConnectionState.DISCONNECTED -> AgydColors.StatusDisconnected
         connectionState == DaemonConnectionState.CONNECTING -> AgydColors.StatusConnecting
+        isSyncRetrying -> AgydColors.StatusConnecting
         modelPhase == ModelActivityPhase.COMPACTING -> AgydColors.StatusConnecting
         isBusy -> MiuixTheme.colorScheme.primary
+        isLoadingStage -> MiuixTheme.colorScheme.primary
         else -> AgydColors.StatusConnected
     }
 
@@ -1547,19 +1621,24 @@ private fun TopSessionGlassPill(
         pendingApprovalCount > 0 -> "待确认 ($pendingApprovalCount)"
         connectionState == DaemonConnectionState.DISCONNECTED -> "未连接"
         connectionState == DaemonConnectionState.CONNECTING -> "连接中…"
+        isSyncRetrying -> "同步重试中…"
         modelPhase == ModelActivityPhase.THINKING -> "正在思考…"
         modelPhase == ModelActivityPhase.TOOL_CALLING -> {
             val tool = activeToolTitle?.trim()?.takeIf { it.isNotEmpty() }
             if (tool != null) "执行 · $tool" else "调用工具中…"
         }
         modelPhase == ModelActivityPhase.COMPACTING -> "压缩上下文…"
-        isBusy -> "正在回复…"
+        isBusy -> if (isSyncing) "实时同步中…" else "正在回复…"
+        isLoadingStage -> loadingLabel
+        isSyncing -> "同步中…"
         else -> "已连接 · 就绪"
     }
 
     val accentTint = when {
         pendingApprovalCount > 0 -> AgydColors.RiskCritical.copy(alpha = 0.14f)
+        isSyncRetrying -> AgydColors.StatusConnecting.copy(alpha = 0.12f)
         isBusy -> MiuixTheme.colorScheme.primary.copy(alpha = 0.10f)
+        isLoadingStage -> MiuixTheme.colorScheme.primary.copy(alpha = 0.08f)
         else -> Color.Unspecified
     }
 
@@ -1591,20 +1670,28 @@ private fun TopSessionGlassPill(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.5.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (shouldPulse) statusColor.copy(alpha = pulseAlpha)
-                            else statusColor
-                        )
-                )
+                if (isLoadingStage || isSyncing || isSyncRetrying || connectionState == DaemonConnectionState.CONNECTING) {
+                    AgydCompactSpinner(
+                        size = 10.dp,
+                        strokeWidth = 1.5.dp,
+                        color = statusColor
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(6.5.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (shouldPulse) statusColor.copy(alpha = pulseAlpha)
+                                else statusColor
+                            )
+                    )
+                }
                 Text(
                     text = statusLabel,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
-                    color = if (isBusy || pendingApprovalCount > 0) statusColor else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = if (isBusy || isLoadingStage || isSyncRetrying || pendingApprovalCount > 0) statusColor else MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1922,6 +2009,11 @@ private fun InlineTurnStatusFooter(
     backgroundTaskLabel: String? = null,
     isRemoteWaiting: Boolean = false,
     startedAtMs: Long? = null,
+    isRemoteMode: Boolean = false,
+    isRemoteSyncing: Boolean = false,
+    remoteLastSyncedAtMs: Long? = null,
+    remoteSyncRetrying: Boolean = false,
+    onManualRefreshRemote: (() -> Unit)? = null,
     onInspectBackgroundOutput: (() -> Unit)? = null
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -1935,9 +2027,9 @@ private fun InlineTurnStatusFooter(
         ),
         label = "phase_dot"
     )
-    var nowMs by remember(startedAtMs) { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(startedAtMs) {
-        if (startedAtMs == null) return@LaunchedEffect
+    var nowMs by remember(startedAtMs, remoteLastSyncedAtMs) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(startedAtMs, isRemoteMode, remoteLastSyncedAtMs) {
+        if (startedAtMs == null && !isRemoteMode) return@LaunchedEffect
         while (true) {
             nowMs = System.currentTimeMillis()
             kotlinx.coroutines.delay(500L)
@@ -1947,6 +2039,7 @@ private fun InlineTurnStatusFooter(
         val diff = (nowMs - s).coerceAtLeast(0L)
         if (diff >= 500L) formatDurationMs(diff) else null
     }
+    val syncAgeSec = remoteLastSyncedAtMs?.let { ts -> ((nowMs - ts).coerceAtLeast(0L) / 1000L) }
     val (label, dotColor) = when {
         !waitingApprovalTitle.isNullOrBlank() ->
             "等待人工审批 · ${waitingApprovalTitle.take(26)}" to MiuixTheme.colorScheme.primary
@@ -1977,11 +2070,12 @@ private fun InlineTurnStatusFooter(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 2.dp, bottom = 4.dp),
-        horizontalArrangement = Arrangement.Start,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
             modifier = Modifier
+                .weight(1f, fill = false)
                 .clip(RoundedCornerShape(14.dp))
                 .background(
                     if (isDark) dotColor.copy(alpha = 0.12f)
@@ -2003,12 +2097,20 @@ private fun InlineTurnStatusFooter(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.5.dp)
-                    .clip(CircleShape)
-                    .background(dotColor.copy(alpha = alpha))
-            )
+            if (isRemoteMode && isRemoteSyncing) {
+                AgydCompactSpinner(
+                    size = 10.dp,
+                    strokeWidth = 1.6.dp,
+                    color = dotColor
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(7.5.dp)
+                        .clip(CircleShape)
+                        .background(dotColor.copy(alpha = alpha))
+                )
+            }
             Text(
                 text = if (elapsedLabel != null) "$label · $elapsedLabel" else label,
                 fontSize = 12.sp,
@@ -2023,7 +2125,57 @@ private fun InlineTurnStatusFooter(
                     text = "查看输出 ›",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MiuixTheme.colorScheme.primary
+                    color = MiuixTheme.colorScheme.primary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        if (isRemoteMode && onManualRefreshRemote != null) {
+            val syncText = when {
+                remoteSyncRetrying -> "重试同步"
+                isRemoteSyncing -> "同步中"
+                syncAgeSec != null && syncAgeSec <= 2L -> "已同步"
+                syncAgeSec != null -> "${syncAgeSec}s前"
+                else -> "刷新"
+            }
+            val syncTint = when {
+                remoteSyncRetrying -> AgydColors.StatusConnecting
+                isRemoteSyncing -> MiuixTheme.colorScheme.primary
+                else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (remoteSyncRetrying) AgydColors.StatusConnecting.copy(alpha = 0.14f)
+                        else MiuixTheme.colorScheme.surface.copy(alpha = if (isDark) 0.56f else 0.72f)
+                    )
+                    .border(
+                        0.75.dp,
+                        if (remoteSyncRetrying) AgydColors.StatusConnecting.copy(alpha = 0.42f)
+                        else MiuixTheme.colorScheme.outline.copy(alpha = 0.30f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .clickable(onClick = onManualRefreshRemote)
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (isRemoteSyncing) {
+                    AgydCompactSpinner(
+                        size = 9.5.dp,
+                        strokeWidth = 1.5.dp,
+                        color = syncTint
+                    )
+                }
+                Text(
+                    text = syncText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = syncTint,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -2153,6 +2305,13 @@ internal fun buildDisplayTimelineEntries(
     var hasReplyInCurrentTurn = false
     val currentTurnFileChanges = LinkedHashMap<String, TurnChangedFileSummary>()
     var pendingQuestionCard: Pair<ChatTimelineItem.ToolCard, List<InteractiveQuestionItem>>? = null
+    var pendingTurnTodoCard: ChatTimelineItem.TodoChecklistCard? = null
+
+    fun flushPendingTodoCard() {
+        val todo = pendingTurnTodoCard ?: return
+        pendingTurnTodoCard = null
+        result.add(DisplayTimelineEntry.Single(todo))
+    }
 
     fun flushPendingQuestionForm(isAnswered: Boolean) {
         val pair = pendingQuestionCard ?: return
@@ -2248,6 +2407,7 @@ internal fun buildDisplayTimelineEntries(
         when {
             current is ChatTimelineItem.UserParagraph -> {
                 flushProcessBuffer()
+                flushPendingTodoCard()
                 flushPendingQuestionForm(isAnswered = true)
                 appendTurnFooterIfReady(isLastTurn = false)
                 currentTurnFileChanges.clear()
@@ -2258,6 +2418,7 @@ internal fun buildDisplayTimelineEntries(
 
             current is ChatTimelineItem.AssistantParagraph -> {
                 flushProcessBuffer()
+                flushPendingTodoCard()
                 val parts = mutableListOf<String>()
                 var isStreaming = current.isStreaming
                 val firstId = current.id
@@ -2331,13 +2492,18 @@ internal fun buildDisplayTimelineEntries(
                 processBuffer.add(current)
             }
 
+            current is ChatTimelineItem.TodoChecklistCard -> {
+                // Defer emitting the turn's checklist until the surrounding ProcessGroup flushes
+                // (before final reply / turn end) so update_steps never fragments tool groups in half.
+                hasReplyInCurrentTurn = true
+                pendingTurnTodoCard = current
+            }
+
             else -> {
                 flushProcessBuffer()
                 if (current is ChatTimelineItem.ToolCard) {
                     hasReplyInCurrentTurn = true
                     recordTurnFileChange(current)
-                } else if (current is ChatTimelineItem.TodoChecklistCard) {
-                    hasReplyInCurrentTurn = true
                 }
                 result.add(DisplayTimelineEntry.Single(current))
             }
@@ -2345,6 +2511,7 @@ internal fun buildDisplayTimelineEntries(
         idx++
     }
     flushProcessBuffer(isTrailingTail = true)
+    flushPendingTodoCard()
     flushPendingQuestionForm(isAnswered = false)
     appendTurnFooterIfReady(isLastTurn = true)
     return result
@@ -2441,6 +2608,7 @@ private fun TodoChecklistCardRow(
     val total = parsedSteps.size
     val doneCount = parsedSteps.count { it.second == TaskItemStatus.DONE }
     val inProgressCount = parsedSteps.count { it.second == TaskItemStatus.IN_PROGRESS }
+    val failedCount = parsedSteps.count { it.second == TaskItemStatus.FAILED }
     val progressFrac = if (total > 0) (doneCount.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
     var userCollapsed by remember(card.id) { mutableStateOf<Boolean?>(null) }
     val expanded = userCollapsed ?: (isActiveTurn || total <= 6 || doneCount < total)
@@ -2459,38 +2627,69 @@ private fun TodoChecklistCardRow(
                 .fillMaxWidth()
                 .clickable { userCollapsed = !expanded },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
+                val headerTitle = remember(card.title, card.steps) {
+                    val raw = card.title.trim()
+                    if (raw.isBlank() || card.steps.any { it.title.trim().equals(raw, ignoreCase = true) }) {
+                        "任务清单"
+                    } else {
+                        raw
+                    }
+                }
                 Text(
-                    text = card.title.ifBlank { "任务清单" },
+                    text = headerTitle,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = onSurface
+                    color = onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
-                if (isActiveTurn && inProgressCount > 0) {
-                    Text(
-                        text = "$inProgressCount 进行中",
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = primary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(primary.copy(alpha = 0.12f))
-                            .padding(horizontal = 6.dp, vertical = 1.dp)
-                    )
-                } else if (total > 0 && doneCount == total) {
+                if (total > 0 && doneCount == total) {
                     Text(
                         text = "全部完成",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium,
                         color = doneGreen,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(doneGreen.copy(alpha = 0.13f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                } else if (failedCount > 0) {
+                    val failRed = Color(0xFFEF4444)
+                    Text(
+                        text = "$failedCount 失败",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = failRed,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(failRed.copy(alpha = 0.13f))
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                } else if (inProgressCount > 0) {
+                    val badgeColor = if (isActiveTurn) primary else primary.copy(alpha = 0.82f)
+                    Text(
+                        text = "$inProgressCount 进行中",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = badgeColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(primary.copy(alpha = if (isActiveTurn) 0.14f else 0.10f))
                             .padding(horizontal = 6.dp, vertical = 1.dp)
                     )
                 }
@@ -2503,7 +2702,9 @@ private fun TodoChecklistCardRow(
                     text = "$doneCount / $total",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (doneCount == total && total > 0) doneGreen else muted
+                    color = if (doneCount == total && total > 0) doneGreen else muted,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 GroupChevronGlyph(expanded = expanded, color = muted)
             }
@@ -2533,12 +2734,7 @@ private fun TodoChecklistCardRow(
             exit = shrinkVertically(animationSpec = tween(150)) + fadeOut(animationSpec = tween(120))
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                parsedSteps.forEach { (stepTitle, rawStatus) ->
-                    val status = if (!isActiveTurn && rawStatus == TaskItemStatus.IN_PROGRESS) {
-                        TaskItemStatus.PENDING
-                    } else {
-                        rawStatus
-                    }
+                parsedSteps.forEach { (stepTitle, status) ->
                     val isDoneOrCancelled = status == TaskItemStatus.DONE || status == TaskItemStatus.CANCELLED
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2557,6 +2753,7 @@ private fun TodoChecklistCardRow(
                             fontSize = 13.5.sp,
                             lineHeight = 19.5.sp,
                             fontWeight = if (status == TaskItemStatus.IN_PROGRESS) FontWeight.Medium else FontWeight.Normal,
+                            textDecoration = if (status == TaskItemStatus.CANCELLED) TextDecoration.LineThrough else null,
                             color = if (isDoneOrCancelled) muted else onSurface,
                             modifier = Modifier.weight(1f)
                         )
@@ -3055,7 +3252,7 @@ private fun CollapsibleProcessGroupCard(
     onToggleThinking: (String) -> Unit,
     onToggleTool: (String) -> Unit,
     onOpenImage: (ChatTimelineItem.ToolCard) -> Unit,
-    onOpenTaskLog: (ChatTimelineItem.ToolCard, String) -> Unit = { _, _ -> },
+    onOpenTaskLog: (ChatTimelineItem.ToolCard, String?) -> Unit = { _, _ -> },
     onInspectSubagent: (ChatTimelineItem.ToolCard) -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -3375,7 +3572,7 @@ private fun CompactProcessToolRow(
     isGroupActive: Boolean = false,
     onToggle: () -> Unit,
     onOpenImage: () -> Unit,
-    onOpenTaskLog: (String) -> Unit = {},
+    onOpenTaskLog: (String?) -> Unit = {},
     onInspectSubagent: () -> Unit
 ) {
     val isDark = LocalAgydDarkTheme.current
@@ -3435,6 +3632,7 @@ private fun CompactProcessToolRow(
     val taskLogPath = remember(card.id, card.backgroundLogPath, card.outputText) {
         extractTaskLogPath(card)
     }
+    val canOpenLiveOutput = taskLogPath != null || (isRunning && card.backgroundStepIndex != null)
     val hasDetails = displayInputText.isNotBlank() || card.outputText.isNotBlank() || card.locations.isNotEmpty()
 
     Column(
@@ -3445,10 +3643,10 @@ private fun CompactProcessToolRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = hasDetails || isSubagent || taskLogPath != null) {
+                .clickable(enabled = hasDetails || isSubagent || canOpenLiveOutput) {
                     when {
                         isSubagent && !hasDetails -> onInspectSubagent()
-                        !hasDetails && taskLogPath != null -> onOpenTaskLog(taskLogPath)
+                        !hasDetails && canOpenLiveOutput -> onOpenTaskLog(taskLogPath)
                         else -> onToggle()
                     }
                 }
@@ -3478,9 +3676,13 @@ private fun CompactProcessToolRow(
                         .clickable(onClick = onInspectSubagent)
                         .padding(horizontal = 6.dp, vertical = 1.dp)
                 )
-            } else if (taskLogPath != null) {
+            } else if (canOpenLiveOutput) {
                 Text(
-                    text = if (isRunning) "实时日志 ›" else "日志 ›",
+                    text = when {
+                        taskLogPath != null && isRunning -> "实时日志 ›"
+                        taskLogPath != null -> "日志 ›"
+                        else -> "实时输出 ›"
+                    },
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium,
                     color = primary,
@@ -3729,7 +3931,7 @@ private fun ToolExecutionCard(
     onToggle: () -> Unit,
     onOpenImage: () -> Unit,
     onOpenFilePreview: (path: String, name: String) -> Unit = { _, _ -> },
-    onOpenTaskLog: (String) -> Unit = {},
+    onOpenTaskLog: (String?) -> Unit = {},
     onInspectSubagent: () -> Unit = {}
 ) {
     val isSubagent = remember(card.id, card.kind, card.toolName, card.title, card.inputText, card.outputText) {
@@ -3845,7 +4047,7 @@ private fun ToolExecutionCard(
                             color = MiuixTheme.colorScheme.primary
                         )
                     }
-                } else if (taskLogPath != null) {
+                } else if (taskLogPath != null || (isRunning && card.backgroundStepIndex != null)) {
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -3854,7 +4056,11 @@ private fun ToolExecutionCard(
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = if (isRunning) "实时日志 ›" else "查看日志 ›",
+                            text = when {
+                                taskLogPath != null && isRunning -> "实时日志 ›"
+                                taskLogPath != null -> "查看日志 ›"
+                                else -> "实时输出 ›"
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.primary
@@ -5654,31 +5860,48 @@ private fun SessionDrawerOverlay(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     item(key = "remote-hosts-hdr") {
-                        Text(
-                            text = "远程主机 (${state.remoteInstances.size})",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "远程主机 (${state.remoteInstances.size})",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            if (state.remoteIsLoadingHosts) {
+                                AgydCompactSpinner(
+                                    size = 11.dp,
+                                    strokeWidth = 1.6.dp,
+                                    color = MiuixTheme.colorScheme.primary
+                                )
+                            }
+                        }
                     }
                     if (state.remoteInstances.isEmpty()) {
                         item(key = "remote-hosts-empty") {
-                            Text(
-                                text = when {
-                                    !state.remoteHasCredentials -> "请前往「设置 → 账号与登录」登录 Google 账号。"
-                                    state.remoteIsLoading -> "正在查询远程主机列表…"
-                                    else -> "未检测到已绑定主机，请确认电脑端 Antigravity 已开启 Remote Control。"
-                                },
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.44f))
-                                    .padding(12.dp)
-                            )
+                            if (state.remoteHasCredentials && state.remoteIsLoadingHosts) {
+                                AgydSidebarLoadingRow(text = "正在发现远程主机…")
+                            } else {
+                                Text(
+                                    text = when {
+                                        !state.remoteHasCredentials -> "请前往「设置 → 账号与登录」登录 Google 账号。"
+                                        else -> "未检测到已绑定主机，请确认电脑端 Antigravity 已开启 Remote Control。"
+                                    },
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.44f))
+                                        .padding(12.dp)
+                                )
+                            }
                         }
                     } else {
                         items(items = state.remoteInstances, key = { "ri-${it.uuid}" }) { inst ->
@@ -5733,44 +5956,78 @@ private fun SessionDrawerOverlay(
                     }
 
                     item(key = "remote-sessions-hdr") {
-                        Text(
-                            text = "远程会话 (${state.remoteSessions.size})",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                            modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp)
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "远程会话 (${state.remoteSessions.size})",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            if (state.remoteIsLoadingSessions) {
+                                AgydCompactSpinner(
+                                    size = 11.dp,
+                                    strokeWidth = 1.6.dp,
+                                    color = MiuixTheme.colorScheme.primary
+                                )
+                            }
+                        }
                     }
                     if (state.remoteSessions.isEmpty()) {
                         item(key = "remote-sessions-empty") {
-                            Text(
-                                text = if (state.remoteIsLoading) "正在加载远程会话…" else "暂无远程会话，点击上方「新建远程任务」开始。",
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.44f))
-                                    .padding(12.dp)
-                            )
+                            if (state.remoteHasCredentials && (state.remoteIsLoadingSessions || state.remoteIsLoadingHosts)) {
+                                AgydSidebarLoadingRow(
+                                    text = if (state.remoteIsLoadingHosts) "正在连接远程主机…" else "正在加载远程会话…"
+                                )
+                            } else {
+                                Text(
+                                    text = "暂无远程会话，点击上方「新建远程任务」开始。",
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.44f))
+                                        .padding(12.dp)
+                                )
+                            }
                         }
                     } else {
                         items(items = state.remoteSessions, key = { "rs-${it.cascadeId}" }) { session ->
                             val selected = session.cascadeId == state.remoteSelectedCascadeId
+                            val isLoadingThisRemote = selected && state.remoteIsLoadingSteps
+                            val waitingCount = if (selected && state.remotePendingApprovals.isNotEmpty()) {
+                                state.remotePendingApprovals.size
+                            } else {
+                                session.waitingInteractions.size
+                            }
+                            val needsApproval = waitingCount > 0 ||
+                                session.status.contains("WAITING", ignoreCase = true)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(
-                                        if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                        else MiuixTheme.colorScheme.surface.copy(alpha = 0.48f)
+                                        when {
+                                            needsApproval -> AgydColors.RiskCritical.copy(alpha = if (selected) 0.18f else 0.12f)
+                                            selected -> MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                            else -> MiuixTheme.colorScheme.surface.copy(alpha = 0.48f)
+                                        }
                                     )
                                     .border(
-                                        0.75.dp,
-                                        if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                        else MiuixTheme.colorScheme.outline.copy(alpha = 0.30f),
-                                        RoundedCornerShape(14.dp)
+                                        width = if (needsApproval || selected) 1.dp else 0.75.dp,
+                                        color = when {
+                                            needsApproval -> AgydColors.RiskCritical.copy(alpha = 0.65f)
+                                            selected -> MiuixTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                            else -> MiuixTheme.colorScheme.outline.copy(alpha = 0.30f)
+                                        },
+                                        shape = RoundedCornerShape(14.dp)
                                     )
                                     .clickable { onSelectRemoteSession(session.cascadeId) }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -5781,17 +6038,47 @@ private fun SessionDrawerOverlay(
                                     Text(
                                         text = session.title,
                                         fontSize = 13.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontWeight = if (selected || needsApproval) FontWeight.SemiBold else FontWeight.Medium,
                                         color = MiuixTheme.colorScheme.onSurface,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${session.stepCount} 步${if (session.isRunning) " · 运行中" else ""}",
+                                        text = buildString {
+                                            append("${session.stepCount} 步")
+                                            when {
+                                                needsApproval -> append(" · 待审核确认")
+                                                session.isRunning -> append(" · 运行中")
+                                            }
+                                        },
                                         fontSize = 11.sp,
-                                        color = if (session.isRunning) MiuixTheme.colorScheme.primary
-                                        else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        fontWeight = if (needsApproval) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = when {
+                                            needsApproval -> AgydColors.RiskCritical
+                                            session.isRunning -> MiuixTheme.colorScheme.primary
+                                            else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        },
                                         maxLines = 1
+                                    )
+                                }
+                                if (needsApproval) {
+                                    Text(
+                                        text = if (waitingCount > 1) "待确认 $waitingCount" else "待确认",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = AgydColors.RiskCritical,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(AgydColors.RiskCritical.copy(alpha = 0.16f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                } else if (isLoadingThisRemote) {
+                                    AgydCompactSpinner(
+                                        size = 12.dp,
+                                        strokeWidth = 1.6.dp,
+                                        color = MiuixTheme.colorScheme.primary
                                     )
                                 }
                                 Text(
@@ -5892,20 +6179,32 @@ private fun SessionDrawerOverlay(
             }
 
             if (displayedSessions.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.48f))
-                        .border(0.75.dp, MiuixTheme.colorScheme.outline.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                        .padding(14.dp)
-                ) {
-                    Text(
-                        text = if (showArchivedTab) "暂无已归档会话" else stringResource(R.string.chat_drawer_empty),
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                val isBootstrappingLocal = !showArchivedTab &&
+                    (state.isLoadingLocalSessions || state.connectionState == DaemonConnectionState.CONNECTING)
+                if (isBootstrappingLocal) {
+                    AgydSidebarLoadingRow(
+                        text = if (state.connectionState == DaemonConnectionState.CONNECTED) {
+                            "正在加载本地会话…"
+                        } else {
+                            "正在连接并加载本地会话…"
+                        }
                     )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.48f))
+                            .border(0.75.dp, MiuixTheme.colorScheme.outline.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = if (showArchivedTab) "暂无已归档会话" else stringResource(R.string.chat_drawer_empty),
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.weight(1f))
             } else {
@@ -5990,19 +6289,29 @@ private fun SessionDrawerOverlay(
                                 ) {
                                     group.sessions.forEach { s ->
                                         val selected = s.sessionId == state.currentSessionId
+                                        val localWaitingCount = state.pendingApprovals.count { ap ->
+                                            ap.sessionId == s.sessionId || (ap.sessionId.isNullOrBlank() && selected)
+                                        }
+                                        val needsApproval = localWaitingCount > 0
                                         val itemShape = RoundedCornerShape(14.dp)
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clip(itemShape)
                                                 .background(
-                                                    if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
-                                                    else MiuixTheme.colorScheme.surface.copy(alpha = 0.48f)
+                                                    when {
+                                                        needsApproval -> AgydColors.RiskCritical.copy(alpha = if (selected) 0.18f else 0.12f)
+                                                        selected -> MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                        else -> MiuixTheme.colorScheme.surface.copy(alpha = 0.48f)
+                                                    }
                                                 )
                                                 .border(
-                                                    width = if (selected) 1.dp else 0.75.dp,
-                                                    color = if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.55f)
-                                                    else MiuixTheme.colorScheme.outline.copy(alpha = 0.38f),
+                                                    width = if (needsApproval || selected) 1.dp else 0.75.dp,
+                                                    color = when {
+                                                        needsApproval -> AgydColors.RiskCritical.copy(alpha = 0.65f)
+                                                        selected -> MiuixTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                                        else -> MiuixTheme.colorScheme.outline.copy(alpha = 0.38f)
+                                                    },
                                                     shape = itemShape
                                                 )
                                                 .clickable { onSelectSession(s.sessionId) }
@@ -6010,25 +6319,52 @@ private fun SessionDrawerOverlay(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (selected) MiuixTheme.colorScheme.primary
-                                                        else MiuixTheme.colorScheme.outline
-                                                    )
-                                            )
+                                            if (s.sessionId == state.loadingLocalSessionId) {
+                                                AgydCompactSpinner(
+                                                    size = 11.dp,
+                                                    strokeWidth = 1.6.dp,
+                                                    color = MiuixTheme.colorScheme.primary
+                                                )
+                                            } else {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            when {
+                                                                needsApproval -> AgydColors.RiskCritical
+                                                                selected -> MiuixTheme.colorScheme.primary
+                                                                else -> MiuixTheme.colorScheme.outline
+                                                            }
+                                                        )
+                                                )
+                                            }
                                             Text(
                                                 text = s.title,
                                                 fontSize = 13.5.sp,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (selected) MiuixTheme.colorScheme.primary
-                                                else MiuixTheme.colorScheme.onSurface,
+                                                fontWeight = if (selected || needsApproval) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = when {
+                                                    selected -> MiuixTheme.colorScheme.primary
+                                                    else -> MiuixTheme.colorScheme.onSurface
+                                                },
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f)
                                             )
+                                            if (needsApproval) {
+                                                Text(
+                                                    text = if (localWaitingCount > 1) "待确认 $localWaitingCount" else "待确认",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = AgydColors.RiskCritical,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(7.dp))
+                                                        .background(AgydColors.RiskCritical.copy(alpha = 0.16f))
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
                                             var dotBounds by remember(s.sessionId) { mutableStateOf<Rect?>(null) }
                                             val isMenuTarget = menuSessionId == s.sessionId
                                             Box(
@@ -9540,6 +9876,144 @@ private fun EmptySessionWelcomeView(
 }
 
 @Composable
+internal fun AgydCompactSpinner(
+    modifier: Modifier = Modifier,
+    size: androidx.compose.ui.unit.Dp = 14.dp,
+    strokeWidth: androidx.compose.ui.unit.Dp = 1.8.dp,
+    color: Color = MiuixTheme.colorScheme.primary
+) {
+    val transition = rememberInfiniteTransition(label = "agyd_compact_spinner")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 860, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "agyd_spinner_angle"
+    )
+    Canvas(modifier = modifier.size(size)) {
+        val strokePx = strokeWidth.toPx()
+        val inset = strokePx / 2f
+        val arcSize = Size(
+            (this.size.width - strokePx).coerceAtLeast(1f),
+            (this.size.height - strokePx).coerceAtLeast(1f)
+        )
+        drawArc(
+            color = color.copy(alpha = 0.20f),
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
+        drawArc(
+            color = color,
+            startAngle = angle - 90f,
+            sweepAngle = 220f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = arcSize,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
+    }
+}
+
+@Composable
+private fun AgydSidebarLoadingRow(
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.48f))
+            .border(
+                0.75.dp,
+                MiuixTheme.colorScheme.outline.copy(alpha = 0.35f),
+                RoundedCornerShape(14.dp)
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        AgydCompactSpinner(
+            size = 14.dp,
+            strokeWidth = 1.9.dp,
+            color = MiuixTheme.colorScheme.primary
+        )
+        Text(
+            text = text,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+        )
+    }
+}
+
+@Composable
+private fun AgydLoadingStateCard(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        AgydSurfaceCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 22.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AgydCompactSpinner(
+                        size = 20.dp,
+                        strokeWidth = 2.3.dp,
+                        color = MiuixTheme.colorScheme.primary
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun RemoteEmptyStateCard(
     hasCredentials: Boolean,
     isLoading: Boolean,
@@ -9570,7 +10044,15 @@ private fun RemoteEmptyStateCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    RemoteGlobeGlyph(color = MiuixTheme.colorScheme.primary)
+                    if (isLoading) {
+                        AgydCompactSpinner(
+                            size = 18.dp,
+                            strokeWidth = 2.1.dp,
+                            color = MiuixTheme.colorScheme.primary
+                        )
+                    } else {
+                        RemoteGlobeGlyph(color = MiuixTheme.colorScheme.primary)
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = when {

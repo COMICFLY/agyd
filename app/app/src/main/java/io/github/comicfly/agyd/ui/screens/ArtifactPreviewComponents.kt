@@ -602,6 +602,9 @@ internal fun EnhancedArtifactPreviewDialog(
     diffLines: List<FileDiffLine> = emptyList(),
     addedLines: Int = 0,
     removedLines: Int = 0,
+    isLiveActive: Boolean = false,
+    isLiveRefreshing: Boolean = false,
+    lastUpdatedAtMs: Long? = null,
     onRefresh: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
@@ -617,6 +620,16 @@ internal fun EnhancedArtifactPreviewDialog(
     var viewTab by remember(path, hasDiff) { mutableIntStateOf(0) } // 0 = Diff (when hasDiff) or Preview/Source
     var isFullScreen by remember(path) { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var nowMs by remember(lastUpdatedAtMs, isLiveActive) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isLiveActive, lastUpdatedAtMs) {
+        if (!isLiveActive && lastUpdatedAtMs == null) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+            if (!isLiveActive) break
+        }
+    }
+    val liveAgeSec = lastUpdatedAtMs?.let { ts -> ((nowMs - ts).coerceAtLeast(0L) / 1000L) }
     val addColor = if (isDark) Color(0xFF4ADE80) else Color(0xFF15803D)
     val delColor = if (isDark) Color(0xFFF87171) else Color(0xFFDC2626)
     val effectiveAdded = remember(diffLines, addedLines) {
@@ -685,7 +698,41 @@ internal fun EnhancedArtifactPreviewDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (path.isNotBlank()) {
+                        if (isLiveActive || isLiveRefreshing || lastUpdatedAtMs != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                if (isLiveRefreshing) {
+                                    AgydCompactSpinner(
+                                        size = 9.5.dp,
+                                        strokeWidth = 1.5.dp,
+                                        color = primary
+                                    )
+                                } else if (isLiveActive) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF22C55E))
+                                    )
+                                }
+                                val liveStatusText = when {
+                                    isLiveRefreshing -> "正在实时刷新输出…"
+                                    isLiveActive && (liveAgeSec == null || liveAgeSec <= 2L) -> "自动刷新中 · 刚刚更新"
+                                    isLiveActive -> "自动刷新中 · ${liveAgeSec}s前更新"
+                                    else -> "任务已结束 · 已加载最新输出"
+                                }
+                                Text(
+                                    text = liveStatusText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (isLiveRefreshing) primary else if (isLiveActive) Color(0xFF22C55E) else muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else if (path.isNotBlank()) {
                             Text(
                                 text = path,
                                 fontSize = 10.sp,
@@ -700,14 +747,14 @@ internal fun EnhancedArtifactPreviewDialog(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(9.dp))
                                 .background(onSurface.copy(alpha = 0.08f))
-                                .clickable(onClick = onRefresh)
+                                .clickable(enabled = !isLiveRefreshing, onClick = onRefresh)
                                 .padding(horizontal = 8.dp, vertical = 5.dp)
                         ) {
                             Text(
-                                text = "刷新",
+                                text = if (isLiveRefreshing) "刷新中" else "刷新",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = primary
+                                color = if (isLiveRefreshing) muted else primary
                             )
                         }
                     }

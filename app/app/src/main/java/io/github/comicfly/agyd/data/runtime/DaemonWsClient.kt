@@ -66,6 +66,8 @@ class DaemonWsClient(
     private val lastSeenSeq = AtomicLong(0L)
     @Volatile
     private var lastHello: ServerHello? = null
+    // Track ACP toolCallId -> special kind ("todo" | "focus") across two-phase tool_call -> tool_call_update frames.
+    private val specialToolCallKindsById = LinkedHashMap<String, String>()
 
     fun readRuntimeJson(): Result<RuntimeJson> = runCatching {
         require(runtimeJsonFile.exists()) { "runtime.json not found at ${runtimeJsonFile.absolutePath}" }
@@ -168,6 +170,9 @@ class DaemonWsClient(
     fun disconnect() {
         webSocket?.close(1000, "client_disconnect")
         webSocket = null
+        synchronized(specialToolCallKindsById) {
+            specialToolCallKindsById.clear()
+        }
     }
 
     fun sendApprovalResponse(
@@ -710,31 +715,124 @@ class DaemonWsClient(
         }
     }
 
+    private fun rememberSpecialToolCallKind(callId: String?, kind: String) {
+        if (callId.isNullOrBlank()) return
+        synchronized(specialToolCallKindsById) {
+            specialToolCallKindsById[callId] = kind
+            while (specialToolCallKindsById.size > 512) {
+                val oldest = specialToolCallKindsById.keys.firstOrNull() ?: break
+                specialToolCallKindsById.remove(oldest)
+            }
+        }
+    }
+
+    private fun lookupSpecialToolCallKind(callId: String?): String? {
+        if (callId.isNullOrBlank()) return null
+        return synchronized(specialToolCallKindsById) {
+            specialToolCallKindsById[callId]
+        }
+    }
+
+    private fun extractJsonArrayFlexible(elem: kotlinx.serialization.json.JsonElement?): JsonArray? {
+        if (elem == null) return null
+        if (elem is JsonArray) return elem
+        if (elem is JsonObject) {
+            for (k in listOf("steps", "todos", "items", "entries", "tasks")) {
+                val nested = extractJsonArrayFlexible(elem[k])
+                if (nested != null && nested.isNotEmpty()) return nested
+            }
+            return null
+        }
+        val str = (elem as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        if (str.startsWith("[")) {
+            return runCatching { AgydJson.parseToJsonElement(str) as? JsonArray }.getOrNull()
+        }
+        if (str.startsWith("{")) {
+            val nestedObj = runCatching { AgydJson.parseToJsonElement(str) as? JsonObject }.getOrNull()
+            if (nestedObj != null) return extractJsonArrayFlexible(nestedObj)
+        }
+        if (str.startsWith("\"") && str.endsWith("\"")) {
+            val unwrapped = runCatching {
+                (AgydJson.parseToJsonElement(str) as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()
+            }.getOrNull()
+            if (!unwrapped.isNullOrEmpty() && unwrapped.startsWith("[")) {
+                return runCatching { AgydJson.parseToJsonElement(unwrapped) as? JsonArray }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun extractTodoStepsFromJsonObject(obj: JsonObject?): List<TodoStepItem> {
+        if (obj == null) return emptyList()
+        for (key in listOf("entries", "steps", "todos", "items", "tasks", "plan", "todoList")) {
+            val arr = extractJsonArrayFlexible(obj[key]) ?: continue
+            val parsed = parseTodoStepsArray(arr)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
     private fun parsePlanTodoUpdate(
         seq: Long,
         sid: String?,
         update: JsonObject
     ): DaemonEvent.TodoListUpdated? {
-        val entriesArr = (update["entries"] as? JsonArray)
-            ?: (update["steps"] as? JsonArray)
-            ?: return null
-        val steps = parseTodoStepsArray(entriesArr)
+        val steps = extractTodoStepsFromJsonObject(update)
         if (steps.isEmpty()) return null
+        val planTitle = (update["plan"] as? JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+            ?: update["title"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?: "任务清单"
         return DaemonEvent.TodoListUpdated(
             seq = seq,
             sessionId = sid,
             callId = "plan-${sid ?: "cur"}",
-            title = "任务清单",
+            title = planTitle.ifBlank { "任务清单" },
             steps = steps
         )
     }
 
+    private fun detectSpecialToolKind(update: JsonObject, callId: String?): String? {
+        val name = update["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            .ifBlank { update["toolName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty() }
+        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val nameLow = name.lowercase()
+        val shortName = nameLow.substringAfterLast(':')
+        val titleLow = title.lowercase()
+
+        val isTodoByName = shortName in setOf("update_steps", "todo_write", "todowrite", "update_todo", "write_todos") ||
+            nameLow.contains("update_steps") ||
+            nameLow.contains("todo_write") ||
+            nameLow.contains("write_todos") ||
+            titleLow.contains("update_steps") ||
+            titleLow.contains("update steps") ||
+            titleLow.contains("todo_write") ||
+            titleLow.contains("todowrite") ||
+            titleLow.contains("update_todo") ||
+            titleLow.contains("update todo")
+        if (isTodoByName) {
+            rememberSpecialToolCallKind(callId, "todo")
+            return "todo"
+        }
+
+        val isFocusByName = shortName == "update_focus" ||
+            nameLow.contains("update_focus") ||
+            titleLow.contains("update_focus") ||
+            titleLow.contains("update focus")
+        if (isFocusByName) {
+            rememberSpecialToolCallKind(callId, "focus")
+            return "focus"
+        }
+
+        return lookupSpecialToolCallKind(callId)
+    }
+
     private fun isSuppressedSpecialToolCall(update: JsonObject): Boolean {
-        val name = update["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().lowercase()
-        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().lowercase()
-        return name in setOf("update_steps", "todo_write", "todowrite", "update_focus") ||
-            title.contains("update_steps") ||
-            title.contains("update_focus")
+        val callId = update["toolCallId"]?.jsonPrimitive?.contentOrNull
+            ?: update["callId"]?.jsonPrimitive?.contentOrNull
+            ?: update["id"]?.jsonPrimitive?.contentOrNull
+        return detectSpecialToolKind(update, callId) != null
     }
 
     private fun extractArgsJsonObject(update: JsonObject): JsonObject? {
@@ -755,24 +853,34 @@ class DaemonWsClient(
         sid: String?,
         update: JsonObject
     ): DaemonEvent? {
-        val name = update["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val title = update["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val callId = update["toolCallId"]?.jsonPrimitive?.contentOrNull
             ?: update["callId"]?.jsonPrimitive?.contentOrNull
             ?: update["id"]?.jsonPrimitive?.contentOrNull
             ?: "special-$seq"
         val argsObj = extractArgsJsonObject(update)
+        var specialKind = detectSpecialToolKind(update, callId)
 
-        val isUpdateSteps = name.equals("update_steps", ignoreCase = true) ||
-            name.equals("todo_write", ignoreCase = true) ||
-            name.equals("todowrite", ignoreCase = true) ||
-            title.contains("update_steps", ignoreCase = true)
-        if (isUpdateSteps) {
-            val stepsArr = (argsObj?.get("steps") as? JsonArray)
-                ?: (argsObj?.get("todos") as? JsonArray)
-                ?: (argsObj?.get("items") as? JsonArray)
-                ?: (update["steps"] as? JsonArray)
-            val steps = stepsArr?.let { parseTodoStepsArray(it) }.orEmpty()
+        // Structural fallback: when ACP omits tool name/title on tool_call_update, detect pure
+        // {steps/todos/entries: [{title/content, status}]} payloads without shell/file fields.
+        if (specialKind == null && argsObj != null) {
+            val hasUnrelatedToolArgs = argsObj.containsKey("CommandLine") ||
+                argsObj.containsKey("command") ||
+                argsObj.containsKey("Path") ||
+                argsObj.containsKey("path") ||
+                argsObj.containsKey("Target") ||
+                argsObj.containsKey("Content")
+            if (!hasUnrelatedToolArgs && (argsObj.containsKey("steps") || argsObj.containsKey("todos") || argsObj.containsKey("entries"))) {
+                val probed = extractTodoStepsFromJsonObject(argsObj)
+                if (probed.isNotEmpty()) {
+                    rememberSpecialToolCallKind(callId, "todo")
+                    specialKind = "todo"
+                }
+            }
+        }
+
+        if (specialKind == "todo") {
+            val steps = extractTodoStepsFromJsonObject(argsObj)
+                .ifEmpty { extractTodoStepsFromJsonObject(update) }
             if (steps.isNotEmpty()) {
                 return DaemonEvent.TodoListUpdated(
                     seq = seq,
@@ -784,9 +892,7 @@ class DaemonWsClient(
             }
         }
 
-        val isUpdateFocus = name.equals("update_focus", ignoreCase = true) ||
-            title.contains("update_focus", ignoreCase = true)
-        if (isUpdateFocus) {
+        if (specialKind == "focus") {
             val focusText = argsObj?.get("focus")?.jsonPrimitive?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() }
             if (focusText != null) {
@@ -795,6 +901,21 @@ class DaemonWsClient(
         }
 
         return null
+    }
+
+    internal fun parseAcpTodoOrFocusForTest(
+        seq: Long,
+        sid: String?,
+        updateKind: String,
+        update: JsonObject
+    ): Pair<DaemonEvent?, Boolean> {
+        if (updateKind == "plan") {
+            val parsed = parsePlanTodoUpdate(seq, sid, update)
+            return parsed to (parsed != null)
+        }
+        val special = parseSpecialToolCallEvent(seq, sid, update)
+        if (special != null) return special to true
+        return null to isSuppressedSpecialToolCall(update)
     }
 
     private fun normalizeTodoStatusString(raw: String?): String {
@@ -816,10 +937,15 @@ class DaemonWsClient(
                 ?: obj["text"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: obj["label"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: obj["description"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["subject"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["task"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?: obj["activeForm"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?: return@mapNotNull null
             if (stepTitle.isEmpty()) return@mapNotNull null
             val rawStatus = obj["status"]?.jsonPrimitive?.contentOrNull
                 ?: obj["state"]?.jsonPrimitive?.contentOrNull
+                ?: obj["stepStatus"]?.jsonPrimitive?.contentOrNull
+                ?: obj["todoStatus"]?.jsonPrimitive?.contentOrNull
             val status = if (!rawStatus.isNullOrBlank()) {
                 normalizeTodoStatusString(rawStatus)
             } else if (obj["done"]?.jsonPrimitive?.booleanOrNull == true ||

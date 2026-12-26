@@ -169,6 +169,7 @@ sealed interface ChatTimelineItem {
         val fileEditDiffLines: List<FileDiffLine> = emptyList(),
         val fileEditDiffIsCumulative: Boolean = false,
         val backgroundLogPath: String? = null,
+        val backgroundStepIndex: Int? = null,
         val durationMs: Long? = null
     ) : ChatTimelineItem
 
@@ -227,6 +228,8 @@ data class AgydUiState(
     val accountQuotaLoading: Boolean = false,
     val accountQuotaError: String? = null,
     val sessions: List<SessionSummary> = emptyList(),
+    val isLoadingLocalSessions: Boolean = true,
+    val loadingLocalSessionId: String? = null,
     val currentSessionId: String? = null,
     val sessionTimelines: Map<String, List<ChatTimelineItem>> = emptyMap(),
     val timeline: List<ChatTimelineItem> = emptyList(),
@@ -246,6 +249,10 @@ data class AgydUiState(
     val previewArtifactDiffLines: List<FileDiffLine> = emptyList(),
     val previewArtifactAddedLines: Int = 0,
     val previewArtifactRemovedLines: Int = 0,
+    val previewBackgroundStepIndex: Int? = null,
+    val previewIsLiveActive: Boolean = false,
+    val previewIsLiveRefreshing: Boolean = false,
+    val previewLastUpdatedAtMs: Long? = null,
     val inspectingSubagentId: String? = null,
     val backgroundModelProbeSessionId: String? = null,
     val inspectingSubagentTitle: String? = null,
@@ -297,6 +304,9 @@ data class AgydUiState(
     val remoteSelectedCascadeId: String? = null,
     val remoteTimeline: List<ChatTimelineItem> = emptyList(),
     val remoteIsLoading: Boolean = false,
+    val remoteIsLoadingHosts: Boolean = false,
+    val remoteIsLoadingSessions: Boolean = false,
+    val remoteIsLoadingSteps: Boolean = false,
     val remoteIsSending: Boolean = false,
     val remoteError: String? = null,
     val showRemoteLoginDialog: Boolean = false,
@@ -320,6 +330,9 @@ data class AgydUiState(
     val remoteIsLoadingOlderSteps: Boolean = false,
     val remoteOlderLoadError: String? = null,
     val remotePollingParked: Boolean = false,
+    val remoteIsSyncing: Boolean = false,
+    val remoteLastSyncedAtMs: Long? = null,
+    val remoteConsecutiveSyncFailures: Int = 0,
     val activeTurnStartedAtMs: Long? = null,
     val remoteActiveTurnStartedAtMs: Long? = null,
     val localTurnDurationsMs: Map<String, Map<Int, Long>> = emptyMap()
@@ -397,7 +410,8 @@ sealed interface AgydIntent {
         val title: String,
         val logPath: String? = null,
         val fallbackOutput: String = "",
-        val isRemote: Boolean = false
+        val isRemote: Boolean = false,
+        val stepIndex: Int? = null
     ) : AgydIntent
     data object CloseArtifactPreview : AgydIntent
     data class OpenSubagentOutput(
@@ -494,6 +508,7 @@ object AgydReducer {
             modelPhase = if (event.hello.activeTurn.isActive) ModelActivityPhase.WAITING else ModelActivityPhase.IDLE,
             activeToolTitle = if (event.hello.activeTurn.isActive) event.hello.activeTurn.activeTool else null,
             pendingApprovals = event.hello.pendingApprovals,
+            isLoadingLocalSessions = state.sessions.isEmpty(),
             bannerMessage = null
         )
 
@@ -504,6 +519,8 @@ object AgydReducer {
             activeToolTitle = null,
             activeTurnStartedAtMs = null,
             backgroundModelProbeSessionId = null,
+            isLoadingLocalSessions = false,
+            loadingLocalSessionId = null,
             bannerMessage = event.reason?.takeIf { it.isNotBlank() }?.let { "连接断开：$it" } ?: "守护连接已断开"
         )
 
@@ -952,6 +969,7 @@ object AgydReducer {
             state.copy(
                 modelPhase = nextPhase,
                 activeToolTitle = if (isCurrent) activeLabel else state.activeToolTitle,
+                loadingLocalSessionId = if (isCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
                 timeline = if (isCurrent) baseList else state.timeline,
                 sessionTimelines = nextTimelines
             )
@@ -1023,11 +1041,19 @@ object AgydReducer {
 
             if (existingIdx >= 0) {
                 val old = baseList[existingIdx] as ChatTimelineItem.TodoChecklistCard
-                baseList[existingIdx] = old.copy(
+                val updated = old.copy(
                     callId = event.callId,
                     title = event.title.ifBlank { old.title },
                     steps = event.steps
                 )
+                if (old.steps != event.steps && existingIdx < baseList.lastIndex) {
+                    // Move updated checklist to the latest frontier in this turn (preserving stable id)
+                    // so progress stays visible instead of buried above earlier tool steps.
+                    baseList.removeAt(existingIdx)
+                    baseList.add(updated)
+                } else {
+                    baseList[existingIdx] = updated
+                }
             } else {
                 baseList.add(
                     ChatTimelineItem.TodoChecklistCard(
@@ -1044,6 +1070,7 @@ object AgydReducer {
                 state.sessionTimelines
             }
             state.copy(
+                loadingLocalSessionId = if (isCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
                 timeline = if (isCurrent) baseList else state.timeline,
                 sessionTimelines = nextTimelines
             )
@@ -1090,6 +1117,7 @@ object AgydReducer {
                 val adoptedSid = targetSid ?: state.currentSessionId
                 val next = state.copy(
                     modelPhase = if (state.activeTurn.isActive) ModelActivityPhase.RESPONDING else state.modelPhase,
+                    loadingLocalSessionId = if (adoptedSid == null || adoptedSid == state.loadingLocalSessionId) null else state.loadingLocalSessionId,
                     timeline = updatedList
                 )
                 if (!adoptedSid.isNullOrBlank()) {
@@ -1133,7 +1161,10 @@ object AgydReducer {
                     val custom = customTitles[s.sessionId]?.takeIf { it.isNotBlank() }
                     if (custom != null) s.copy(title = custom) else s
                 }
-            state.copy(sessions = localOnly + filteredRemote)
+            state.copy(
+                sessions = localOnly + filteredRemote,
+                isLoadingLocalSessions = false
+            )
         }
         is DaemonEvent.UserMessageReplay -> {
             val targetSid = event.sessionId ?: state.currentSessionId
@@ -1152,8 +1183,10 @@ object AgydReducer {
             } else {
                 state.sessionTimelines
             }
+            val isTargetCurrent = targetSid == null || targetSid == state.currentSessionId
             state.copy(
-                timeline = if (targetSid == null || targetSid == state.currentSessionId) updatedTimeline else state.timeline,
+                loadingLocalSessionId = if (isTargetCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
+                timeline = if (isTargetCurrent) updatedTimeline else state.timeline,
                 sessionTimelines = nextTimelines
             )
         }
@@ -1169,6 +1202,11 @@ object AgydReducer {
             state.copy(
                 timeline = if (isCurrent) finalized else state.timeline,
                 sessionTimelines = updatedTimelines,
+                loadingLocalSessionId = if (state.loadingLocalSessionId == event.sessionId) {
+                    null
+                } else {
+                    state.loadingLocalSessionId
+                },
                 backgroundModelProbeSessionId = if (state.backgroundModelProbeSessionId == event.sessionId) {
                     null
                 } else {
@@ -1913,8 +1951,27 @@ class AgydViewModel(
     private val remoteFileSizeCache = mutableMapOf<String, Long>()
     private var previewArtifactSourceCardId: String? = null
     private var previewArtifactIsRemote: Boolean = false
+    private var previewBackgroundFallbackOutput: String = ""
+    private var previewBackgroundJob: kotlinx.coroutines.Job? = null
     private val remoteStepsByIndex = java.util.TreeMap<Int, RemoteMessageStep>()
     private val remoteFileDiffsByPath = mutableMapOf<String, RemoteTrajectoryFileDiff>()
+    private data class RemoteSessionSnapshot(
+        val stepsByIndex: Map<Int, RemoteMessageStep>,
+        val timeline: List<ChatTimelineItem>,
+        val windowStartIndex: Int,
+        val windowEndIndex: Int,
+        val contextWindow: ContextWindowUsage?,
+        val turnUsage: TurnUsage?,
+        val sessionUsage: SessionUsage?,
+        val workspaceArtifacts: List<WorkspaceArtifactItem>,
+        val backgroundTasks: List<RemoteBackgroundTask>,
+        val pendingApprovals: List<ApprovalPayload>,
+        val fileDiffsByPath: Map<String, RemoteTrajectoryFileDiff>,
+        val artifactContentCache: Map<String, String>,
+        val selectedModelOverride: String?,
+        val sessionConfig: SessionConfigState
+    )
+    private val remoteSessionCache = LinkedHashMap<String, RemoteSessionSnapshot>(16, 0.75f, true)
     private var remoteLastActivityAtMs: Long = 0L
     private val remoteInteractionMap = mutableMapOf<String, io.github.comicfly.agyd.data.remote.RemotePendingInteraction>()
     private val dismissedRemoteApprovalIds = mutableSetOf<String>()
@@ -2181,7 +2238,20 @@ class AgydViewModel(
                         }
                     }
                     if (hasCreds) {
-                        refreshRemoteInstances()
+                        val cur = _state.value
+                        if (cur.remoteInstances.isNotEmpty() && cur.remoteSessions.isNotEmpty()) {
+                            val uuid = cur.remoteSelectedInstanceUuid
+                            val cid = cur.remoteSelectedCascadeId
+                            if (!uuid.isNullOrBlank()) {
+                                refreshRemoteSessionsSilent(uuid)
+                                if (!cid.isNullOrBlank()) {
+                                    loadRemoteSteps(uuid, cid, showSpinner = false, incremental = true)
+                                    loadRemoteSessionUsage(uuid, cid, force = false)
+                                }
+                            }
+                        } else {
+                            refreshRemoteInstances()
+                        }
                     }
                     startRemotePolling()
                 } else if (!hasAnyActiveRemoteWork(_state.value)) {
@@ -2197,6 +2267,7 @@ class AgydViewModel(
                 remoteArtifactsJob?.cancel()
                 remoteModelCatalog = null
                 remoteArtifactContentCache = emptyMap()
+                remoteSessionCache.clear()
                 remoteInteractionMap.clear()
                 dismissedRemoteApprovalIds.clear()
                 clearRemoteStepWindowCache()
@@ -2224,6 +2295,9 @@ class AgydViewModel(
                         remoteIsLoadingOlderSteps = false,
                         remoteOlderLoadError = null,
                         remotePollingParked = false,
+                        remoteIsLoadingSessions = true,
+                        remoteIsLoadingSteps = false,
+                        remoteIsLoading = true,
                         remoteError = null
                     )
                 }
@@ -2231,14 +2305,38 @@ class AgydViewModel(
                 loadRemoteModelCatalog(intent.uuid)
             }
             is AgydIntent.SelectRemoteSession -> {
-                val uuid = _state.value.remoteSelectedInstanceUuid ?: return
+                val cur = _state.value
+                val uuid = cur.remoteSelectedInstanceUuid ?: return
+                remoteLastActivityAtMs = System.currentTimeMillis()
+
+                // 1. Tapping the already-open session: never wipe or show spinner, just close drawer & silently sync tail.
+                if (intent.cascadeId == cur.remoteSelectedCascadeId &&
+                    (cur.remoteTimeline.isNotEmpty() || remoteStepsByIndex.isNotEmpty())
+                ) {
+                    _state.update { it.copy(drawerOpen = false, remoteError = null) }
+                    loadRemoteSteps(uuid, intent.cascadeId, showSpinner = false, incremental = true)
+                    loadRemoteSessionUsage(uuid, intent.cascadeId, force = false)
+                    startRemotePolling()
+                    return
+                }
+
+                // 2. Persist current session snapshot before leaving so switching back is instant.
+                saveCurrentRemoteSessionSnapshot()
+
+                // 3. Restoring a previously visited session from memory cache: instant switch + silent tail sync.
+                if (restoreRemoteSessionSnapshot(intent.cascadeId, closeDrawer = true)) {
+                    loadRemoteSteps(uuid, intent.cascadeId, showSpinner = false, incremental = true)
+                    loadRemoteSessionUsage(uuid, intent.cascadeId, force = false)
+                    startRemotePolling()
+                    return
+                }
+
+                // 4. First time loading this session: show loading indicator & fetch initial window.
+                remoteStepsJob?.cancel()
                 remoteUsageJob?.cancel()
                 remoteArtifactsJob?.cancel()
                 remoteArtifactContentCache = emptyMap()
-                remoteInteractionMap.clear()
-                dismissedRemoteApprovalIds.clear()
                 clearRemoteStepWindowCache()
-                remoteLastActivityAtMs = System.currentTimeMillis()
                 _state.update {
                     it.copy(
                         remoteSelectedCascadeId = intent.cascadeId,
@@ -2256,6 +2354,8 @@ class AgydViewModel(
                         remoteIsLoadingOlderSteps = false,
                         remoteOlderLoadError = null,
                         remotePollingParked = false,
+                        remoteIsLoadingSteps = true,
+                        remoteIsLoading = true,
                         drawerOpen = false,
                         remoteError = null
                     )
@@ -2328,8 +2428,12 @@ class AgydViewModel(
                 val uuid = _state.value.remoteSelectedInstanceUuid ?: return@launch
                 AntigravityRemoteClient.deleteSession(uuid, intent.cascadeId)
                     .onSuccess {
+                        remoteSessionCache.remove(intent.cascadeId)
                         _state.update { cur ->
                             val deletingCurrent = cur.remoteSelectedCascadeId == intent.cascadeId
+                            if (deletingCurrent) {
+                                clearRemoteStepWindowCache()
+                            }
                             cur.copy(
                                 remoteSessions = cur.remoteSessions.filterNot { it.cascadeId == intent.cascadeId },
                                 remoteSelectedCascadeId = if (deletingCurrent) null else cur.remoteSelectedCascadeId,
@@ -2375,6 +2479,9 @@ class AgydViewModel(
                 remotePollJob = null
                 remoteStepsJob?.cancel()
                 clearRemoteStepWindowCache()
+                remoteSessionCache.clear()
+                remoteInteractionMap.clear()
+                dismissedRemoteApprovalIds.clear()
                 remoteUsageJob?.cancel()
                 remoteModelJob?.cancel()
                 remoteArtifactsJob?.cancel()
@@ -2394,6 +2501,10 @@ class AgydViewModel(
                             remoteIsLoadingOlderSteps = false,
                             remoteOlderLoadError = null,
                             remotePollingParked = false,
+                            remoteIsLoading = false,
+                            remoteIsLoadingHosts = false,
+                            remoteIsLoadingSessions = false,
+                            remoteIsLoadingSteps = false,
                             remoteTimeline = emptyList(),
                             remoteContextWindow = null,
                             remoteTurnUsage = null,
@@ -2441,6 +2552,7 @@ class AgydViewModel(
                         cur.activeTurn.sessionId == intent.sessionId
                     cur.copy(
                         currentSessionId = intent.sessionId,
+                        loadingLocalSessionId = if (needsLoad) intent.sessionId else null,
                         backgroundModelProbeSessionId = if (wasBackgroundProbe) null else cur.backgroundModelProbeSessionId,
                         modelPhase = if (isTargetTurnActive) {
                             cur.modelPhase.takeIf { it != ModelActivityPhase.IDLE } ?: ModelActivityPhase.WAITING
@@ -2463,13 +2575,19 @@ class AgydViewModel(
                     sessionId = intent.sessionId
                 )
                 if (needsLoad) {
-                    wsClient.requestSessionLoad(intent.sessionId, targetWorkDir)
+                    val reqId = wsClient.requestSessionLoad(intent.sessionId, targetWorkDir)
+                    if (reqId == null) {
+                        _state.update {
+                            if (it.loadingLocalSessionId == intent.sessionId) it.copy(loadingLocalSessionId = null) else it
+                        }
+                    }
                 } else {
                     wsClient.requestSessionUsage(intent.sessionId)
                 }
             }
             AgydIntent.NewSession -> {
                 if (_state.value.controlMode == ControlMode.REMOTE) {
+                    saveCurrentRemoteSessionSnapshot()
                     remoteStepsJob?.cancel()
                     clearRemoteStepWindowCache()
                     remoteUsageJob?.cancel()
@@ -2488,6 +2606,8 @@ class AgydViewModel(
                             remoteWindowEndIndex = 0,
                             remoteIsLoadingOlderSteps = false,
                             remoteOlderLoadError = null,
+                            remoteIsLoadingSteps = false,
+                            remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSessions,
                             remotePollingParked = false,
                             remoteError = null,
                             drawerOpen = false
@@ -2504,6 +2624,7 @@ class AgydViewModel(
                     }
                     cur.copy(
                         currentSessionId = null,
+                        loadingLocalSessionId = null,
                         modelPhase = ModelActivityPhase.IDLE,
                         activeToolTitle = null,
                         sessionTimelines = saved,
@@ -2660,7 +2781,15 @@ class AgydViewModel(
                 val cur = _state.value
                 val p = cur.previewArtifactPath
                 val t = cur.previewArtifactTitle
-                if (!p.isNullOrBlank() && !t.isNullOrBlank()) {
+                if (previewArtifactIsRemote && (cur.previewBackgroundStepIndex != null || cur.previewIsLiveActive)) {
+                    openRemoteBackgroundStepOutput(
+                        title = t.orEmpty(),
+                        stepIndex = cur.previewBackgroundStepIndex,
+                        logPath = p?.takeIf { it.isNotBlank() },
+                        fallbackOutput = previewBackgroundFallbackOutput,
+                        preserveExistingContent = true
+                    )
+                } else if (!p.isNullOrBlank() && !t.isNullOrBlank()) {
                     if (previewArtifactIsRemote) {
                         openRemoteArtifactPreview(
                             path = p,
@@ -2679,40 +2808,50 @@ class AgydViewModel(
             }
 
             is AgydIntent.OpenBackgroundTaskOutput -> {
-                val lp = intent.logPath?.trim()?.takeIf { it.isNotBlank() }
-                if (lp != null) {
-                    if (intent.isRemote) {
-                        openRemoteArtifactPreview(
-                            path = lp,
-                            name = intent.title.ifBlank { "任务日志" },
-                            sourceCardId = null,
-                            forceFresh = true
-                        )
-                    } else {
+                if (intent.isRemote) {
+                    openRemoteBackgroundStepOutput(
+                        title = intent.title,
+                        stepIndex = intent.stepIndex,
+                        logPath = intent.logPath,
+                        fallbackOutput = intent.fallbackOutput
+                    )
+                } else {
+                    val lp = intent.logPath?.trim()?.takeIf { it.isNotBlank() }
+                    if (lp != null) {
                         openLocalArtifactPreview(
                             path = lp,
                             name = intent.title.ifBlank { "任务日志" },
                             sourceCardId = null
                         )
-                    }
-                } else {
-                    previewArtifactIsRemote = intent.isRemote
-                    previewArtifactSourceCardId = null
-                    _state.update {
-                        it.copy(
-                            previewArtifactPath = "",
-                            previewArtifactTitle = intent.title.ifBlank { "挂起任务输出" },
-                            previewArtifactContent = intent.fallbackOutput.ifBlank { "任务正在后台运行，尚无输出内容…" },
-                            previewArtifactImageBytes = null,
-                            previewArtifactDiffLines = emptyList(),
-                            previewArtifactAddedLines = 0,
-                            previewArtifactRemovedLines = 0
-                        )
+                    } else {
+                        previewBackgroundJob?.cancel()
+                        previewBackgroundJob = null
+                        previewArtifactIsRemote = false
+                        previewArtifactSourceCardId = null
+                        previewBackgroundFallbackOutput = intent.fallbackOutput
+                        _state.update {
+                            it.copy(
+                                previewArtifactPath = "",
+                                previewArtifactTitle = intent.title.ifBlank { "挂起任务输出" },
+                                previewArtifactContent = intent.fallbackOutput.ifBlank { "任务正在后台运行，暂未产生输出内容…" },
+                                previewArtifactImageBytes = null,
+                                previewArtifactDiffLines = emptyList(),
+                                previewArtifactAddedLines = 0,
+                                previewArtifactRemovedLines = 0,
+                                previewBackgroundStepIndex = null,
+                                previewIsLiveActive = false,
+                                previewIsLiveRefreshing = false,
+                                previewLastUpdatedAtMs = null
+                            )
+                        }
                     }
                 }
             }
 
             AgydIntent.CloseArtifactPreview -> {
+                previewBackgroundJob?.cancel()
+                previewBackgroundJob = null
+                previewBackgroundFallbackOutput = ""
                 previewArtifactSourceCardId = null
                 _state.update {
                     it.copy(
@@ -2722,7 +2861,11 @@ class AgydViewModel(
                         previewArtifactImageBytes = null,
                         previewArtifactDiffLines = emptyList(),
                         previewArtifactAddedLines = 0,
-                        previewArtifactRemovedLines = 0
+                        previewArtifactRemovedLines = 0,
+                        previewBackgroundStepIndex = null,
+                        previewIsLiveActive = false,
+                        previewIsLiveRefreshing = false,
+                        previewLastUpdatedAtMs = null
                     )
                 }
             }
@@ -2960,10 +3103,12 @@ class AgydViewModel(
                 val cur = _state.value
                 val uuid = cur.remoteSelectedInstanceUuid
                 val cid = cur.remoteSelectedCascadeId
+                remoteLastActivityAtMs = System.currentTimeMillis()
                 if (!uuid.isNullOrBlank()) {
+                    _state.update { it.copy(remoteIsSyncing = true) }
                     refreshRemoteSessionsSilent(uuid)
                     if (!cid.isNullOrBlank()) {
-                        loadRemoteSteps(uuid, cid, showSpinner = false)
+                        loadRemoteSteps(uuid, cid, showSpinner = false, incremental = true)
                         loadRemoteSessionUsage(uuid, cid, force = false)
                     }
                     startRemotePolling()
@@ -3197,7 +3342,12 @@ class AgydViewModel(
 
             AgydIntent.StartAndConnectDaemon -> scope.launch {
                 if (_state.value.connectionState == DaemonConnectionState.CONNECTED) return@launch
-                _state.update { it.copy(connectionState = DaemonConnectionState.CONNECTING) }
+                _state.update {
+                    it.copy(
+                        connectionState = DaemonConnectionState.CONNECTING,
+                        isLoadingLocalSessions = it.sessions.isEmpty()
+                    )
+                }
 
                 // 1. Reuse already-running Root daemon without spawning a duplicate or interrupting active turns
                 val existing = wsClient.probeRunningDaemonStatus(timeoutMs = 1_500L)
@@ -3206,6 +3356,8 @@ class AgydViewModel(
                         _state.update {
                             it.copy(
                                 connectionState = DaemonConnectionState.DISCONNECTED,
+                                isLoadingLocalSessions = false,
+                                loadingLocalSessionId = null,
                                 bannerMessage = err.message
                             )
                         }
@@ -3220,6 +3372,8 @@ class AgydViewModel(
                     _state.update {
                         it.copy(
                             connectionState = DaemonConnectionState.DISCONNECTED,
+                            isLoadingLocalSessions = false,
+                            loadingLocalSessionId = null,
                             bannerMessage = deployRes.message
                         )
                     }
@@ -3230,6 +3384,8 @@ class AgydViewModel(
                     _state.update {
                         it.copy(
                             connectionState = DaemonConnectionState.DISCONNECTED,
+                            isLoadingLocalSessions = false,
+                            loadingLocalSessionId = null,
                             bannerMessage = err.message
                         )
                     }
@@ -3240,6 +3396,8 @@ class AgydViewModel(
                     _state.update {
                         it.copy(
                             connectionState = DaemonConnectionState.DISCONNECTED,
+                            isLoadingLocalSessions = false,
+                            loadingLocalSessionId = null,
                             bannerMessage = err.message
                         )
                     }
@@ -3876,7 +4034,10 @@ class AgydViewModel(
         scope.launch {
             val root = runtimeManager.checkRootAndMountMaster()
             _state.update { it.copy(rootCheck = root) }
-            if (!root.hasRoot) return@launch
+            if (!root.hasRoot) {
+                _state.update { it.copy(isLoadingLocalSessions = false) }
+                return@launch
+            }
 
             if (prefs.backgroundKeepAliveEnabled) {
                 _effects.tryEmit(AgydEffect.ToggleKeepAliveService(true))
@@ -3907,6 +4068,8 @@ class AgydViewModel(
                 _state.value.connectionState == DaemonConnectionState.DISCONNECTED
             ) {
                 dispatch(AgydIntent.StartAndConnectDaemon)
+            } else if (_state.value.connectionState != DaemonConnectionState.CONNECTED) {
+                _state.update { it.copy(isLoadingLocalSessions = false) }
             }
         }
     }
@@ -3953,6 +4116,242 @@ class AgydViewModel(
         }
     }
 
+    private fun saveCurrentRemoteSessionSnapshot() {
+        val cur = _state.value
+        val cid = cur.remoteSelectedCascadeId?.takeIf { it.isNotBlank() } ?: return
+        if (remoteStepsByIndex.isEmpty() && cur.remoteTimeline.isEmpty()) return
+        remoteSessionCache[cid] = RemoteSessionSnapshot(
+            stepsByIndex = java.util.TreeMap(remoteStepsByIndex),
+            timeline = cur.remoteTimeline,
+            windowStartIndex = cur.remoteWindowStartIndex,
+            windowEndIndex = cur.remoteWindowEndIndex,
+            contextWindow = cur.remoteContextWindow,
+            turnUsage = cur.remoteTurnUsage,
+            sessionUsage = cur.remoteSessionUsage,
+            workspaceArtifacts = cur.remoteWorkspaceArtifacts,
+            backgroundTasks = cur.remoteBackgroundTasks,
+            pendingApprovals = cur.remotePendingApprovals,
+            fileDiffsByPath = LinkedHashMap(remoteFileDiffsByPath),
+            artifactContentCache = LinkedHashMap(remoteArtifactContentCache),
+            selectedModelOverride = cur.remoteSelectedModelOverride,
+            sessionConfig = cur.remoteSessionConfig
+        )
+        while (remoteSessionCache.size > 16) {
+            val oldestKey = remoteSessionCache.keys.firstOrNull() ?: break
+            remoteSessionCache.remove(oldestKey)
+        }
+    }
+
+    private fun restoreRemoteSessionSnapshot(cascadeId: String, closeDrawer: Boolean): Boolean {
+        val snap = remoteSessionCache[cascadeId] ?: return false
+        remoteStepsJob?.cancel()
+        remoteOlderStepsJob?.cancel()
+        remoteOlderStepsJob = null
+        remoteDiffsJob?.cancel()
+        remoteDiffsJob = null
+        remoteUsageJob?.cancel()
+        remoteArtifactsJob?.cancel()
+        remoteFileSizeProbeJob?.cancel()
+        remoteFileSizeProbeJob = null
+
+        remoteStepsByIndex.clear()
+        remoteStepsByIndex.putAll(snap.stepsByIndex)
+        remoteFileDiffsByPath.clear()
+        remoteFileDiffsByPath.putAll(snap.fileDiffsByPath)
+        remoteArtifactContentCache = LinkedHashMap(snap.artifactContentCache)
+
+        _state.update { cur ->
+            val sessWaiting = cur.remoteSessions
+                .firstOrNull { it.cascadeId == cascadeId }
+                ?.waitingInteractions
+                .orEmpty()
+            val mergedApprovals = if (sessWaiting.isNotEmpty()) {
+                syncRemotePendingInteractions(cascadeId, sessWaiting)
+            } else {
+                snap.pendingApprovals
+            }
+            cur.copy(
+                remoteSelectedCascadeId = cascadeId,
+                remoteTimeline = snap.timeline,
+                remoteContextWindow = snap.contextWindow,
+                remoteTurnUsage = snap.turnUsage,
+                remoteSessionUsage = snap.sessionUsage,
+                remoteWorkspaceArtifacts = snap.workspaceArtifacts,
+                remoteIsLoadingArtifacts = false,
+                remotePendingApprovals = mergedApprovals,
+                remoteBackgroundTasks = snap.backgroundTasks,
+                remoteWindowStartIndex = snap.windowStartIndex,
+                remoteWindowEndIndex = snap.windowEndIndex,
+                remoteSelectedModelOverride = snap.selectedModelOverride,
+                remoteSessionConfig = if (snap.sessionConfig.availableModels.isNotEmpty()) {
+                    snap.sessionConfig
+                } else {
+                    cur.remoteSessionConfig
+                },
+                remoteIsLoadingOlderSteps = false,
+                remoteOlderLoadError = null,
+                remoteIsLoadingSteps = false,
+                remoteIsLoading = cur.remoteIsLoadingHosts || cur.remoteIsLoadingSessions,
+                remotePollingParked = false,
+                drawerOpen = if (closeDrawer) false else cur.drawerOpen,
+                remoteError = null
+            )
+        }
+        return true
+    }
+
+    private fun openRemoteBackgroundStepOutput(
+        title: String,
+        stepIndex: Int?,
+        logPath: String?,
+        fallbackOutput: String,
+        preserveExistingContent: Boolean = false
+    ) {
+        val cur = _state.value
+        val uuid = cur.remoteSelectedInstanceUuid
+        val cid = cur.remoteSelectedCascadeId
+        val cleanLogPath = logPath?.trim()?.takeIf { it.isNotBlank() }
+            ?.let { AntigravityRemoteClient.decodeFileUriToPath(it) }
+        val displayTitle = title.ifBlank { "挂起任务输出" }
+
+        previewBackgroundJob?.cancel()
+        previewArtifactIsRemote = true
+        previewArtifactSourceCardId = null
+        previewBackgroundFallbackOutput = fallbackOutput
+
+        val canFetchRemote = !uuid.isNullOrBlank() && !cid.isNullOrBlank() &&
+            (!cleanLogPath.isNullOrBlank() || stepIndex != null)
+        _state.update {
+            val keepOldContent = preserveExistingContent &&
+                !it.previewArtifactContent.isNullOrBlank() &&
+                !it.previewArtifactContent.startsWith("正在获取")
+            it.copy(
+                previewArtifactPath = cleanLogPath ?: it.previewArtifactPath.orEmpty(),
+                previewArtifactTitle = displayTitle,
+                previewArtifactContent = when {
+                    keepOldContent -> it.previewArtifactContent
+                    canFetchRemote -> "正在获取任务实时输出…"
+                    else -> fallbackOutput.ifBlank { "任务正在后台运行，暂未产生输出内容，可点击右上角刷新。" }
+                },
+                previewArtifactImageBytes = null,
+                previewArtifactDiffLines = emptyList(),
+                previewArtifactAddedLines = 0,
+                previewArtifactRemovedLines = 0,
+                previewBackgroundStepIndex = stepIndex,
+                previewIsLiveActive = canFetchRemote,
+                previewIsLiveRefreshing = canFetchRemote
+            )
+        }
+        if (!canFetchRemote) return
+
+        val targetUuid = uuid
+        val targetCid = cid
+        val selectedSess = cur.remoteSessions.firstOrNull { it.cascadeId == targetCid }
+        val trajId = selectedSess?.trajectoryId?.ifBlank { targetCid } ?: targetCid
+        val wsUri = selectedSess?.workspaceUri
+
+        previewBackgroundJob = scope.launch(Dispatchers.IO) {
+            var resolvedPath: String = cleanLogPath.orEmpty()
+            var tick = 0
+            while (true) {
+                val snapBefore = _state.value
+                if (snapBefore.previewArtifactTitle != displayTitle ||
+                    snapBefore.previewBackgroundStepIndex != stepIndex
+                ) {
+                    return@launch
+                }
+                if (tick > 0) {
+                    withContext(Dispatchers.Main.immediate) {
+                        _state.update { s ->
+                            if (s.previewArtifactTitle == displayTitle && s.previewBackgroundStepIndex == stepIndex) {
+                                s.copy(previewIsLiveRefreshing = true)
+                            } else s
+                        }
+                    }
+                }
+
+                var fetchedText: String? = null
+                var stepIsTerminal = false
+
+                // 1. If we already know the log file path, read its freshest contents directly.
+                if (resolvedPath.isNotBlank()) {
+                    val readRes = AntigravityRemoteClient.readRemoteFileDetailed(
+                        instanceUuid = targetUuid,
+                        cascadeId = targetCid,
+                        pathOrUri = resolvedPath,
+                        workspaceUri = wsUri,
+                        isImage = false
+                    )
+                    fetchedText = readRes.getOrNull()?.text?.takeIf { it.isNotBlank() }
+                }
+
+                // 2. Also query the single step at FULL verbosity on initial load, whenever logPath is unknown,
+                //    when ReadFile returned blank, or every 3rd tick to detect newly-created log files & completion.
+                if (stepIndex != null && (tick == 0 || resolvedPath.isBlank() || fetchedText.isNullOrBlank() || tick % 3 == 0)) {
+                    val liveRes = AntigravityRemoteClient.fetchRemoteStepLiveOutput(
+                        instanceUuid = targetUuid,
+                        cascadeId = targetCid,
+                        stepIndex = stepIndex,
+                        trajectoryId = trajId,
+                        workspaceUri = wsUri
+                    )
+                    liveRes.onSuccess { live ->
+                        stepIsTerminal = live.isTerminal
+                        if (!live.logPath.isNullOrBlank()) {
+                            resolvedPath = live.logPath
+                        }
+                        if (live.text.isNotBlank() && (fetchedText.isNullOrBlank() || live.text.length >= fetchedText.length)) {
+                            fetchedText = live.text
+                        }
+                    }
+                }
+
+                val nowMs = System.currentTimeMillis()
+                val latestState = _state.value
+                val stillTrackedAsActive = latestState.remoteBackgroundTasks.any { t ->
+                    (stepIndex != null && t.stepIndex == stepIndex) ||
+                        (resolvedPath.isNotBlank() && t.logPath == resolvedPath)
+                }
+                val stillRunningInTimeline = stepIndex != null && latestState.remoteTimeline
+                    .filterIsInstance<ChatTimelineItem.ToolCard>()
+                    .any { c ->
+                        c.backgroundStepIndex == stepIndex &&
+                            c.stage.lowercase() !in setOf("completed", "done", "succeeded", "failed", "error", "denied", "cancelled")
+                    }
+                val keepPolling = !stepIsTerminal || stillTrackedAsActive || stillRunningInTimeline
+
+                withContext(Dispatchers.Main.immediate) {
+                    _state.update { s ->
+                        if (s.previewArtifactTitle != displayTitle || s.previewBackgroundStepIndex != stepIndex) {
+                            s
+                        } else {
+                            val prevValid = s.previewArtifactContent
+                                ?.takeIf { it.isNotBlank() && !it.startsWith("正在获取") }
+                            val finalContent = fetchedText?.takeIf { it.isNotBlank() }
+                                ?: prevValid
+                                ?: fallbackOutput.takeIf { it.isNotBlank() }
+                                ?: "任务正在后台运行，暂未产生输出内容，正在持续刷新…"
+                            s.copy(
+                                previewArtifactPath = resolvedPath,
+                                previewArtifactContent = finalContent,
+                                previewArtifactImageBytes = null,
+                                previewIsLiveRefreshing = false,
+                                previewIsLiveActive = keepPolling,
+                                previewLastUpdatedAtMs = nowMs
+                            )
+                        }
+                    }
+                }
+
+                if (!keepPolling) {
+                    return@launch
+                }
+                tick++
+                kotlinx.coroutines.delay(2_000L)
+            }
+        }
+    }
+
     private fun refreshRemoteInstances() {
         scope.launch {
             val hasCreds = runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(false)
@@ -3961,13 +4360,23 @@ class AgydViewModel(
                     it.copy(
                         remoteHasCredentials = false,
                         remoteIsLoading = false,
+                        remoteIsLoadingHosts = false,
+                        remoteIsLoadingSessions = false,
+                        remoteIsLoadingSteps = false,
                         remoteInstances = emptyList(),
                         remoteSessions = emptyList()
                     )
                 }
                 return@launch
             }
-            _state.update { it.copy(remoteHasCredentials = true, remoteIsLoading = true, remoteError = null) }
+            _state.update {
+                it.copy(
+                    remoteHasCredentials = true,
+                    remoteIsLoadingHosts = true,
+                    remoteIsLoading = true,
+                    remoteError = null
+                )
+            }
             AntigravityRemoteClient.listInstances()
                 .onSuccess { list ->
                     val prevSelected = _state.value.remoteSelectedInstanceUuid
@@ -3976,22 +4385,34 @@ class AgydViewModel(
                         else -> list.firstOrNull { it.isOnline }?.uuid ?: list.firstOrNull()?.uuid
                     }
                     _state.update {
+                        val willLoadSessions = nextUuid != null
                         it.copy(
                             remoteInstances = list,
                             remoteSelectedInstanceUuid = nextUuid,
-                            remoteIsLoading = false
+                            remoteIsLoadingHosts = false,
+                            remoteIsLoadingSessions = willLoadSessions,
+                            remoteIsLoading = willLoadSessions || it.remoteIsLoadingSteps
                         )
                     }
                     if (nextUuid != null) {
                         loadRemoteSessions(nextUuid)
                     } else {
-                        _state.update { it.copy(remoteSessions = emptyList(), remoteTimeline = emptyList()) }
+                        _state.update {
+                            it.copy(
+                                remoteSessions = emptyList(),
+                                remoteTimeline = emptyList(),
+                                remoteIsLoadingSessions = false,
+                                remoteIsLoadingSteps = false,
+                                remoteIsLoading = false
+                            )
+                        }
                     }
                 }
                 .onFailure { err ->
                     _state.update {
                         it.copy(
-                            remoteIsLoading = false,
+                            remoteIsLoadingHosts = false,
+                            remoteIsLoading = it.remoteIsLoadingSessions || it.remoteIsLoadingSteps,
                             remoteError = err.message ?: "获取远程主机列表失败"
                         )
                     }
@@ -4005,10 +4426,17 @@ class AgydViewModel(
             loadRemoteModelCatalog(instanceUuid)
         }
         remoteSessionsJob = scope.launch {
-            _state.update { it.copy(remoteIsLoading = true, remoteError = null) }
+            _state.update {
+                it.copy(
+                    remoteIsLoadingSessions = true,
+                    remoteIsLoading = true,
+                    remoteError = null
+                )
+            }
             AntigravityRemoteClient.listSessions(instanceUuid)
                 .onSuccess { list ->
-                    val prevCid = _state.value.remoteSelectedCascadeId
+                    val cur = _state.value
+                    val prevCid = cur.remoteSelectedCascadeId
                     val nextCid = if (prevCid != null && list.any { it.cascadeId == prevCid }) {
                         prevCid
                     } else {
@@ -4018,16 +4446,35 @@ class AgydViewModel(
                         val waiting = list.firstOrNull { it.cascadeId == cid }?.waitingInteractions.orEmpty()
                         syncRemotePendingInteractions(cid, waiting)
                     }.orEmpty()
-                    _state.update {
-                        it.copy(
+                    val alreadyLoadedSame = nextCid != null &&
+                        nextCid == prevCid &&
+                        (cur.remoteTimeline.isNotEmpty() || remoteStepsByIndex.isNotEmpty())
+                    val hasCachedNext = nextCid != null && !alreadyLoadedSame && remoteSessionCache.containsKey(nextCid)
+                    val needsInitialStepsFetch = nextCid != null && !alreadyLoadedSame && !hasCachedNext
+
+                    _state.update { s ->
+                        s.copy(
                             remoteSessions = list,
                             remoteSelectedCascadeId = nextCid,
                             remotePendingApprovals = initialApprovals,
-                            remoteIsLoading = false
+                            remoteIsLoadingSessions = false,
+                            remoteIsLoadingSteps = if (needsInitialStepsFetch) true else s.remoteIsLoadingSteps,
+                            remoteIsLoading = s.remoteIsLoadingHosts || needsInitialStepsFetch || s.remoteIsLoadingSteps
                         )
                     }
                     if (nextCid != null) {
-                        loadRemoteSteps(instanceUuid, nextCid, showSpinner = false)
+                        if (hasCachedNext) {
+                            restoreRemoteSessionSnapshot(nextCid, closeDrawer = false)
+                        }
+                        loadRemoteSteps(
+                            instanceUuid = instanceUuid,
+                            cascadeId = nextCid,
+                            showSpinner = needsInitialStepsFetch,
+                            incremental = !needsInitialStepsFetch
+                        )
+                        if (needsInitialStepsFetch) {
+                            loadRemoteTrajectoryFileDiffs(instanceUuid, nextCid)
+                        }
                         loadRemoteSessionUsage(instanceUuid, nextCid, force = false)
                     } else {
                         _state.update {
@@ -4035,7 +4482,9 @@ class AgydViewModel(
                                 remoteTimeline = emptyList(),
                                 remoteContextWindow = null,
                                 remoteTurnUsage = null,
-                                remoteSessionUsage = null
+                                remoteSessionUsage = null,
+                                remoteIsLoadingSteps = false,
+                                remoteIsLoading = it.remoteIsLoadingHosts
                             )
                         }
                     }
@@ -4043,7 +4492,8 @@ class AgydViewModel(
                 .onFailure { err ->
                     _state.update {
                         it.copy(
-                            remoteIsLoading = false,
+                            remoteIsLoadingSessions = false,
+                            remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSteps,
                             remoteError = err.message ?: "加载远程会话列表失败"
                         )
                     }
@@ -4224,6 +4674,8 @@ class AgydViewModel(
                 val wd = _state.value.preferences.workDir.trimEnd('/')
                 if (wd.isNotBlank()) "$wd/$cleanedPath" else cleanedPath
             }
+            previewBackgroundJob?.cancel()
+            previewBackgroundJob = null
             previewArtifactIsRemote = false
             previewArtifactSourceCardId = sourceCardId
             val matchingDiff = findLatestDiffForPath(
@@ -4242,7 +4694,11 @@ class AgydViewModel(
                     previewArtifactImageBytes = null,
                     previewArtifactDiffLines = matchingDiff.first,
                     previewArtifactAddedLines = matchingDiff.second,
-                    previewArtifactRemovedLines = matchingDiff.third
+                    previewArtifactRemovedLines = matchingDiff.third,
+                    previewBackgroundStepIndex = null,
+                    previewIsLiveActive = false,
+                    previewIsLiveRefreshing = false,
+                    previewLastUpdatedAtMs = null
                 )
             }
             if (isImage) {
@@ -4515,6 +4971,8 @@ class AgydViewModel(
         val selectedSess = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
         val cleanPath = AntigravityRemoteClient.decodeFileUriToPath(path)
         val normKey = AntigravityRemoteClient.normalizePathForMatch(cleanPath)
+        previewBackgroundJob?.cancel()
+        previewBackgroundJob = null
         previewArtifactIsRemote = true
         previewArtifactSourceCardId = sourceCardId
 
@@ -4568,7 +5026,11 @@ class AgydViewModel(
                     previewArtifactImageBytes = null,
                     previewArtifactDiffLines = matchingDiff.first,
                     previewArtifactAddedLines = matchingDiff.second,
-                    previewArtifactRemovedLines = matchingDiff.third
+                    previewArtifactRemovedLines = matchingDiff.third,
+                    previewBackgroundStepIndex = null,
+                    previewIsLiveActive = false,
+                    previewIsLiveRefreshing = false,
+                    previewLastUpdatedAtMs = null
                 )
             }
             launchOnDemandDiffFetchIfNeeded()
@@ -4584,7 +5046,11 @@ class AgydViewModel(
                 previewArtifactImageBytes = null,
                 previewArtifactDiffLines = matchingDiff.first,
                 previewArtifactAddedLines = matchingDiff.second,
-                previewArtifactRemovedLines = matchingDiff.third
+                previewArtifactRemovedLines = matchingDiff.third,
+                previewBackgroundStepIndex = null,
+                previewIsLiveActive = false,
+                previewIsLiveRefreshing = false,
+                previewLastUpdatedAtMs = null
             )
         }
         launchOnDemandDiffFetchIfNeeded()
@@ -4815,6 +5281,33 @@ class AgydViewModel(
         }
     }
 
+    private fun mergeRemoteBackgroundTasks(
+        existing: List<RemoteBackgroundTask>,
+        batch: RemoteStepsBatch,
+        useIncrementalTail: Boolean,
+        isSessionRunning: Boolean
+    ): List<RemoteBackgroundTask> {
+        val completedIds = batch.completedBackgroundTasks.map { it.taskId }.toSet()
+        if (!useIncrementalTail) {
+            return batch.backgroundTasks.filterNot { it.taskId in completedIds }
+        }
+        val merged = LinkedHashMap<String, RemoteBackgroundTask>()
+        for (old in existing) {
+            if (old.taskId in completedIds) continue
+            // If this step fell inside the newly fetched slice and wasn't reported active anymore, drop it.
+            if (old.stepIndex >= batch.windowStartIndex && old.stepIndex < batch.windowEndIndex) continue
+            // Keep earlier-launched background tasks alive while still referenced or session running.
+            if (isSessionRunning || !old.taskId.startsWith("step-")) {
+                merged[old.taskId] = old
+            }
+        }
+        for (inc in batch.backgroundTasks) {
+            if (inc.taskId in completedIds) continue
+            merged[inc.taskId] = inc
+        }
+        return merged.values.toList()
+    }
+
     private fun loadRemoteSteps(
         instanceUuid: String,
         cascadeId: String,
@@ -4839,11 +5332,20 @@ class AgydViewModel(
 
         remoteStepsJob = scope.launch {
             if (showSpinner) {
-                _state.update { it.copy(remoteIsLoading = true, remoteError = null) }
+                _state.update {
+                    it.copy(
+                        remoteIsLoadingSteps = true,
+                        remoteIsLoading = true,
+                        remoteIsSyncing = true,
+                        remoteError = null
+                    )
+                }
+            } else {
+                _state.update { it.copy(remoteIsSyncing = true) }
             }
             val fetchResult = if (useIncrementalTail) {
-                val tailStart = (prevEnd - 3).coerceAtLeast(0)
-                val tailEnd = maxOf(totalSteps, prevEnd) + 32
+                val tailStart = (prevEnd - 8).coerceAtLeast(0)
+                val tailEnd = maxOf(totalSteps, prevEnd) + 64
                 AntigravityRemoteClient.getSessionStepsRange(
                     instanceUuid = instanceUuid,
                     cascadeId = cascadeId,
@@ -4862,11 +5364,12 @@ class AgydViewModel(
 
             fetchResult
                 .onSuccess { batch ->
+                    val syncTime = System.currentTimeMillis()
                     _state.update { cur ->
                         if (cur.remoteSelectedInstanceUuid != instanceUuid ||
                             cur.remoteSelectedCascadeId != cascadeId
                         ) {
-                            cur
+                            cur.copy(remoteIsSyncing = false)
                         } else {
                             val merged = AgydReducer.mergeRemoteStepWindow(
                                 existing = remoteStepsByIndex,
@@ -4877,7 +5380,7 @@ class AgydViewModel(
                             remoteStepsByIndex.clear()
                             remoteStepsByIndex.putAll(merged.stepsByIndex)
                             if (merged.changed && useIncrementalTail) {
-                                remoteLastActivityAtMs = System.currentTimeMillis()
+                                remoteLastActivityAtMs = syncTime
                             }
                             val hasUnenrichedEdit = remoteStepsByIndex.values.any { st ->
                                 !st.fileEditPath.isNullOrBlank() &&
@@ -4887,20 +5390,28 @@ class AgydViewModel(
                                 loadRemoteTrajectoryFileDiffs(instanceUuid, cascadeId)
                             }
                             val orderedSteps = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
-                            val sessWaiting = cur.remoteSessions
-                                .firstOrNull { it.cascadeId == cascadeId }
-                                ?.waitingInteractions
-                                .orEmpty()
+                            val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
+                            val sessWaiting = activeSess?.waitingInteractions.orEmpty()
                             val combinedWaiting = (batch.pendingInteractions + sessWaiting)
                                 .distinctBy { it.approval.approvalId }
                             val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
+                            val mergedBgTasks = mergeRemoteBackgroundTasks(
+                                existing = cur.remoteBackgroundTasks,
+                                batch = batch,
+                                useIncrementalTail = useIncrementalTail,
+                                isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
+                            )
                             cur.copy(
                                 remoteTimeline = mapRemoteStepsToTimeline(orderedSteps, cur.remoteTimeline),
                                 remotePendingApprovals = approvals,
-                                remoteBackgroundTasks = batch.backgroundTasks,
+                                remoteBackgroundTasks = mergedBgTasks,
                                 remoteWindowStartIndex = merged.windowStartIndex,
                                 remoteWindowEndIndex = merged.windowEndIndex,
-                                remoteIsLoading = false,
+                                remoteIsLoadingSteps = false,
+                                remoteIsLoading = cur.remoteIsLoadingHosts || cur.remoteIsLoadingSessions,
+                                remoteIsSyncing = false,
+                                remoteLastSyncedAtMs = syncTime,
+                                remoteConsecutiveSyncFailures = 0,
                                 remoteError = null
                             )
                         }
@@ -4909,7 +5420,10 @@ class AgydViewModel(
                 .onFailure { err ->
                     _state.update {
                         it.copy(
-                            remoteIsLoading = false,
+                            remoteIsLoadingSteps = false,
+                            remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSessions,
+                            remoteIsSyncing = false,
+                            remoteConsecutiveSyncFailures = it.remoteConsecutiveSyncFailures + 1,
                             remoteError = if (showSpinner) (err.message ?: "加载远程消息失败") else it.remoteError
                         )
                     }
@@ -5337,14 +5851,14 @@ class AgydViewModel(
                 val anySessionRunning = snap.remoteSessions.any {
                     it.isRunning || it.status.contains("WAITING", ignoreCase = true)
                 }
-                val isRecentlyActive = (System.currentTimeMillis() - remoteLastActivityAtMs) < 18_000L
+                val isRecentlyActive = (System.currentTimeMillis() - remoteLastActivityAtMs) < 20_000L
                 val isSessionActive = snap.remoteIsSending ||
                     snap.remotePendingApprovals.isNotEmpty() ||
                     snap.remoteBackgroundTasks.isNotEmpty() ||
                     selectedSess?.isRunning == true ||
                     anySessionRunning ||
                     isRecentlyActive
-                val delayMs = if (isSessionActive) 2_200L else 8_500L
+                val delayMs = if (isSessionActive) 1_600L else 4_500L
                 val parked = !isSessionActive
                 if (snap.remotePollingParked != parked) {
                     withContext(Dispatchers.Main.immediate) {
@@ -5356,6 +5870,9 @@ class AgydViewModel(
                 val keepAliveForRemote = cur.remoteHasCredentials &&
                     (cur.controlMode == ControlMode.REMOTE || hasAnyActiveRemoteWork(cur))
                 if (!keepAliveForRemote) {
+                    withContext(Dispatchers.Main.immediate) {
+                        _state.update { it.copy(remoteIsSyncing = false) }
+                    }
                     remotePollJob = null
                     return@launch
                 }
@@ -5363,82 +5880,118 @@ class AgydViewModel(
                 val uuid = cur.remoteSelectedInstanceUuid
                 val cid = cur.remoteSelectedCascadeId
                 if (!uuid.isNullOrBlank()) {
-                    withTimeoutOrNull(18_000L) {
-                        coroutineScope {
-                            val sessionsDeferred = async {
-                                AntigravityRemoteClient.listSessions(uuid, readTimeoutMs = 15_000)
-                            }
-                            val stepsDeferred = if (!cid.isNullOrBlank()) {
-                                val sel = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
-                                val totalSteps = sel?.stepCount ?: 0
-                                val trajId = sel?.trajectoryId?.ifBlank { cid } ?: cid
+                    withContext(Dispatchers.Main.immediate) {
+                        _state.update { it.copy(remoteIsSyncing = true) }
+                    }
+                    var tickSucceeded = false
+                    var stepsChanged = false
+                    var catchUpTotalSteps: Int? = null
+                    try {
+                        val completedInTime = withTimeoutOrNull(18_000L) {
+                            coroutineScope {
+                                val sessionsDeferred = async {
+                                    AntigravityRemoteClient.listSessions(uuid, readTimeoutMs = 14_000)
+                                }
                                 val prevEnd = cur.remoteWindowEndIndex
-                                val hasCachedWindow = withContext(Dispatchers.Main.immediate) {
-                                    remoteStepsByIndex.isNotEmpty()
+                                val stepsDeferred = if (!cid.isNullOrBlank()) {
+                                    val sel = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
+                                    val totalSteps = sel?.stepCount ?: 0
+                                    val trajId = sel?.trajectoryId?.ifBlank { cid } ?: cid
+                                    val hasCachedWindow = withContext(Dispatchers.Main.immediate) {
+                                        remoteStepsByIndex.isNotEmpty()
+                                    }
+                                    val useIncremental = prevEnd > 0 && hasCachedWindow && (totalSteps == 0 || totalSteps - prevEnd <= 120)
+                                    async {
+                                        useIncremental to if (useIncremental) {
+                                            val tailStart = (prevEnd - 8).coerceAtLeast(0)
+                                            val tailEnd = maxOf(totalSteps, prevEnd) + 64
+                                            AntigravityRemoteClient.getSessionStepsRange(
+                                                instanceUuid = uuid,
+                                                cascadeId = cid,
+                                                startIndex = tailStart,
+                                                endIndex = tailEnd,
+                                                trajectoryId = trajId,
+                                                readTimeoutMs = 14_000
+                                            )
+                                        } else {
+                                            AntigravityRemoteClient.getSessionSteps(
+                                                instanceUuid = uuid,
+                                                cascadeId = cid,
+                                                totalSteps = totalSteps,
+                                                trajectoryId = trajId
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
                                 }
-                                val useIncremental = prevEnd > 0 && hasCachedWindow && (totalSteps == 0 || totalSteps - prevEnd <= 120)
-                                async {
-                                    useIncremental to if (useIncremental) {
-                                        val tailStart = (prevEnd - 3).coerceAtLeast(0)
-                                        val tailEnd = maxOf(totalSteps, prevEnd) + 32
-                                        AntigravityRemoteClient.getSessionStepsRange(
-                                            instanceUuid = uuid,
-                                            cascadeId = cid,
-                                            startIndex = tailStart,
-                                            endIndex = tailEnd,
-                                            trajectoryId = trajId,
-                                            readTimeoutMs = 15_000
-                                        )
-                                    } else {
-                                        AntigravityRemoteClient.getSessionSteps(
-                                            instanceUuid = uuid,
-                                            cascadeId = cid,
-                                            totalSteps = totalSteps,
-                                            trajectoryId = trajId
-                                        )
+
+                                // Await steps FIRST so timeline updates appear immediately without waiting for
+                                // GetAllCascadeTrajectories across all sessions.
+                                if (!cid.isNullOrBlank() && stepsDeferred != null) {
+                                    val (useIncremental, stepsRes) = stepsDeferred.await()
+                                    stepsRes.onSuccess { batch ->
+                                        tickSucceeded = true
+                                        stepsChanged = withContext(Dispatchers.Main.immediate) {
+                                            applyRemoteStepsBatch(
+                                                instanceUuid = uuid,
+                                                cascadeId = cid,
+                                                batch = batch,
+                                                useIncrementalTail = useIncremental
+                                            )
+                                        }
                                     }
                                 }
-                            } else {
-                                null
-                            }
 
-                            sessionsDeferred.await().onSuccess { list ->
-                                withContext(Dispatchers.Main.immediate) {
-                                    applyRemoteSessionsList(uuid, list)
-                                }
-                            }
-
-                            var stepsChanged = false
-                            if (!cid.isNullOrBlank() && stepsDeferred != null) {
-                                val (useIncremental, stepsRes) = stepsDeferred.await()
-                                stepsRes.onSuccess { batch ->
-                                    stepsChanged = withContext(Dispatchers.Main.immediate) {
-                                        applyRemoteStepsBatch(
-                                            instanceUuid = uuid,
-                                            cascadeId = cid,
-                                            batch = batch,
-                                            useIncrementalTail = useIncremental
-                                        )
+                                sessionsDeferred.await().onSuccess { list ->
+                                    tickSucceeded = true
+                                    val newStepCount = cid?.let { id ->
+                                        list.firstOrNull { it.cascadeId == id }?.stepCount
                                     }
-                                }
-                            }
-
-                            if (!cid.isNullOrBlank() && (stepsChanged || pollCycle % 3 == 0)) {
-                                val wsUri = _state.value.remoteSessions
-                                    .firstOrNull { it.cascadeId == cid }
-                                    ?.workspaceUri
-                                    ?.takeIf { it.isNotBlank() }
-                                AntigravityRemoteClient.getSessionUsage(
-                                    instanceUuid = uuid,
-                                    cascadeId = cid,
-                                    workspaceUri = wsUri,
-                                    readTimeoutMs = 15_000
-                                ).onSuccess { usageSnap ->
+                                    if (newStepCount != null && prevEnd > 0 && newStepCount > prevEnd + 64) {
+                                        catchUpTotalSteps = newStepCount
+                                    }
                                     withContext(Dispatchers.Main.immediate) {
-                                        applyRemoteUsageSnapshot(uuid, cid, usageSnap)
+                                        applyRemoteSessionsList(uuid, list)
                                     }
                                 }
                             }
+                            true
+                        }
+                        if (completedInTime == null) {
+                            tickSucceeded = false
+                        }
+                    } finally {
+                        val nowMs = System.currentTimeMillis()
+                        withContext(Dispatchers.Main.immediate) {
+                            _state.update { s ->
+                                if (tickSucceeded) {
+                                    s.copy(
+                                        remoteIsSyncing = false,
+                                        remoteLastSyncedAtMs = nowMs,
+                                        remoteConsecutiveSyncFailures = 0
+                                    )
+                                } else {
+                                    s.copy(
+                                        remoteIsSyncing = false,
+                                        remoteConsecutiveSyncFailures = s.remoteConsecutiveSyncFailures + 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // If session list reported a large burst of new steps beyond our tail slice, catch up immediately.
+                    if (!cid.isNullOrBlank() && catchUpTotalSteps != null) {
+                        withContext(Dispatchers.Main.immediate) {
+                            loadRemoteSteps(uuid, cid, showSpinner = false, incremental = false)
+                        }
+                    }
+
+                    // Refresh session usage out-of-band so slow usage RPCs never stall or time out step polling.
+                    if (!cid.isNullOrBlank() && tickSucceeded && (stepsChanged || pollCycle % 3 == 0)) {
+                        withContext(Dispatchers.Main.immediate) {
+                            loadRemoteSessionUsage(uuid, cid, force = false)
                         }
                     }
                 }
@@ -5453,6 +6006,7 @@ class AgydViewModel(
         useIncrementalTail: Boolean
     ): Boolean {
         var didChange = false
+        val nowMs = System.currentTimeMillis()
         _state.update { cur ->
             if (cur.remoteSelectedInstanceUuid != instanceUuid ||
                 cur.remoteSelectedCascadeId != cascadeId
@@ -5469,7 +6023,7 @@ class AgydViewModel(
                 remoteStepsByIndex.clear()
                 remoteStepsByIndex.putAll(merged.stepsByIndex)
                 if (merged.changed && useIncrementalTail) {
-                    remoteLastActivityAtMs = System.currentTimeMillis()
+                    remoteLastActivityAtMs = nowMs
                     val hasUnenrichedEdit = batch.steps.any { st ->
                         !st.fileEditPath.isNullOrBlank() &&
                             (st.fileEditDiffLines.isEmpty() ||
@@ -5480,20 +6034,27 @@ class AgydViewModel(
                     }
                 }
                 val orderedSteps = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
-                val sessWaiting = cur.remoteSessions
-                    .firstOrNull { it.cascadeId == cascadeId }
-                    ?.waitingInteractions
-                    .orEmpty()
+                val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
+                val sessWaiting = activeSess?.waitingInteractions.orEmpty()
                 val combinedWaiting = (batch.pendingInteractions + sessWaiting)
                     .distinctBy { it.approval.approvalId }
                 val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
+                val mergedBgTasks = mergeRemoteBackgroundTasks(
+                    existing = cur.remoteBackgroundTasks,
+                    batch = batch,
+                    useIncrementalTail = useIncrementalTail,
+                    isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
+                )
                 cur.copy(
                     remoteTimeline = mapRemoteStepsToTimeline(orderedSteps, cur.remoteTimeline),
                     remotePendingApprovals = approvals,
-                    remoteBackgroundTasks = batch.backgroundTasks,
+                    remoteBackgroundTasks = mergedBgTasks,
                     remoteWindowStartIndex = merged.windowStartIndex,
                     remoteWindowEndIndex = merged.windowEndIndex,
-                    remoteIsLoading = false,
+                    remoteIsLoadingSteps = false,
+                    remoteIsLoading = cur.remoteIsLoadingHosts || cur.remoteIsLoadingSessions,
+                    remoteLastSyncedAtMs = nowMs,
+                    remoteConsecutiveSyncFailures = 0,
                     remoteError = null
                 )
             }
@@ -5588,10 +6149,16 @@ class AgydViewModel(
             } ?: -1
             if (existingIdx >= 0) {
                 val old = out[existingIdx] as ChatTimelineItem.TodoChecklistCard
-                out[existingIdx] = old.copy(
+                val updated = old.copy(
                     title = title.ifBlank { old.title },
                     steps = steps
                 )
+                if (old.steps != steps && existingIdx < out.lastIndex) {
+                    out.removeAt(existingIdx)
+                    out += updated
+                } else {
+                    out[existingIdx] = updated
+                }
             } else {
                 out += ChatTimelineItem.TodoChecklistCard(
                     id = "remote-todo-$stepIndex",
@@ -5680,6 +6247,7 @@ class AgydViewModel(
                         fileEditDiffLines = diffLines,
                         fileEditDiffIsCumulative = step.fileEditDiffIsCumulative,
                         backgroundLogPath = step.backgroundLogPath,
+                        backgroundStepIndex = step.index,
                         durationMs = step.durationMs
                     )
                 }

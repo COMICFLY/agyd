@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.comicfly.agyd"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10003
-        versionName = ciVersionName ?: "1.0.2"
+        versionCode = 10004
+        versionName = ciVersionName ?: "1.0.3-beta.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -1,6 +1,6 @@
 [package]
 name = "agyd"
-version = "1.0.2"
+version = "1.0.3-beta.1"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Root-only on-device Android daemon and MCP bridge for unmodified official Antigravity CLI (agy)"

@@ -13,6 +13,9 @@ import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.EXPECTED_DAEMON_PROTOCOL_VERSION
 import io.github.comicfly.agyd.data.remote.RemoteMediaAttachment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.contentOrNull
@@ -110,7 +113,12 @@ data class ConfiguredMcpServerInfo(
     val type: String = "stdio",
     val enabled: Boolean = true,
     val target: String = "",
-    val tools: List<McpDiscoveredToolInfo> = emptyList()
+    val tools: List<McpDiscoveredToolInfo> = emptyList(),
+    val health: McpServerHealth = if (enabled) McpServerHealth.UNKNOWN else McpServerHealth.DISABLED,
+    val errorSummary: String? = null,
+    val remediationHint: String? = null,
+    val headerNames: List<String> = emptyList(),
+    val hasAuthHeader: Boolean = false
 )
 
 data class LocalSkillInfo(
@@ -2198,9 +2206,155 @@ class RootRuntimeManager(
         }
     }
 
+    private fun resolveDropUid(prefs: UserPreferences): Int {
+        if (prefs.dropTargetMode == DropTargetMode.SHELL_2000) return 2000
+        val bin = prefs.agyBinPath
+        if (bin.contains("com.termux")) {
+            val uid = Shell.cmd("stat -c '%u' ${shellQuote(bin)} 2>/dev/null").exec()
+                .out.firstOrNull()?.trim()?.toIntOrNull()
+            if (uid != null && uid > 0) return uid
+        }
+        return 2000
+    }
+
+    private fun readMcpConfigJsonRaw(): String {
+        val configPath = "$MANAGED_AGY_HOME_DIR/.gemini/config/mcp_config.json"
+        val res = Shell.cmd("cat ${shellQuote(configPath)} 2>/dev/null").exec()
+        return res.out.joinToString("\n")
+    }
+
+    private fun writeMcpConfigJsonAtomic(content: String, dropUid: Int): Result<Unit> {
+        val configDir = "$MANAGED_AGY_HOME_DIR/.gemini/config"
+        val configPath = "$configDir/mcp_config.json"
+        val tmpTarget = "$configDir/.mcp_config.json.tmp"
+        val stageFile = File(context.cacheDir, "mcp_cfg_${System.nanoTime()}.tmp")
+        return try {
+            stageFile.writeText(content, Charsets.UTF_8)
+            stageFile.setReadable(false, false)
+            stageFile.setReadable(true, true)
+            stageFile.setWritable(false, false)
+            stageFile.setWritable(true, true)
+            val res = Shell.cmd(
+                "mkdir -p ${shellQuote(configDir)} && " +
+                    "cp ${shellQuote(stageFile.absolutePath)} ${shellQuote(tmpTarget)} && " +
+                    "chmod 0600 ${shellQuote(tmpTarget)} && " +
+                    "chown $dropUid:$dropUid ${shellQuote(tmpTarget)} && " +
+                    "mv -f ${shellQuote(tmpTarget)} ${shellQuote(configPath)}"
+            ).exec()
+            if (res.isSuccess) {
+                Result.success(Unit)
+            } else {
+                val err = McpProbeHelper.redactSensitiveText((res.out + res.err).joinToString(" "))
+                Result.failure(IllegalStateException(err.ifBlank { "写入 mcp_config.json 失败" }))
+            }
+        } catch (t: Throwable) {
+            Result.failure(IllegalStateException(McpProbeHelper.redactSensitiveText(t.message).ifBlank { "写入 mcp_config.json 失败" }))
+        } finally {
+            runCatching { stageFile.delete() }
+        }
+    }
+
     /**
-     * Lists official configured MCP servers via `agy mcp list` and joins discovered tool schemas
-     * from `agy`'s native cache directory under `.gemini/antigravity-cli/mcp`.
+     * Probes a stdio MCP server under the same dropped UID/GID used by `agyd serve` so permission
+     * boundaries (e.g. root-only paths) are faithfully surfaced without weakening privilege drop.
+     */
+    private fun probeStdioMcpServer(
+        prefs: UserPreferences,
+        command: String,
+        args: List<String>,
+        env: Map<String, String> = emptyMap()
+    ): McpProbeResult {
+        val cleanCmd = command.trim()
+        if (cleanCmd.isEmpty()) {
+            return McpProbeResult(
+                health = McpServerHealth.ERROR,
+                errorSummary = "缺少可执行命令",
+                remediationHint = "请检查 MCP 服务的 command 配置。"
+            )
+        }
+        val dropUid = resolveDropUid(prefs)
+        val homeDir = MANAGED_AGY_HOME_DIR
+        val tmpDir = prefs.tmpDir.ifBlank { "/data/local/tmp/agyd/tmp" }
+        val pathVal = buildString {
+            if (prefs.extraPath.isNotBlank()) {
+                append(prefs.extraPath.trim().trimEnd(':'))
+                append(':')
+            }
+            append("/system/bin:/system/xbin")
+        }
+        val envParts = buildString {
+            append("HOME=").append(shellQuote(homeDir))
+            append(" TMPDIR=").append(shellQuote(tmpDir))
+            append(" LANG=C.UTF-8")
+            append(" PATH=").append(shellQuote(pathVal))
+            append(" NO_PROXY=127.0.0.1,localhost")
+            if (prefs.httpProxy.isNotBlank()) append(" HTTP_PROXY=").append(shellQuote(prefs.httpProxy))
+            if (prefs.httpsProxy.isNotBlank()) append(" HTTPS_PROXY=").append(shellQuote(prefs.httpsProxy))
+            if (prefs.allProxy.isNotBlank()) append(" ALL_PROXY=").append(shellQuote(prefs.allProxy))
+            for ((k, v) in env) {
+                if (k.matches(Regex("^[A-Za-z_][A-Za-z0-9_]*$")) &&
+                    !k.equals("LD_LIBRARY_PATH", ignoreCase = true)
+                ) {
+                    append(' ').append(k).append('=').append(shellQuote(v))
+                }
+            }
+        }
+        val cmdLine = buildString {
+            append(shellQuote(cleanCmd))
+            for (arg in args) {
+                append(' ').append(shellQuote(arg))
+            }
+        }
+        val handshake = McpProbeHelper.buildStdioHandshakeInput()
+        val innerScript =
+            "printf '%s' ${shellQuote(handshake)} | " +
+                "if command -v timeout >/dev/null 2>&1; then " +
+                "timeout 6 env -i $envParts $cmdLine; " +
+                "else env -i $envParts $cmdLine; fi"
+        val outLines = mutableListOf<String>()
+        val errLines = mutableListOf<String>()
+        val res = Shell.cmd("su $dropUid -c ${shellQuote(innerScript)}")
+            .to(outLines, errLines)
+            .exec()
+        return McpProbeHelper.evaluateStdioProbeOutput(
+            exitCode = res.code,
+            stdout = outLines.joinToString("\n"),
+            stderr = errLines.joinToString("\n"),
+            command = cleanCmd,
+            dropUid = dropUid,
+            timedOut = res.code == 124
+        )
+    }
+
+    /**
+     * Tests an HTTP or Stdio MCP server connection before or after saving.
+     */
+    suspend fun testMcpConnection(
+        prefs: UserPreferences,
+        serverType: String,
+        commandOrUrl: String,
+        args: List<String> = emptyList(),
+        headers: Map<String, String> = emptyMap()
+    ): McpProbeResult = withContext(Dispatchers.IO) {
+        if (serverType.equals("http", ignoreCase = true)) {
+            McpProbeHelper.probeHttpMcpServer(
+                url = commandOrUrl,
+                headers = headers,
+                baseClient = httpClient
+            )
+        } else {
+            probeStdioMcpServer(
+                prefs = prefs,
+                command = commandOrUrl,
+                args = args
+            )
+        }
+    }
+
+    /**
+     * Lists official configured MCP servers via `agy mcp list`, joins `mcp_config.json` metadata
+     * (header names only, never exposing secret values), and performs real MCP handshake probes
+     * (`initialize` + `tools/list`) for every enabled server.
      */
     suspend fun listOfficialMcpServers(prefs: UserPreferences): List<ConfiguredMcpServerInfo> = withContext(Dispatchers.IO) {
         val prefix = buildOfficialAgyCliPrefix(prefs)
@@ -2220,13 +2374,16 @@ class RootRuntimeManager(
                         name = name,
                         type = type,
                         enabled = enabled,
-                        target = target
+                        target = target,
+                        health = if (enabled) McpServerHealth.CHECKING else McpServerHealth.DISABLED
                     )
                 )
             }
         }
 
-        // Also scan native discovered MCP tool JSON schemas per server
+        val configEntries = McpProbeHelper.extractMcpServerEntries(readMcpConfigJsonRaw())
+
+        // Also scan native discovered MCP tool JSON schemas per server as fallback metadata
         val mcpCacheDir = "$MANAGED_AGY_HOME_DIR/.gemini/antigravity-cli/mcp"
         val toolsByServer = LinkedHashMap<String, MutableList<McpDiscoveredToolInfo>>()
         val scanRes = Shell.cmd(
@@ -2258,13 +2415,66 @@ class RootRuntimeManager(
             }
         }
 
-        servers.map { srv ->
-            srv.copy(tools = toolsByServer[srv.name]?.sortedBy { it.name }.orEmpty())
+        coroutineScope {
+            servers.map { srv ->
+                async(Dispatchers.IO) {
+                    val cfg = configEntries[srv.name]
+                    val headerNames = cfg?.headers?.keys?.sorted().orEmpty()
+                    val hasAuth = headerNames.any {
+                        it.equals("Authorization", ignoreCase = true) ||
+                            it.contains("api-key", ignoreCase = true) ||
+                            it.contains("token", ignoreCase = true)
+                    }
+                    val cachedTools = toolsByServer[srv.name]?.sortedBy { it.name }.orEmpty()
+
+                    if (!srv.enabled) {
+                        return@async srv.copy(
+                            tools = cachedTools,
+                            health = McpServerHealth.DISABLED,
+                            headerNames = headerNames,
+                            hasAuthHeader = hasAuth
+                        )
+                    }
+
+                    val probe = if (srv.type.equals("http", ignoreCase = true) || cfg?.type == "http") {
+                        val url = cfg?.url ?: srv.target
+                        McpProbeHelper.probeHttpMcpServer(
+                            url = url,
+                            headers = cfg?.headers.orEmpty(),
+                            baseClient = httpClient
+                        )
+                    } else {
+                        val cmd = cfg?.command ?: srv.target.split(Regex("\\s+")).firstOrNull().orEmpty()
+                        val args = cfg?.args ?: srv.target.split(Regex("\\s+")).drop(1)
+                        probeStdioMcpServer(
+                            prefs = prefs,
+                            command = cmd,
+                            args = args,
+                            env = cfg?.env.orEmpty()
+                        )
+                    }
+
+                    val finalTools = if (probe.health == McpServerHealth.CONNECTED) {
+                        probe.tools.ifEmpty { cachedTools }
+                    } else {
+                        emptyList()
+                    }
+                    srv.copy(
+                        tools = finalTools,
+                        health = probe.health,
+                        errorSummary = probe.errorSummary,
+                        remediationHint = probe.remediationHint,
+                        headerNames = headerNames,
+                        hasAuthHeader = hasAuth
+                    )
+                }
+            }.awaitAll()
         }
     }
 
     /**
-     * Manages official MCP servers via `agy mcp <enable|disable|remove|add>`.
+     * Manages official MCP servers via `agy mcp <enable|disable|remove|add>` and safely persists
+     * optional HTTP headers into `mcp_config.json` (mode `0600`, never passed on CLI argv or logged).
      */
     suspend fun runOfficialMcpAction(
         prefs: UserPreferences,
@@ -2272,12 +2482,14 @@ class RootRuntimeManager(
         name: String,
         serverType: String = "stdio",
         commandOrUrl: String = "",
-        args: List<String> = emptyList()
+        args: List<String> = emptyList(),
+        headers: Map<String, String> = emptyMap()
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanName = name.trim()
         if (cleanName.isEmpty() || !cleanName.matches(Regex("""[a-zA-Z0-9._-]+"""))) {
             return@withContext Result.failure(IllegalArgumentException("MCP 服务名称仅支持字母、数字、点、短横线或下划线"))
         }
+        val dropUid = resolveDropUid(prefs)
         val prefix = buildOfficialAgyCliPrefix(prefs)
         val cmd = when (action) {
             "enable", "disable", "remove" -> "$prefix mcp $action ${shellQuote(cleanName)} 2>&1"
@@ -2297,9 +2509,28 @@ class RootRuntimeManager(
             else -> return@withContext Result.failure(IllegalArgumentException("不支持的 MCP 操作: $action"))
         }
         val res = Shell.cmd(cmd).exec()
-        val output = (res.out + res.err).joinToString("\n").trim()
-        // Keep mcp_config.json readable by dropped UID 2000
-        Shell.cmd("chown -R 2000:2000 ${shellQuote("$MANAGED_AGY_HOME_DIR/.gemini/config")} 2>/dev/null || true").exec()
+        val output = McpProbeHelper.redactSensitiveText((res.out + res.err).joinToString("\n"))
+
+        if (res.isSuccess && action == "add" && serverType == "http" && headers.isNotEmpty()) {
+            val mergedJson = McpProbeHelper.mergeMcpConfigHeaders(
+                existingJson = readMcpConfigJsonRaw(),
+                serverName = cleanName,
+                url = commandOrUrl.trim(),
+                headers = headers
+            )
+            val writeRes = writeMcpConfigJsonAtomic(mergedJson, dropUid)
+            if (writeRes.isFailure) {
+                return@withContext Result.failure(
+                    writeRes.exceptionOrNull() ?: IllegalStateException("写入自定义请求头失败")
+                )
+            }
+        }
+
+        // Keep mcp_config.json strictly readable only by dropped UID (0600) to protect stored headers
+        Shell.cmd(
+            "chown -R $dropUid:$dropUid ${shellQuote("$MANAGED_AGY_HOME_DIR/.gemini/config")} 2>/dev/null || true; " +
+                "chmod 0600 ${shellQuote("$MANAGED_AGY_HOME_DIR/.gemini/config/mcp_config.json")} 2>/dev/null || true"
+        ).exec()
         if (res.isSuccess) {
             Result.success(output.ifBlank { "已完成 MCP $action: $cleanName" })
         } else {

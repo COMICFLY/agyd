@@ -33,6 +33,7 @@ import io.github.comicfly.agyd.data.runtime.AgyProbeResult
 import io.github.comicfly.agyd.data.runtime.AgyUpdateInfo
 import io.github.comicfly.agyd.data.runtime.AppUpdateInfo
 import io.github.comicfly.agyd.data.runtime.ConfiguredMcpServerInfo
+import io.github.comicfly.agyd.data.runtime.McpProbeResult
 import io.github.comicfly.agyd.data.runtime.DaemonDeployResult
 import io.github.comicfly.agyd.data.runtime.DaemonWsClient
 import io.github.comicfly.agyd.data.runtime.DirectoryEntry
@@ -269,6 +270,8 @@ data class AgydUiState(
     val localSkills: List<LocalSkillInfo> = emptyList(),
     val isLoadingExtensions: Boolean = false,
     val extensionActionMessage: String? = null,
+    val isTestingMcpConnection: Boolean = false,
+    val mcpTestResult: McpProbeResult? = null,
     val mentionEntries: List<WorkspaceMentionEntry> = emptyList(),
     val isLoadingMentions: Boolean = false,
     // Interactive workspace directory browser state
@@ -460,8 +463,16 @@ sealed interface AgydIntent {
         val name: String,
         val serverType: String = "stdio",
         val commandOrUrl: String = "",
-        val args: List<String> = emptyList()
+        val args: List<String> = emptyList(),
+        val headers: Map<String, String> = emptyMap()
     ) : AgydIntent
+    data class TestMcpConnection(
+        val serverType: String = "http",
+        val commandOrUrl: String,
+        val args: List<String> = emptyList(),
+        val headers: Map<String, String> = emptyMap()
+    ) : AgydIntent
+    data object ClearMcpTestResult : AgydIntent
     data object SyncBuiltinAgydMcp : AgydIntent
     data object RefreshMentionFiles : AgydIntent
     data class SetDropTargetMode(val mode: DropTargetMode) : AgydIntent
@@ -3574,18 +3585,40 @@ class AgydViewModel(
             }
             is AgydIntent.RunMcpAction -> scope.launch {
                 val prefs = _state.value.preferences
-                _state.update { it.copy(isLoadingExtensions = true, extensionActionMessage = null) }
+                _state.update {
+                    it.copy(
+                        isLoadingExtensions = true,
+                        extensionActionMessage = null,
+                        mcpTestResult = null
+                    )
+                }
                 val res = runtimeManager.runOfficialMcpAction(
                     prefs = prefs,
                     action = intent.action,
                     name = intent.name,
                     serverType = intent.serverType,
                     commandOrUrl = intent.commandOrUrl,
-                    args = intent.args
+                    args = intent.args,
+                    headers = intent.headers
                 )
                 val msg = res.fold(onSuccess = { it }, onFailure = { it.message ?: "MCP 操作失败" })
                 _state.update { it.copy(extensionActionMessage = msg, bannerMessage = msg) }
                 dispatch(AgydIntent.RefreshExtensions)
+            }
+            is AgydIntent.TestMcpConnection -> scope.launch {
+                val prefs = _state.value.preferences
+                _state.update { it.copy(isTestingMcpConnection = true, mcpTestResult = null) }
+                val res = runtimeManager.testMcpConnection(
+                    prefs = prefs,
+                    serverType = intent.serverType,
+                    commandOrUrl = intent.commandOrUrl,
+                    args = intent.args,
+                    headers = intent.headers
+                )
+                _state.update { it.copy(isTestingMcpConnection = false, mcpTestResult = res) }
+            }
+            AgydIntent.ClearMcpTestResult -> {
+                _state.update { it.copy(mcpTestResult = null) }
             }
             AgydIntent.SyncBuiltinAgydMcp -> {
                 val req = wsClient.requestMcpConfigApply()

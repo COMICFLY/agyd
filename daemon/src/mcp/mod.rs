@@ -170,7 +170,7 @@ pub fn merge_and_write_mcp_config_with_owner(
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, chown};
-            let _ = std::fs::set_permissions(target_path, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::set_permissions(target_path, std::fs::Permissions::from_mode(0o600));
             if unsafe { libc::geteuid() } == 0
                 && let Some((uid, gid)) = resolved_owner
             {
@@ -241,7 +241,7 @@ pub fn merge_and_write_mcp_config_with_owner(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, chown};
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         if unsafe { libc::geteuid() } == 0
             && let Some((uid, gid)) = resolved_owner
         {

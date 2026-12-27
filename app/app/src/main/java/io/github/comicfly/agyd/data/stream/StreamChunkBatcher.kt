@@ -8,27 +8,30 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Coalesces rapid streaming token deltas within a configurable 30–50 ms window
- * before dispatching UI state updates, preventing frame drops when rendering
- * streaming text behind live glass blur surfaces.
+ * Coalesces rapid streaming token deltas per session within a configurable 30–50 ms window
+ * before dispatching UI state updates, preventing both frame drops behind live glass blur
+ * surfaces and cross-session text leakage when switching sessions mid-stream.
  */
 class StreamChunkBatcher(
     private val scope: CoroutineScope,
     private val windowMs: Long = 40L,
-    private val onFlush: (String) -> Unit
+    private val onFlush: (sessionId: String?, chunk: String) -> Unit
 ) {
     init {
         require(windowMs in 30L..50L) { "Batching window must be within 30..50 ms" }
     }
 
     private val mutex = Mutex()
-    private val buffer = StringBuilder()
+    // Key "" represents an unbound draft session awaiting its first sessionId; all real sessions
+    // are strictly isolated under their own sessionId key.
+    private val buffersBySession = LinkedHashMap<String, StringBuilder>()
     private var flushJob: Job? = null
 
-    suspend fun append(chunk: String) {
+    suspend fun append(sessionId: String?, chunk: String) {
         if (chunk.isEmpty()) return
+        val key = sessionId?.trim().orEmpty()
         mutex.withLock {
-            buffer.append(chunk)
+            buffersBySession.getOrPut(key) { StringBuilder() }.append(chunk)
             if (flushJob == null || flushJob?.isActive != true) {
                 flushJob = scope.launch {
                     delay(windowMs)
@@ -39,27 +42,37 @@ class StreamChunkBatcher(
     }
 
     suspend fun flushNow() {
-        val text = mutex.withLock {
+        val drained: List<Pair<String?, String>> = mutex.withLock {
             flushJob?.cancel()
             flushJob = null
-            if (buffer.isEmpty()) {
-                null
+            if (buffersBySession.isEmpty()) {
+                emptyList()
             } else {
-                val out = buffer.toString()
-                buffer.clear()
+                val out = buffersBySession.entries.mapNotNull { (key, sb) ->
+                    if (sb.isEmpty()) null else (key.ifEmpty { null } to sb.toString())
+                }
+                buffersBySession.clear()
                 out
             }
         }
-        if (text != null) {
-            onFlush(text)
+        for ((sid, text) in drained) {
+            onFlush(sid, text)
         }
     }
 
-    suspend fun clear() {
+    suspend fun clear(sessionId: String? = null) {
         mutex.withLock {
-            flushJob?.cancel()
-            flushJob = null
-            buffer.clear()
+            if (sessionId == null) {
+                flushJob?.cancel()
+                flushJob = null
+                buffersBySession.clear()
+            } else {
+                buffersBySession.remove(sessionId.trim())
+                if (buffersBySession.isEmpty()) {
+                    flushJob?.cancel()
+                    flushJob = null
+                }
+            }
         }
     }
 }

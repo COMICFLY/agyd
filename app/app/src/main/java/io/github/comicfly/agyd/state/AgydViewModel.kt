@@ -231,6 +231,7 @@ data class AgydUiState(
     val sessions: List<SessionSummary> = emptyList(),
     val isLoadingLocalSessions: Boolean = true,
     val loadingLocalSessionId: String? = null,
+    val awaitingNewSessionId: Boolean = false,
     val currentSessionId: String? = null,
     val sessionTimelines: Map<String, List<ChatTimelineItem>> = emptyMap(),
     val timeline: List<ChatTimelineItem> = emptyList(),
@@ -380,6 +381,17 @@ sealed interface AgydIntent {
     data class EditQueuedPrompt(val id: String) : AgydIntent
     data class RemoveQueuedPrompt(val id: String) : AgydIntent
     data object ClearQueuedPrompts : AgydIntent
+    data class RecallUserMessage(
+        val itemId: String,
+        val text: String,
+        val isLatestUserMessage: Boolean
+    ) : AgydIntent
+    data class EditAndResendUserMessage(
+        val itemId: String,
+        val originalText: String,
+        val editedText: String,
+        val isLatestUserMessage: Boolean
+    ) : AgydIntent
     data object EmergencyStop : AgydIntent
     data class StopTaskForMode(val mode: ControlMode) : AgydIntent
     data class ForceKillProcessGroup(val confirm: Boolean = true) : AgydIntent
@@ -510,6 +522,72 @@ sealed interface AgydEffect {
  */
 object AgydReducer {
 
+    private data class ResolvedLocalTarget(
+        val sessionId: String?,
+        val isCurrentView: Boolean,
+        val didBindNewSession: Boolean = false
+    )
+
+    /**
+     * Single source of truth for routing every local daemon event to its exact owning session.
+     *
+     * Invariants:
+     * 1. An event carrying an explicit `sessionId` NEVER writes into a different open session's
+     *    timeline, and NEVER hijacks an empty `NewSession` (`currentSessionId == null`) unless
+     *    `awaitingNewSessionId == true` AND the incoming `sessionId` is genuinely brand-new.
+     * 2. An event with `sessionId == null` routes to `activeTurn.sessionId` (if a turn is active)
+     *    or `loadingLocalSessionId` (if replaying) rather than blindly dumping into whatever
+     *    session the user just switched to.
+     */
+    private fun resolveLocalTarget(
+        state: AgydUiState,
+        eventSessionId: String?,
+        allowBindNewSession: Boolean = false
+    ): ResolvedLocalTarget {
+        val explicitSid = eventSessionId?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitSid != null) {
+            val isBackgroundHelper = (explicitSid == state.inspectingSubagentId ||
+                explicitSid == state.backgroundModelProbeSessionId) &&
+                explicitSid != state.currentSessionId
+            if (isBackgroundHelper) {
+                return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = false)
+            }
+            if (explicitSid == state.currentSessionId) {
+                return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = true)
+            }
+            val isBrandNewSession = explicitSid !in state.sessionTimelines &&
+                state.sessions.none { it.sessionId == explicitSid }
+            val hasPendingDraft = state.awaitingNewSessionId || state.timeline.isNotEmpty()
+            if (allowBindNewSession &&
+                state.currentSessionId == null &&
+                hasPendingDraft &&
+                isBrandNewSession
+            ) {
+                return ResolvedLocalTarget(
+                    sessionId = explicitSid,
+                    isCurrentView = true,
+                    didBindNewSession = true
+                )
+            }
+            return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = false)
+        }
+
+        // Event omitted sessionId: prefer the session actually running or loading, NOT an unrelated tab.
+        val fallbackSid = when {
+            state.activeTurn.isActive && !state.activeTurn.sessionId.isNullOrBlank() -> state.activeTurn.sessionId
+            !state.loadingLocalSessionId.isNullOrBlank() -> state.loadingLocalSessionId
+            state.currentSessionId == null && (state.awaitingNewSessionId || state.timeline.isNotEmpty()) -> null
+            else -> state.currentSessionId
+        }
+        val isCurrent = if (fallbackSid == null) {
+            state.currentSessionId == null &&
+                (state.awaitingNewSessionId || state.timeline.isNotEmpty() || (state.sessions.isEmpty() && state.sessionTimelines.isEmpty()))
+        } else {
+            fallbackSid == state.currentSessionId
+        }
+        return ResolvedLocalTarget(sessionId = fallbackSid, isCurrentView = isCurrent)
+    }
+
     fun reduceDaemonEvent(state: AgydUiState, event: DaemonEvent): AgydUiState = when (event) {
         is DaemonEvent.Connected -> state.copy(
             connectionState = DaemonConnectionState.CONNECTED,
@@ -532,25 +610,23 @@ object AgydReducer {
             backgroundModelProbeSessionId = null,
             isLoadingLocalSessions = false,
             loadingLocalSessionId = null,
+            awaitingNewSessionId = false,
             bannerMessage = event.reason?.takeIf { it.isNotBlank() }?.let { "连接断开：$it" } ?: "守护连接已断开"
         )
 
         is DaemonEvent.TurnStatusUpdated -> {
             val eventSid = event.activeTurn.sessionId?.takeIf { it.isNotBlank() }
-            // Adopt a newly created session ID ONLY when the user has a pending prompt in a fresh session
-            // (currentSessionId == null && timeline.isNotEmpty()). Never let a background/previous session's
-            // TurnStatusUpdated overwrite an empty NewSession or hijack a different selected session.
-            val isBindingNewSession = state.currentSessionId == null &&
-                eventSid != null &&
-                state.timeline.isNotEmpty()
-            val isCurrent = eventSid == null ||
-                eventSid == state.currentSessionId ||
-                isBindingNewSession
+            val resolved = resolveLocalTarget(
+                state = state,
+                eventSessionId = eventSid,
+                allowBindNewSession = true
+            )
+            val isCurrent = resolved.isCurrentView
 
             if (!isCurrent) {
-                val bgSid = eventSid
-                val bgTimeline = state.sessionTimelines[bgSid]
-                val updatedBgTimelines = if (bgTimeline != null && !event.activeTurn.isActive) {
+                val bgSid = resolved.sessionId
+                val bgTimeline = bgSid?.let { state.sessionTimelines[it] }
+                val updatedBgTimelines = if (bgSid != null && bgTimeline != null && !event.activeTurn.isActive) {
                     state.sessionTimelines + (bgSid to finalizeActiveTimelineItems(bgTimeline, finalizeTools = true))
                 } else {
                     state.sessionTimelines
@@ -567,7 +643,7 @@ object AgydReducer {
                 } else {
                     state.timeline
                 }
-                val nextSid = eventSid ?: state.currentSessionId
+                val nextSid = resolved.sessionId ?: state.currentSessionId
                 val updatedSessions = if (!nextSid.isNullOrBlank()) {
                     upsertSessionSummary(
                         sessions = state.sessions,
@@ -620,6 +696,7 @@ object AgydReducer {
                     modelPhase = nextPhase,
                     activeToolTitle = if (!event.activeTurn.isActive) null else event.activeTurn.activeTool ?: state.activeToolTitle,
                     currentSessionId = nextSid,
+                    awaitingNewSessionId = if (resolved.didBindNewSession || !nextSid.isNullOrBlank()) false else state.awaitingNewSessionId,
                     sessions = updatedSessions,
                     sessionTimelines = updatedTimelines,
                     timeline = finalizedTimeline
@@ -637,8 +714,10 @@ object AgydReducer {
         )
 
         is DaemonEvent.ToolProgress -> {
-            val targetSid = event.sessionId?.takeIf { it.isNotBlank() } ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val updatedTimeline = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
             val existingIdx = updatedTimeline.indexOfFirst {
                 it is ChatTimelineItem.ToolCard && it.callId == event.callId
@@ -680,8 +759,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.ToolOutput -> {
-            val targetSid = event.sessionId?.takeIf { it.isNotBlank() } ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val updatedTimeline = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
             val idx = updatedTimeline.indexOfLast {
                 it is ChatTimelineItem.ToolCard && it.callId == event.callId
@@ -711,8 +792,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.UsageUpdated -> {
-            val targetSid = event.sessionId?.takeIf { it.isNotBlank() } ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val prevCtx = if (isCurrent) state.contextWindow else state.sessionContextWindows[targetSid]
             val incCtx = event.contextWindow
             val mergedCtx = when {
@@ -846,8 +929,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.ThoughtDelta -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val baseList = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
             val last = baseList.lastOrNull()
             if (last is ChatTimelineItem.ThinkingBlock && last.isThinking) {
@@ -869,6 +954,8 @@ object AgydReducer {
                 state.sessionTimelines
             }
             state.copy(
+                currentSessionId = if (resolved.didBindNewSession) targetSid else state.currentSessionId,
+                awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
                 modelPhase = if (isCurrent && state.activeTurn.isActive) ModelActivityPhase.THINKING else state.modelPhase,
                 timeline = if (isCurrent) baseList else state.timeline,
                 sessionTimelines = nextTimelines
@@ -876,8 +963,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.AcpToolCall -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val baseList = finalizeActiveTimelineItems(
                 if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
             ).toMutableList()
@@ -978,6 +1067,8 @@ object AgydReducer {
             }
             val activeLabel = if (!isTerminal) event.title.ifBlank { event.kind ?: "工具" } else null
             state.copy(
+                currentSessionId = if (resolved.didBindNewSession) targetSid else state.currentSessionId,
+                awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
                 modelPhase = nextPhase,
                 activeToolTitle = if (isCurrent) activeLabel else state.activeToolTitle,
                 loadingLocalSessionId = if (isCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
@@ -987,8 +1078,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.ContextCompaction -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val baseList = finalizeActiveTimelineItems(
                 if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
             ).toMutableList()
@@ -1032,8 +1125,10 @@ object AgydReducer {
         }
 
         is DaemonEvent.TodoListUpdated -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
+            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val baseList = finalizeActiveTimelineItems(
                 if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
             ).toMutableList()
@@ -1088,9 +1183,8 @@ object AgydReducer {
         }
 
         is DaemonEvent.FocusUpdated -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isCurrent = targetSid == null || targetSid == state.currentSessionId
-            if (isCurrent && state.activeTurn.isActive) {
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            if (resolved.isCurrentView && state.activeTurn.isActive) {
                 state.copy(activeToolTitle = event.focus)
             } else {
                 state
@@ -1106,22 +1200,37 @@ object AgydReducer {
             bannerMessage = if (event.ok) "Redacted diagnostics ready" else "Diagnostics export failed"
         )
 
-        is DaemonEvent.ErrorNotice -> state.copy(
-            timeline = state.timeline + ChatTimelineItem.SystemNotice(
+        is DaemonEvent.ErrorNotice -> {
+            val resolved = resolveLocalTarget(state, null)
+            val targetSid = resolved.sessionId
+            val notice = ChatTimelineItem.SystemNotice(
                 id = "err-${UUID.randomUUID()}",
                 text = "[${event.code}] ${event.message}",
                 isError = true
-            ),
-            bannerMessage = event.message
-        )
+            )
+            if (resolved.isCurrentView) {
+                val updated = state.timeline + notice
+                state.copy(
+                    timeline = updated,
+                    sessionTimelines = if (!targetSid.isNullOrBlank()) state.sessionTimelines + (targetSid to updated) else state.sessionTimelines,
+                    bannerMessage = event.message
+                )
+            } else if (!targetSid.isNullOrBlank()) {
+                val updated = state.sessionTimelines[targetSid].orEmpty() + notice
+                state.copy(
+                    sessionTimelines = state.sessionTimelines + (targetSid to updated),
+                    bannerMessage = event.message
+                )
+            } else {
+                state.copy(bannerMessage = event.message)
+            }
+        }
 
         is DaemonEvent.TextDelta -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val isBackgroundNonCurrent = !targetSid.isNullOrBlank() &&
-                (targetSid == state.inspectingSubagentId || targetSid == state.backgroundModelProbeSessionId) &&
-                targetSid != state.currentSessionId
-            val isCurrent = !isBackgroundNonCurrent &&
-                (targetSid == null || state.currentSessionId == null || targetSid == state.currentSessionId)
+            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
+            val targetSid = resolved.sessionId
+            val isCurrent = resolved.isCurrentView
+            if (!isCurrent && targetSid.isNullOrBlank()) return state
             val baseList = if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
             val updatedList = appendStreamedParagraphsToList(baseList, event.delta)
             if (isCurrent) {
@@ -1129,6 +1238,7 @@ object AgydReducer {
                 val next = state.copy(
                     modelPhase = if (state.activeTurn.isActive) ModelActivityPhase.RESPONDING else state.modelPhase,
                     loadingLocalSessionId = if (adoptedSid == null || adoptedSid == state.loadingLocalSessionId) null else state.loadingLocalSessionId,
+                    awaitingNewSessionId = if (resolved.didBindNewSession || !adoptedSid.isNullOrBlank()) false else state.awaitingNewSessionId,
                     timeline = updatedList
                 )
                 if (!adoptedSid.isNullOrBlank()) {
@@ -1178,8 +1288,11 @@ object AgydReducer {
             )
         }
         is DaemonEvent.UserMessageReplay -> {
-            val targetSid = event.sessionId ?: state.currentSessionId
-            val baseTimeline = if (targetSid == null || targetSid == state.currentSessionId) {
+            val resolved = resolveLocalTarget(state, event.sessionId)
+            val targetSid = resolved.sessionId
+            val isTargetCurrent = resolved.isCurrentView
+            if (!isTargetCurrent && targetSid.isNullOrBlank()) return state
+            val baseTimeline = if (isTargetCurrent) {
                 state.timeline
             } else {
                 state.sessionTimelines[targetSid].orEmpty()
@@ -1194,7 +1307,6 @@ object AgydReducer {
             } else {
                 state.sessionTimelines
             }
-            val isTargetCurrent = targetSid == null || targetSid == state.currentSessionId
             state.copy(
                 loadingLocalSessionId = if (isTargetCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
                 timeline = if (isTargetCurrent) updatedTimeline else state.timeline,
@@ -1236,16 +1348,23 @@ object AgydReducer {
             accountQuotaError = if (event.ok) null else (event.error ?: "查询账号额度失败")
         )
         is DaemonEvent.SessionInfoUpdated -> {
+            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
             if (state.inspectingSubagentId == event.sessionId && state.currentSessionId != event.sessionId) {
                 state
             } else {
+                val targetTimeline = if (resolved.isCurrentView) {
+                    state.timeline
+                } else {
+                    state.sessionTimelines[event.sessionId].orEmpty()
+                }
                 state.copy(
-                    currentSessionId = state.currentSessionId ?: event.sessionId,
+                    currentSessionId = if (resolved.didBindNewSession) event.sessionId else state.currentSessionId,
+                    awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
                     sessions = upsertSessionSummary(
                         sessions = state.sessions,
                         sessionId = event.sessionId,
                         preferredTitle = event.title,
-                        timeline = state.timeline,
+                        timeline = targetTimeline,
                         workDir = state.preferences.workDir
                     )
                 )
@@ -1958,34 +2077,37 @@ class AgydViewModel(
     private var remoteFileSizeProbeJob: kotlinx.coroutines.Job? = null
     private var remoteSilentSessionsJob: kotlinx.coroutines.Job? = null
     private var remoteModelCatalog: io.github.comicfly.agyd.data.remote.RemoteModelCatalog? = null
-    private var remoteArtifactContentCache: Map<String, String> = emptyMap()
-    private val remoteFileSizeCache = mutableMapOf<String, Long>()
     private var previewArtifactSourceCardId: String? = null
     private var previewArtifactIsRemote: Boolean = false
     private var previewBackgroundFallbackOutput: String = ""
     private var previewBackgroundJob: kotlinx.coroutines.Job? = null
-    private val remoteStepsByIndex = java.util.TreeMap<Int, RemoteMessageStep>()
-    private val remoteFileDiffsByPath = mutableMapOf<String, RemoteTrajectoryFileDiff>()
-    private data class RemoteSessionSnapshot(
-        val stepsByIndex: Map<Int, RemoteMessageStep>,
-        val timeline: List<ChatTimelineItem>,
-        val windowStartIndex: Int,
-        val windowEndIndex: Int,
-        val contextWindow: ContextWindowUsage?,
-        val turnUsage: TurnUsage?,
-        val sessionUsage: SessionUsage?,
-        val workspaceArtifacts: List<WorkspaceArtifactItem>,
-        val backgroundTasks: List<RemoteBackgroundTask>,
-        val pendingApprovals: List<ApprovalPayload>,
-        val fileDiffsByPath: Map<String, RemoteTrajectoryFileDiff>,
-        val artifactContentCache: Map<String, String>,
-        val selectedModelOverride: String?,
-        val sessionConfig: SessionConfigState
+    private data class RemoteSessionKey(
+        val instanceUuid: String,
+        val cascadeId: String
     )
-    private val remoteSessionCache = LinkedHashMap<String, RemoteSessionSnapshot>(16, 0.75f, true)
+    private class RemoteSessionBucket(
+        val stepsByIndex: java.util.TreeMap<Int, RemoteMessageStep> = java.util.TreeMap(),
+        val fileDiffsByPath: MutableMap<String, RemoteTrajectoryFileDiff> = mutableMapOf(),
+        val artifactContentCache: MutableMap<String, String> = mutableMapOf(),
+        val fileSizeCache: MutableMap<String, Long> = mutableMapOf(),
+        var timeline: List<ChatTimelineItem> = emptyList(),
+        var windowStartIndex: Int = 0,
+        var windowEndIndex: Int = 0,
+        var contextWindow: ContextWindowUsage? = null,
+        var turnUsage: TurnUsage? = null,
+        var sessionUsage: SessionUsage? = null,
+        var workspaceArtifacts: List<WorkspaceArtifactItem> = emptyList(),
+        var backgroundTasks: List<RemoteBackgroundTask> = emptyList(),
+        var pendingApprovals: List<ApprovalPayload> = emptyList(),
+        var selectedModelOverride: String? = null,
+        var sessionConfig: SessionConfigState = SessionConfigState()
+    )
+    private val remoteSessionBuckets = LinkedHashMap<RemoteSessionKey, RemoteSessionBucket>(24, 0.75f, true)
+    private var pendingRemoteDraftSendToken: String? = null
     private var remoteLastActivityAtMs: Long = 0L
     private val remoteInteractionMap = mutableMapOf<String, io.github.comicfly.agyd.data.remote.RemotePendingInteraction>()
     private val dismissedRemoteApprovalIds = mutableSetOf<String>()
+    private val inFlightLocalLoadSessionIds = mutableSetOf<String>()
     private val appliedPreferredConfigSessions = mutableSetOf<String>()
     private var modelProbeAttemptedThisConnection = false
     private var activePolicyMode: RiskPolicyMode = RiskPolicyMode.ASK
@@ -1993,18 +2115,52 @@ class AgydViewModel(
     private var suppressAutoQueueDrain = false
     private var pendingImmediateLocalPrompt: QueuedFollowUpPrompt? = null
 
+    private fun bucketFor(instanceUuid: String, cascadeId: String): RemoteSessionBucket {
+        val key = RemoteSessionKey(instanceUuid, cascadeId)
+        val bucket = remoteSessionBuckets.getOrPut(key) { RemoteSessionBucket() }
+        if (remoteSessionBuckets.size > 24) {
+            val activeUuid = _state.value.remoteSelectedInstanceUuid
+            val activeCid = _state.value.remoteSelectedCascadeId
+            val activeKey = if (!activeUuid.isNullOrBlank() && !activeCid.isNullOrBlank()) {
+                RemoteSessionKey(activeUuid, activeCid)
+            } else null
+            val evictKey = remoteSessionBuckets.keys.firstOrNull { it != key && it != activeKey }
+            if (evictKey != null) {
+                remoteSessionBuckets.remove(evictKey)
+            }
+        }
+        return bucket
+    }
+
+    private fun peekBucket(instanceUuid: String?, cascadeId: String?): RemoteSessionBucket? {
+        if (instanceUuid.isNullOrBlank() || cascadeId.isNullOrBlank()) return null
+        return remoteSessionBuckets[RemoteSessionKey(instanceUuid, cascadeId)]
+    }
+
+    private fun cancelActiveRemoteViewJobs() {
+        remoteStepsJob?.cancel()
+        remoteStepsJob = null
+        remoteOlderStepsJob?.cancel()
+        remoteOlderStepsJob = null
+        remoteDiffsJob?.cancel()
+        remoteDiffsJob = null
+        remoteUsageJob?.cancel()
+        remoteUsageJob = null
+        remoteArtifactsJob?.cancel()
+        remoteArtifactsJob = null
+        remoteFileSizeProbeJob?.cancel()
+        remoteFileSizeProbeJob = null
+    }
+
     private val streamBatcher = StreamChunkBatcher(
         scope = scope,
         windowMs = 40L,
-        onFlush = { chunk ->
+        onFlush = { targetSessionId, chunk ->
             _state.update { cur ->
-                val next = AgydReducer.appendStreamedParagraphs(cur, chunk)
-                val sid = next.currentSessionId
-                if (!sid.isNullOrBlank()) {
-                    next.copy(sessionTimelines = next.sessionTimelines + (sid to next.timeline))
-                } else {
-                    next
-                }
+                AgydReducer.reduceDaemonEvent(
+                    cur,
+                    DaemonEvent.TextDelta(seq = 0L, sessionId = targetSessionId, delta = chunk)
+                )
             }
         }
     )
@@ -2068,14 +2224,22 @@ class AgydViewModel(
                 when (event) {
                     is DaemonEvent.TextDelta -> {
                         val cur = _state.value
-                        val isNonCurrentSession = !event.sessionId.isNullOrBlank() &&
-                            ((cur.currentSessionId != null && event.sessionId != cur.currentSessionId) ||
-                                (event.sessionId == cur.inspectingSubagentId && event.sessionId != cur.currentSessionId) ||
-                                (event.sessionId == cur.backgroundModelProbeSessionId && event.sessionId != cur.currentSessionId))
+                        val explicitSid = event.sessionId?.trim()?.takeIf { it.isNotEmpty() }
+                        val isNonCurrentSession = explicitSid != null &&
+                            ((cur.currentSessionId != null && explicitSid != cur.currentSessionId) ||
+                                (explicitSid == cur.inspectingSubagentId && explicitSid != cur.currentSessionId) ||
+                                (explicitSid == cur.backgroundModelProbeSessionId && explicitSid != cur.currentSessionId) ||
+                                (cur.currentSessionId == null && !cur.awaitingNewSessionId))
                         if (isNonCurrentSession) {
                             _state.update { AgydReducer.reduceDaemonEvent(it, event) }
                         } else {
-                            streamBatcher.append(event.delta)
+                            // Tag buffered chunks strictly with their owning sessionId so switching
+                            // sessions within the 40ms window can NEVER leak text across sessions.
+                            val resolvedKey = explicitSid
+                                ?: cur.activeTurn.sessionId?.takeIf { cur.activeTurn.isActive && it.isNotBlank() }
+                                ?: cur.loadingLocalSessionId?.takeIf { it.isNotBlank() }
+                                ?: cur.currentSessionId
+                            streamBatcher.append(resolvedKey, event.delta)
                         }
                     }
                     is DaemonEvent.DiagnosticsReady -> {
@@ -2121,6 +2285,7 @@ class AgydViewModel(
                     }
                     is DaemonEvent.Disconnected -> {
                         appliedPreferredConfigSessions.clear()
+                        inFlightLocalLoadSessionIds.clear()
                         modelProbeAttemptedThisConnection = false
                         streamBatcher.flushNow()
                         _state.update { AgydReducer.reduceDaemonEvent(it, event) }
@@ -2157,6 +2322,9 @@ class AgydViewModel(
                         }
                     }
                     else -> {
+                        if (event is DaemonEvent.SessionLoadCompleted) {
+                            inFlightLocalLoadSessionIds.remove(event.sessionId)
+                        }
                         val prevSid = _state.value.currentSessionId
                         val wasLocalTurnActive = _state.value.activeTurn.isActive
                         streamBatcher.flushNow()
@@ -2272,16 +2440,13 @@ class AgydViewModel(
             }
             AgydIntent.RefreshRemoteInstances -> refreshRemoteInstances()
             is AgydIntent.SelectRemoteInstance -> {
-                remoteStepsJob?.cancel()
-                remoteUsageJob?.cancel()
+                cancelActiveRemoteViewJobs()
                 remoteModelJob?.cancel()
-                remoteArtifactsJob?.cancel()
                 remoteModelCatalog = null
-                remoteArtifactContentCache = emptyMap()
-                remoteSessionCache.clear()
+                pendingRemoteDraftSendToken = null
+                remoteSessionBuckets.clear()
                 remoteInteractionMap.clear()
                 dismissedRemoteApprovalIds.clear()
-                clearRemoteStepWindowCache()
                 _state.update {
                     it.copy(
                         remoteSelectedInstanceUuid = intent.uuid,
@@ -2318,11 +2483,13 @@ class AgydViewModel(
             is AgydIntent.SelectRemoteSession -> {
                 val cur = _state.value
                 val uuid = cur.remoteSelectedInstanceUuid ?: return
+                pendingRemoteDraftSendToken = null
                 remoteLastActivityAtMs = System.currentTimeMillis()
 
                 // 1. Tapping the already-open session: never wipe or show spinner, just close drawer & silently sync tail.
+                val currentBucket = peekBucket(uuid, intent.cascadeId)
                 if (intent.cascadeId == cur.remoteSelectedCascadeId &&
-                    (cur.remoteTimeline.isNotEmpty() || remoteStepsByIndex.isNotEmpty())
+                    (cur.remoteTimeline.isNotEmpty() || currentBucket?.stepsByIndex?.isNotEmpty() == true)
                 ) {
                     _state.update { it.copy(drawerOpen = false, remoteError = null) }
                     loadRemoteSteps(uuid, intent.cascadeId, showSpinner = false, incremental = true)
@@ -2331,23 +2498,19 @@ class AgydViewModel(
                     return
                 }
 
-                // 2. Persist current session snapshot before leaving so switching back is instant.
-                saveCurrentRemoteSessionSnapshot()
+                // 2. Sync current UI fields into the outgoing session's isolated bucket before switching.
+                syncCurrentUiToRemoteBucket()
 
-                // 3. Restoring a previously visited session from memory cache: instant switch + silent tail sync.
-                if (restoreRemoteSessionSnapshot(intent.cascadeId, closeDrawer = true)) {
+                // 3. Restoring a previously visited session from its isolated bucket: instant switch + silent tail sync.
+                if (projectRemoteBucketToUi(uuid, intent.cascadeId, closeDrawer = true)) {
                     loadRemoteSteps(uuid, intent.cascadeId, showSpinner = false, incremental = true)
                     loadRemoteSessionUsage(uuid, intent.cascadeId, force = false)
                     startRemotePolling()
                     return
                 }
 
-                // 4. First time loading this session: show loading indicator & fetch initial window.
-                remoteStepsJob?.cancel()
-                remoteUsageJob?.cancel()
-                remoteArtifactsJob?.cancel()
-                remoteArtifactContentCache = emptyMap()
-                clearRemoteStepWindowCache()
+                // 4. First time loading this session: cancel previous foreground jobs & fetch initial window.
+                cancelActiveRemoteViewJobs()
                 _state.update {
                     it.copy(
                         remoteSelectedCascadeId = intent.cascadeId,
@@ -2439,16 +2602,25 @@ class AgydViewModel(
                 val uuid = _state.value.remoteSelectedInstanceUuid ?: return@launch
                 AntigravityRemoteClient.deleteSession(uuid, intent.cascadeId)
                     .onSuccess {
-                        remoteSessionCache.remove(intent.cascadeId)
+                        remoteSessionBuckets.remove(RemoteSessionKey(uuid, intent.cascadeId))
                         _state.update { cur ->
-                            val deletingCurrent = cur.remoteSelectedCascadeId == intent.cascadeId
+                            val deletingCurrent = cur.remoteSelectedInstanceUuid == uuid &&
+                                cur.remoteSelectedCascadeId == intent.cascadeId
                             if (deletingCurrent) {
-                                clearRemoteStepWindowCache()
+                                cancelActiveRemoteViewJobs()
                             }
                             cur.copy(
                                 remoteSessions = cur.remoteSessions.filterNot { it.cascadeId == intent.cascadeId },
                                 remoteSelectedCascadeId = if (deletingCurrent) null else cur.remoteSelectedCascadeId,
-                                remoteTimeline = if (deletingCurrent) emptyList() else cur.remoteTimeline
+                                remoteTimeline = if (deletingCurrent) emptyList() else cur.remoteTimeline,
+                                remoteContextWindow = if (deletingCurrent) null else cur.remoteContextWindow,
+                                remoteTurnUsage = if (deletingCurrent) null else cur.remoteTurnUsage,
+                                remoteSessionUsage = if (deletingCurrent) null else cur.remoteSessionUsage,
+                                remoteWorkspaceArtifacts = if (deletingCurrent) emptyList() else cur.remoteWorkspaceArtifacts,
+                                remoteBackgroundTasks = if (deletingCurrent) emptyList() else cur.remoteBackgroundTasks,
+                                remotePendingApprovals = if (deletingCurrent) emptyList() else cur.remotePendingApprovals,
+                                remoteWindowStartIndex = if (deletingCurrent) 0 else cur.remoteWindowStartIndex,
+                                remoteWindowEndIndex = if (deletingCurrent) 0 else cur.remoteWindowEndIndex
                             )
                         }
                     }
@@ -2488,16 +2660,13 @@ class AgydViewModel(
             AgydIntent.SignOutRemote -> {
                 remotePollJob?.cancel()
                 remotePollJob = null
-                remoteStepsJob?.cancel()
-                clearRemoteStepWindowCache()
-                remoteSessionCache.clear()
+                cancelActiveRemoteViewJobs()
+                remoteModelJob?.cancel()
+                pendingRemoteDraftSendToken = null
+                remoteSessionBuckets.clear()
                 remoteInteractionMap.clear()
                 dismissedRemoteApprovalIds.clear()
-                remoteUsageJob?.cancel()
-                remoteModelJob?.cancel()
-                remoteArtifactsJob?.cancel()
                 remoteModelCatalog = null
-                remoteArtifactContentCache = emptyMap()
                 AntigravityRemoteClient.clearCredentials {
                     _state.update {
                         it.copy(
@@ -2553,7 +2722,8 @@ class AgydViewModel(
                     }
                     val cached = saved[intent.sessionId].orEmpty()
                     val wasBackgroundProbe = cur.backgroundModelProbeSessionId == intent.sessionId
-                    needsLoad = cached.isEmpty() && !wasBackgroundProbe
+                    val alreadyInFlight = intent.sessionId in inFlightLocalLoadSessionIds
+                    needsLoad = cached.isEmpty() && !wasBackgroundProbe && !alreadyInFlight
                     targetWorkDir = cur.sessions
                         .firstOrNull { it.sessionId == intent.sessionId }
                         ?.workDir
@@ -2563,7 +2733,8 @@ class AgydViewModel(
                         cur.activeTurn.sessionId == intent.sessionId
                     cur.copy(
                         currentSessionId = intent.sessionId,
-                        loadingLocalSessionId = if (needsLoad) intent.sessionId else null,
+                        awaitingNewSessionId = false,
+                        loadingLocalSessionId = if (needsLoad || alreadyInFlight) intent.sessionId else null,
                         backgroundModelProbeSessionId = if (wasBackgroundProbe) null else cur.backgroundModelProbeSessionId,
                         modelPhase = if (isTargetTurnActive) {
                             cur.modelPhase.takeIf { it != ModelActivityPhase.IDLE } ?: ModelActivityPhase.WAITING
@@ -2586,8 +2757,10 @@ class AgydViewModel(
                     sessionId = intent.sessionId
                 )
                 if (needsLoad) {
+                    inFlightLocalLoadSessionIds += intent.sessionId
                     val reqId = wsClient.requestSessionLoad(intent.sessionId, targetWorkDir)
                     if (reqId == null) {
+                        inFlightLocalLoadSessionIds.remove(intent.sessionId)
                         _state.update {
                             if (it.loadingLocalSessionId == intent.sessionId) it.copy(loadingLocalSessionId = null) else it
                         }
@@ -2598,12 +2771,9 @@ class AgydViewModel(
             }
             AgydIntent.NewSession -> {
                 if (_state.value.controlMode == ControlMode.REMOTE) {
-                    saveCurrentRemoteSessionSnapshot()
-                    remoteStepsJob?.cancel()
-                    clearRemoteStepWindowCache()
-                    remoteUsageJob?.cancel()
-                    remoteArtifactsJob?.cancel()
-                    remoteArtifactContentCache = emptyMap()
+                    syncCurrentUiToRemoteBucket()
+                    cancelActiveRemoteViewJobs()
+                    pendingRemoteDraftSendToken = null
                     _state.update {
                         it.copy(
                             remoteSelectedCascadeId = null,
@@ -2613,6 +2783,8 @@ class AgydViewModel(
                             remoteSessionUsage = null,
                             remoteWorkspaceArtifacts = emptyList(),
                             remoteIsLoadingArtifacts = false,
+                            remotePendingApprovals = emptyList(),
+                            remoteBackgroundTasks = emptyList(),
                             remoteWindowStartIndex = 0,
                             remoteWindowEndIndex = 0,
                             remoteIsLoadingOlderSteps = false,
@@ -2626,31 +2798,35 @@ class AgydViewModel(
                     }
                     return
                 }
-                activePolicyMode = RiskPolicyMode.ASK
-                _state.update { cur ->
-                    val saved = if (!cur.currentSessionId.isNullOrBlank()) {
-                        cur.sessionTimelines + (cur.currentSessionId to cur.timeline)
-                    } else {
-                        cur.sessionTimelines
+                scope.launch {
+                    streamBatcher.flushNow()
+                    activePolicyMode = RiskPolicyMode.ASK
+                    _state.update { cur ->
+                        val saved = if (!cur.currentSessionId.isNullOrBlank()) {
+                            cur.sessionTimelines + (cur.currentSessionId to cur.timeline)
+                        } else {
+                            cur.sessionTimelines
+                        }
+                        cur.copy(
+                            currentSessionId = null,
+                            awaitingNewSessionId = false,
+                            loadingLocalSessionId = null,
+                            modelPhase = ModelActivityPhase.IDLE,
+                            activeToolTitle = null,
+                            sessionTimelines = saved,
+                            timeline = emptyList(),
+                            contextWindow = null,
+                            turnUsage = null,
+                            sessionUsage = null,
+                            drawerOpen = false,
+                            preferences = cur.preferences.copy(riskPolicyMode = RiskPolicyMode.ASK)
+                        )
                     }
-                    cur.copy(
-                        currentSessionId = null,
-                        loadingLocalSessionId = null,
-                        modelPhase = ModelActivityPhase.IDLE,
-                        activeToolTitle = null,
-                        sessionTimelines = saved,
-                        timeline = emptyList(),
-                        contextWindow = null,
-                        turnUsage = null,
-                        sessionUsage = null,
-                        drawerOpen = false,
-                        preferences = cur.preferences.copy(riskPolicyMode = RiskPolicyMode.ASK)
+                    wsClient.sendSetPolicyMode(
+                        mode = RiskPolicyMode.ASK.toDaemonWireValue(),
+                        sessionId = null
                     )
                 }
-                wsClient.sendSetPolicyMode(
-                    mode = RiskPolicyMode.ASK.toDaemonWireValue(),
-                    sessionId = null
-                )
             }
 
             is AgydIntent.RenameSession -> scope.launch {
@@ -3192,6 +3368,19 @@ class AgydViewModel(
                     )
                 }
             }
+
+            is AgydIntent.RecallUserMessage -> handleRecallUserMessage(
+                itemId = intent.itemId,
+                text = intent.text,
+                isLatestUserMessage = intent.isLatestUserMessage
+            )
+
+            is AgydIntent.EditAndResendUserMessage -> handleEditAndResendUserMessage(
+                itemId = intent.itemId,
+                originalText = intent.originalText,
+                editedText = intent.editedText,
+                isLatestUserMessage = intent.isLatestUserMessage
+            )
 
             AgydIntent.EmergencyStop -> {
                 suppressAutoQueueDrain = true
@@ -4149,49 +4338,38 @@ class AgydViewModel(
         }
     }
 
-    private fun saveCurrentRemoteSessionSnapshot() {
+    private fun syncCurrentUiToRemoteBucket() {
         val cur = _state.value
+        val uuid = cur.remoteSelectedInstanceUuid?.takeIf { it.isNotBlank() } ?: return
         val cid = cur.remoteSelectedCascadeId?.takeIf { it.isNotBlank() } ?: return
-        if (remoteStepsByIndex.isEmpty() && cur.remoteTimeline.isEmpty()) return
-        remoteSessionCache[cid] = RemoteSessionSnapshot(
-            stepsByIndex = java.util.TreeMap(remoteStepsByIndex),
-            timeline = cur.remoteTimeline,
-            windowStartIndex = cur.remoteWindowStartIndex,
-            windowEndIndex = cur.remoteWindowEndIndex,
-            contextWindow = cur.remoteContextWindow,
-            turnUsage = cur.remoteTurnUsage,
-            sessionUsage = cur.remoteSessionUsage,
-            workspaceArtifacts = cur.remoteWorkspaceArtifacts,
-            backgroundTasks = cur.remoteBackgroundTasks,
-            pendingApprovals = cur.remotePendingApprovals,
-            fileDiffsByPath = LinkedHashMap(remoteFileDiffsByPath),
-            artifactContentCache = LinkedHashMap(remoteArtifactContentCache),
-            selectedModelOverride = cur.remoteSelectedModelOverride,
-            sessionConfig = cur.remoteSessionConfig
-        )
-        while (remoteSessionCache.size > 16) {
-            val oldestKey = remoteSessionCache.keys.firstOrNull() ?: break
-            remoteSessionCache.remove(oldestKey)
+        val bucket = peekBucket(uuid, cid) ?: if (cur.remoteTimeline.isNotEmpty()) {
+            bucketFor(uuid, cid)
+        } else {
+            return
+        }
+        bucket.timeline = cur.remoteTimeline
+        bucket.windowStartIndex = cur.remoteWindowStartIndex
+        bucket.windowEndIndex = cur.remoteWindowEndIndex
+        bucket.contextWindow = cur.remoteContextWindow
+        bucket.turnUsage = cur.remoteTurnUsage
+        bucket.sessionUsage = cur.remoteSessionUsage
+        bucket.workspaceArtifacts = cur.remoteWorkspaceArtifacts
+        bucket.backgroundTasks = cur.remoteBackgroundTasks
+        bucket.pendingApprovals = cur.remotePendingApprovals
+        bucket.selectedModelOverride = cur.remoteSelectedModelOverride
+        if (cur.remoteSessionConfig.availableModels.isNotEmpty()) {
+            bucket.sessionConfig = cur.remoteSessionConfig
         }
     }
 
-    private fun restoreRemoteSessionSnapshot(cascadeId: String, closeDrawer: Boolean): Boolean {
-        val snap = remoteSessionCache[cascadeId] ?: return false
-        remoteStepsJob?.cancel()
-        remoteOlderStepsJob?.cancel()
-        remoteOlderStepsJob = null
-        remoteDiffsJob?.cancel()
-        remoteDiffsJob = null
-        remoteUsageJob?.cancel()
-        remoteArtifactsJob?.cancel()
-        remoteFileSizeProbeJob?.cancel()
-        remoteFileSizeProbeJob = null
-
-        remoteStepsByIndex.clear()
-        remoteStepsByIndex.putAll(snap.stepsByIndex)
-        remoteFileDiffsByPath.clear()
-        remoteFileDiffsByPath.putAll(snap.fileDiffsByPath)
-        remoteArtifactContentCache = LinkedHashMap(snap.artifactContentCache)
+    private fun projectRemoteBucketToUi(
+        instanceUuid: String,
+        cascadeId: String,
+        closeDrawer: Boolean
+    ): Boolean {
+        val bucket = peekBucket(instanceUuid, cascadeId) ?: return false
+        if (bucket.stepsByIndex.isEmpty() && bucket.timeline.isEmpty()) return false
+        cancelActiveRemoteViewJobs()
 
         _state.update { cur ->
             val sessWaiting = cur.remoteSessions
@@ -4201,23 +4379,23 @@ class AgydViewModel(
             val mergedApprovals = if (sessWaiting.isNotEmpty()) {
                 syncRemotePendingInteractions(cascadeId, sessWaiting)
             } else {
-                snap.pendingApprovals
+                bucket.pendingApprovals
             }
             cur.copy(
                 remoteSelectedCascadeId = cascadeId,
-                remoteTimeline = snap.timeline,
-                remoteContextWindow = snap.contextWindow,
-                remoteTurnUsage = snap.turnUsage,
-                remoteSessionUsage = snap.sessionUsage,
-                remoteWorkspaceArtifacts = snap.workspaceArtifacts,
+                remoteTimeline = bucket.timeline,
+                remoteContextWindow = bucket.contextWindow,
+                remoteTurnUsage = bucket.turnUsage,
+                remoteSessionUsage = bucket.sessionUsage,
+                remoteWorkspaceArtifacts = bucket.workspaceArtifacts,
                 remoteIsLoadingArtifacts = false,
                 remotePendingApprovals = mergedApprovals,
-                remoteBackgroundTasks = snap.backgroundTasks,
-                remoteWindowStartIndex = snap.windowStartIndex,
-                remoteWindowEndIndex = snap.windowEndIndex,
-                remoteSelectedModelOverride = snap.selectedModelOverride,
-                remoteSessionConfig = if (snap.sessionConfig.availableModels.isNotEmpty()) {
-                    snap.sessionConfig
+                remoteBackgroundTasks = bucket.backgroundTasks,
+                remoteWindowStartIndex = bucket.windowStartIndex,
+                remoteWindowEndIndex = bucket.windowEndIndex,
+                remoteSelectedModelOverride = bucket.selectedModelOverride,
+                remoteSessionConfig = if (bucket.sessionConfig.availableModels.isNotEmpty()) {
+                    bucket.sessionConfig
                 } else {
                     cur.remoteSessionConfig
                 },
@@ -4231,6 +4409,296 @@ class AgydViewModel(
             )
         }
         return true
+    }
+
+    private fun stripAttachmentDisplayHeader(text: String): String {
+        val trimmed = text.trim()
+        if (!trimmed.startsWith("📎 ")) return trimmed
+        val sep = trimmed.indexOf("\n\n")
+        return if (sep >= 0) trimmed.substring(sep + 2).trim() else ""
+    }
+
+    private fun handleRecallUserMessage(
+        itemId: String,
+        text: String,
+        isLatestUserMessage: Boolean
+    ) {
+        val cur = _state.value
+        val cleanText = stripAttachmentDisplayHeader(text).ifBlank { text.trim() }
+        val mergedDraft = if (cur.inputDraft.isBlank()) cleanText else "$cleanText\n${cur.inputDraft}"
+
+        if (cur.controlMode == ControlMode.REMOTE) {
+            val uuid = cur.remoteSelectedInstanceUuid
+            val cid = cur.remoteSelectedCascadeId
+            if (itemId.startsWith("remote-opt-")) {
+                pendingRemoteDraftSendToken = null
+                peekBucket(uuid, cid)?.let { b ->
+                    b.timeline = b.timeline.filterNot { it.id == itemId }
+                }
+                _state.update { s ->
+                    s.copy(
+                        remoteTimeline = s.remoteTimeline.filterNot { it.id == itemId },
+                        inputDraft = mergedDraft,
+                        bannerMessage = "已撤回消息至输入框"
+                    )
+                }
+                return
+            }
+            if (uuid.isNullOrBlank() || cid.isNullOrBlank()) {
+                _state.update { it.copy(inputDraft = mergedDraft, bannerMessage = "已填入输入框") }
+                return
+            }
+            val sess = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
+            val wasRunning = sess?.isRunning == true || cur.remoteIsSending
+            val msgIdx = cur.remoteTimeline.indexOfLast { it.id == itemId }
+            val isOnlyTurn = cur.remoteWindowStartIndex == 0 &&
+                msgIdx >= 0 &&
+                cur.remoteTimeline.take(msgIdx).none { it is ChatTimelineItem.UserParagraph }
+
+            scope.launch {
+                if (wasRunning) {
+                    AntigravityRemoteClient.cancelSession(uuid, cid)
+                }
+                if (isOnlyTurn) {
+                    val delRes = AntigravityRemoteClient.deleteSession(uuid, cid)
+                    if (delRes.isSuccess) {
+                        remoteSessionBuckets.remove(RemoteSessionKey(uuid, cid))
+                        cancelActiveRemoteViewJobs()
+                        _state.update { s ->
+                            val stillViewing = s.remoteSelectedInstanceUuid == uuid && s.remoteSelectedCascadeId == cid
+                            s.copy(
+                                remoteSessions = s.remoteSessions.filterNot { it.cascadeId == cid },
+                                remoteSelectedCascadeId = if (stillViewing) null else s.remoteSelectedCascadeId,
+                                remoteTimeline = if (stillViewing) emptyList() else s.remoteTimeline,
+                                remoteContextWindow = if (stillViewing) null else s.remoteContextWindow,
+                                remoteTurnUsage = if (stillViewing) null else s.remoteTurnUsage,
+                                remoteSessionUsage = if (stillViewing) null else s.remoteSessionUsage,
+                                remoteBackgroundTasks = if (stillViewing) emptyList() else s.remoteBackgroundTasks,
+                                remotePendingApprovals = if (stillViewing) emptyList() else s.remotePendingApprovals,
+                                remoteWindowStartIndex = if (stillViewing) 0 else s.remoteWindowStartIndex,
+                                remoteWindowEndIndex = if (stillViewing) 0 else s.remoteWindowEndIndex,
+                                remoteIsSending = false,
+                                remoteActiveTurnStartedAtMs = null,
+                                inputDraft = mergedDraft,
+                                bannerMessage = "已撤回消息至输入框"
+                            )
+                        }
+                        return@launch
+                    }
+                }
+                _state.update { s ->
+                    s.copy(
+                        remoteIsSending = false,
+                        remoteActiveTurnStartedAtMs = if (wasRunning) null else s.remoteActiveTurnStartedAtMs,
+                        inputDraft = mergedDraft,
+                        bannerMessage = if (wasRunning) "已停止当前执行，原文已退回输入框" else "原文已退回输入框"
+                    )
+                }
+                if (wasRunning) {
+                    refreshRemoteSessionsSilent(uuid)
+                    loadRemoteSteps(uuid, cid, showSpinner = false, incremental = true)
+                }
+            }
+            return
+        }
+
+        // Local mode recall
+        val sid = cur.currentSessionId
+        val isActiveHere = cur.activeTurn.isActive &&
+            (cur.activeTurn.sessionId == null || cur.activeTurn.sessionId == sid)
+        if (isActiveHere) {
+            suppressAutoQueueDrain = true
+            wsClient.sendEmergencyStop(forceKillGroup = false, sessionId = sid)
+        }
+        val msgIdx = cur.timeline.indexOfLast { it.id == itemId }
+        val isOnlyTurn = msgIdx >= 0 && cur.timeline.take(msgIdx).none { it is ChatTimelineItem.UserParagraph }
+
+        if (isOnlyTurn) {
+            if (!sid.isNullOrBlank()) {
+                scope.launch {
+                    preferencesRepository.markSessionDeleted(sid)
+                    runCatching { runtimeManager.deleteSessionFiles(sid) }
+                }
+                sessionPolicyModes.remove(sid)
+            }
+            activePolicyMode = RiskPolicyMode.ASK
+            _state.update { s ->
+                s.copy(
+                    currentSessionId = null,
+                    awaitingNewSessionId = false,
+                    loadingLocalSessionId = null,
+                    timeline = emptyList(),
+                    contextWindow = null,
+                    turnUsage = null,
+                    sessionUsage = null,
+                    sessions = if (!sid.isNullOrBlank()) s.sessions.filterNot { it.sessionId == sid } else s.sessions,
+                    sessionTimelines = if (!sid.isNullOrBlank()) s.sessionTimelines - sid else s.sessionTimelines,
+                    inputDraft = mergedDraft,
+                    bannerMessage = "已撤回消息至输入框"
+                )
+            }
+        } else if (isLatestUserMessage && msgIdx >= 0) {
+            val truncated = cur.timeline.take(msgIdx)
+            _state.update { s ->
+                s.copy(
+                    timeline = truncated,
+                    sessionTimelines = if (!sid.isNullOrBlank()) s.sessionTimelines + (sid to truncated) else s.sessionTimelines,
+                    inputDraft = mergedDraft,
+                    bannerMessage = if (isActiveHere) "已停止当前执行，消息已撤回至输入框" else "已将消息退回输入框"
+                )
+            }
+        } else {
+            _state.update { s ->
+                s.copy(
+                    inputDraft = mergedDraft,
+                    bannerMessage = "已填入输入框"
+                )
+            }
+        }
+    }
+
+    private fun handleEditAndResendUserMessage(
+        itemId: String,
+        originalText: String,
+        editedText: String,
+        isLatestUserMessage: Boolean
+    ) {
+        val cleaned = editedText.trim()
+        if (cleaned.isEmpty()) return
+        val cur = _state.value
+
+        if (cur.controlMode == ControlMode.REMOTE) {
+            val uuid = cur.remoteSelectedInstanceUuid ?: return
+            val cid = cur.remoteSelectedCascadeId
+            val sess = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
+            val wasRunning = sess?.isRunning == true || cur.remoteIsSending
+            val msgIdx = cur.remoteTimeline.indexOfLast { it.id == itemId }
+            val isOnlyTurn = cid != null &&
+                cur.remoteWindowStartIndex == 0 &&
+                msgIdx >= 0 &&
+                cur.remoteTimeline.take(msgIdx).none { it is ChatTimelineItem.UserParagraph }
+
+            scope.launch {
+                if (wasRunning && !cid.isNullOrBlank()) {
+                    AntigravityRemoteClient.cancelSession(uuid, cid)
+                }
+                if (isOnlyTurn && cid != null) {
+                    val delRes = AntigravityRemoteClient.deleteSession(uuid, cid)
+                    if (delRes.isSuccess) {
+                        remoteSessionBuckets.remove(RemoteSessionKey(uuid, cid))
+                        cancelActiveRemoteViewJobs()
+                        _state.update { s ->
+                            val stillViewing = s.remoteSelectedInstanceUuid == uuid && s.remoteSelectedCascadeId == cid
+                            s.copy(
+                                remoteSessions = s.remoteSessions.filterNot { it.cascadeId == cid },
+                                remoteSelectedCascadeId = if (stillViewing) null else s.remoteSelectedCascadeId,
+                                remoteTimeline = if (stillViewing) emptyList() else s.remoteTimeline,
+                                remoteContextWindow = if (stillViewing) null else s.remoteContextWindow,
+                                remoteTurnUsage = if (stillViewing) null else s.remoteTurnUsage,
+                                remoteSessionUsage = if (stillViewing) null else s.remoteSessionUsage,
+                                remoteBackgroundTasks = if (stillViewing) emptyList() else s.remoteBackgroundTasks,
+                                remotePendingApprovals = if (stillViewing) emptyList() else s.remotePendingApprovals,
+                                remoteWindowStartIndex = if (stillViewing) 0 else s.remoteWindowStartIndex,
+                                remoteWindowEndIndex = if (stillViewing) 0 else s.remoteWindowEndIndex,
+                                remoteIsSending = false,
+                                remoteActiveTurnStartedAtMs = null
+                            )
+                        }
+                        sendRemotePrompt(
+                            overrideText = cleaned,
+                            overrideAttachments = emptyList(),
+                            targetCascadeId = null,
+                            forceImmediate = true
+                        )
+                        return@launch
+                    }
+                }
+                if (wasRunning) {
+                    kotlinx.coroutines.delay(260L)
+                }
+                sendRemotePrompt(
+                    overrideText = cleaned,
+                    overrideAttachments = emptyList(),
+                    targetCascadeId = cid,
+                    forceImmediate = true
+                )
+            }
+            return
+        }
+
+        // Local mode edit & resend
+        val sid = cur.currentSessionId
+        val isActiveHere = cur.activeTurn.isActive &&
+            (cur.activeTurn.sessionId == null || cur.activeTurn.sessionId == sid)
+        val msgIdx = cur.timeline.indexOfLast { it.id == itemId }
+        val isOnlyTurn = msgIdx >= 0 && cur.timeline.take(msgIdx).none { it is ChatTimelineItem.UserParagraph }
+
+        if (isOnlyTurn) {
+            if (!sid.isNullOrBlank()) {
+                scope.launch {
+                    preferencesRepository.markSessionDeleted(sid)
+                    runCatching { runtimeManager.deleteSessionFiles(sid) }
+                }
+                sessionPolicyModes.remove(sid)
+            }
+            _state.update { s ->
+                s.copy(
+                    currentSessionId = null,
+                    awaitingNewSessionId = false,
+                    loadingLocalSessionId = null,
+                    timeline = emptyList(),
+                    contextWindow = null,
+                    turnUsage = null,
+                    sessionUsage = null,
+                    sessions = if (!sid.isNullOrBlank()) s.sessions.filterNot { it.sessionId == sid } else s.sessions,
+                    sessionTimelines = if (!sid.isNullOrBlank()) s.sessionTimelines - sid else s.sessionTimelines
+                )
+            }
+            if (isActiveHere) {
+                pendingImmediateLocalPrompt = QueuedFollowUpPrompt(
+                    id = "edit-${UUID.randomUUID()}",
+                    text = cleaned,
+                    attachments = emptyList(),
+                    mode = ControlMode.LOCAL,
+                    sessionId = null
+                )
+                suppressAutoQueueDrain = true
+                wsClient.sendEmergencyStop(forceKillGroup = false, sessionId = sid)
+            } else {
+                dispatchLocalPromptNow(
+                    rawText = cleaned,
+                    attachments = emptyList(),
+                    targetSessionId = null
+                )
+            }
+        } else {
+            if (isLatestUserMessage && msgIdx >= 0) {
+                val truncated = cur.timeline.take(msgIdx)
+                _state.update { s ->
+                    s.copy(
+                        timeline = truncated,
+                        sessionTimelines = if (!sid.isNullOrBlank()) s.sessionTimelines + (sid to truncated) else s.sessionTimelines
+                    )
+                }
+            }
+            if (isActiveHere) {
+                pendingImmediateLocalPrompt = QueuedFollowUpPrompt(
+                    id = "edit-${UUID.randomUUID()}",
+                    text = cleaned,
+                    attachments = emptyList(),
+                    mode = ControlMode.LOCAL,
+                    sessionId = sid
+                )
+                suppressAutoQueueDrain = true
+                wsClient.sendEmergencyStop(forceKillGroup = false, sessionId = sid)
+            } else {
+                dispatchLocalPromptNow(
+                    rawText = cleaned,
+                    attachments = emptyList(),
+                    targetSessionId = sid
+                )
+            }
+        }
     }
 
     private fun openRemoteBackgroundStepOutput(
@@ -4458,6 +4926,7 @@ class AgydViewModel(
         if (_state.value.remoteSessionConfig.availableModels.isEmpty()) {
             loadRemoteModelCatalog(instanceUuid)
         }
+        val selectedBeforeFetch = _state.value.remoteSelectedCascadeId
         remoteSessionsJob = scope.launch {
             _state.update {
                 it.copy(
@@ -4469,35 +4938,46 @@ class AgydViewModel(
             AntigravityRemoteClient.listSessions(instanceUuid)
                 .onSuccess { list ->
                     val cur = _state.value
+                    if (cur.remoteSelectedInstanceUuid != instanceUuid) {
+                        return@onSuccess
+                    }
                     val prevCid = cur.remoteSelectedCascadeId
-                    val nextCid = if (prevCid != null && list.any { it.cascadeId == prevCid }) {
-                        prevCid
-                    } else {
-                        list.firstOrNull()?.cascadeId
+                    val userExplicitlySwitchedDuringFetch = prevCid != null && prevCid != selectedBeforeFetch
+                    val nextCid = when {
+                        userExplicitlySwitchedDuringFetch -> prevCid
+                        prevCid != null && list.any { it.cascadeId == prevCid } -> prevCid
+                        else -> list.firstOrNull()?.cascadeId
                     }
                     val initialApprovals = nextCid?.let { cid ->
                         val waiting = list.firstOrNull { it.cascadeId == cid }?.waitingInteractions.orEmpty()
                         syncRemotePendingInteractions(cid, waiting)
                     }.orEmpty()
+                    val existingBucket = peekBucket(instanceUuid, nextCid)
                     val alreadyLoadedSame = nextCid != null &&
                         nextCid == prevCid &&
-                        (cur.remoteTimeline.isNotEmpty() || remoteStepsByIndex.isNotEmpty())
-                    val hasCachedNext = nextCid != null && !alreadyLoadedSame && remoteSessionCache.containsKey(nextCid)
+                        (cur.remoteTimeline.isNotEmpty() || existingBucket?.stepsByIndex?.isNotEmpty() == true)
+                    val hasCachedNext = nextCid != null &&
+                        !alreadyLoadedSame &&
+                        (existingBucket != null && (existingBucket.stepsByIndex.isNotEmpty() || existingBucket.timeline.isNotEmpty()))
                     val needsInitialStepsFetch = nextCid != null && !alreadyLoadedSame && !hasCachedNext
 
                     _state.update { s ->
-                        s.copy(
-                            remoteSessions = list,
-                            remoteSelectedCascadeId = nextCid,
-                            remotePendingApprovals = initialApprovals,
-                            remoteIsLoadingSessions = false,
-                            remoteIsLoadingSteps = if (needsInitialStepsFetch) true else s.remoteIsLoadingSteps,
-                            remoteIsLoading = s.remoteIsLoadingHosts || needsInitialStepsFetch || s.remoteIsLoadingSteps
-                        )
+                        if (s.remoteSelectedInstanceUuid != instanceUuid) {
+                            s
+                        } else {
+                            s.copy(
+                                remoteSessions = list,
+                                remoteSelectedCascadeId = nextCid,
+                                remotePendingApprovals = initialApprovals,
+                                remoteIsLoadingSessions = false,
+                                remoteIsLoadingSteps = if (needsInitialStepsFetch) true else s.remoteIsLoadingSteps,
+                                remoteIsLoading = s.remoteIsLoadingHosts || needsInitialStepsFetch || s.remoteIsLoadingSteps
+                            )
+                        }
                     }
                     if (nextCid != null) {
                         if (hasCachedNext) {
-                            restoreRemoteSessionSnapshot(nextCid, closeDrawer = false)
+                            projectRemoteBucketToUi(instanceUuid, nextCid, closeDrawer = false)
                         }
                         loadRemoteSteps(
                             instanceUuid = instanceUuid,
@@ -4511,7 +4991,8 @@ class AgydViewModel(
                         loadRemoteSessionUsage(instanceUuid, nextCid, force = false)
                     } else {
                         _state.update {
-                            it.copy(
+                            if (it.remoteSelectedInstanceUuid != instanceUuid) it
+                            else it.copy(
                                 remoteTimeline = emptyList(),
                                 remoteContextWindow = null,
                                 remoteTurnUsage = null,
@@ -4524,7 +5005,8 @@ class AgydViewModel(
                 }
                 .onFailure { err ->
                     _state.update {
-                        it.copy(
+                        if (it.remoteSelectedInstanceUuid != instanceUuid) it
+                        else it.copy(
                             remoteIsLoadingSessions = false,
                             remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSteps,
                             remoteError = err.message ?: "加载远程会话列表失败"
@@ -4784,7 +5266,6 @@ class AgydViewModel(
         remoteArtifactsJob?.cancel()
         remoteFileSizeProbeJob?.cancel()
         if (uuid.isNullOrBlank() || cid.isNullOrBlank()) {
-            remoteArtifactContentCache = emptyMap()
             _state.update { it.copy(remoteWorkspaceArtifacts = emptyList(), remoteIsLoadingArtifacts = false) }
             return
         }
@@ -4792,27 +5273,30 @@ class AgydViewModel(
             _state.update { it.copy(remoteIsLoadingArtifacts = true) }
             val snapResult = AntigravityRemoteClient.getSessionArtifacts(uuid, cid)
             val snap = snapResult.getOrNull()
+            val bucket = bucketFor(uuid, cid)
             val latest = _state.value
-            if (latest.remoteSelectedInstanceUuid != uuid || latest.remoteSelectedCascadeId != cid) {
-                return@launch
-            }
             val selectedSess = latest.remoteSessions.firstOrNull { it.cascadeId == cid }
+            val sessionTimeline = if (latest.remoteSelectedInstanceUuid == uuid && latest.remoteSelectedCascadeId == cid) {
+                latest.remoteTimeline
+            } else {
+                bucket.timeline
+            }
             val merged = linkedMapOf<String, WorkspaceArtifactItem>()
             snap?.items?.forEach { item ->
                 val normKey = AntigravityRemoteClient.normalizePathForMatch(item.path)
                 if (normKey.isNotBlank()) {
                     val resolvedSize = if (item.sizeBytes >= 0L) {
-                        remoteFileSizeCache[normKey] = item.sizeBytes
+                        bucket.fileSizeCache[normKey] = item.sizeBytes
                         item.sizeBytes
                     } else {
-                        remoteFileSizeCache[normKey] ?: -1L
+                        bucket.fileSizeCache[normKey] ?: -1L
                     }
                     merged[normKey] = item.copy(sizeBytes = resolvedSize)
                 }
             }
             // Also surface files touched or edited strictly inside THIS remote session's timeline,
             // deduplicating cleanly against GetArtifactSnapshots via normalized paths.
-            latest.remoteTimeline
+            sessionTimeline
                 .filterIsInstance<ChatTimelineItem.ToolCard>()
                 .forEach { card ->
                     val rawPath = card.fileEditPath
@@ -4822,7 +5306,7 @@ class AgydViewModel(
                     val normKey = decoded?.let { AntigravityRemoteClient.normalizePathForMatch(it) }.orEmpty()
                     if (!decoded.isNullOrBlank() && normKey.isNotBlank() && normKey !in merged) {
                         val fileName = decoded.replace('\\', '/').substringAfterLast('/').ifBlank { decoded }
-                        val knownSize = remoteFileSizeCache[normKey] ?: -1L
+                        val knownSize = bucket.fileSizeCache[normKey] ?: -1L
                         merged[normKey] = WorkspaceArtifactItem(
                             name = fileName,
                             path = decoded,
@@ -4832,13 +5316,12 @@ class AgydViewModel(
                         )
                     }
                 }
-            val nextContentCache = LinkedHashMap<String, String>(remoteArtifactContentCache)
             snap?.inlineContents?.forEach { (k, v) ->
-                nextContentCache[k] = v
-                nextContentCache[AntigravityRemoteClient.normalizePathForMatch(k)] = v
+                bucket.artifactContentCache[k] = v
+                bucket.artifactContentCache[AntigravityRemoteClient.normalizePathForMatch(k)] = v
             }
-            remoteArtifactContentCache = nextContentCache
             val initialList = merged.values.toList()
+            bucket.workspaceArtifacts = initialList
             _state.update { s ->
                 if (s.remoteSelectedInstanceUuid != uuid || s.remoteSelectedCascadeId != cid) {
                     s
@@ -4873,34 +5356,29 @@ class AgydViewModel(
                             }.map { it.await() }
                         }
                         val sizeUpdates = mutableMapOf<String, Long>()
-                        val contentUpdates = mutableMapOf<String, String>()
                         probed.forEach { (itemPath, res) ->
                             val sz = res?.totalBytes
                             if (sz != null && sz >= 0L) {
                                 val nk = AntigravityRemoteClient.normalizePathForMatch(itemPath)
-                                remoteFileSizeCache[nk] = sz
+                                bucket.fileSizeCache[nk] = sz
                                 sizeUpdates[nk] = sz
                                 if (!res.isBinary && !res.text.isNullOrEmpty()) {
-                                    contentUpdates[itemPath] = res.text
-                                    contentUpdates[nk] = res.text
+                                    bucket.artifactContentCache[itemPath] = res.text
+                                    bucket.artifactContentCache[nk] = res.text
                                 }
                             }
                         }
-                        if (contentUpdates.isNotEmpty()) {
-                            remoteArtifactContentCache = remoteArtifactContentCache + contentUpdates
-                        }
                         if (sizeUpdates.isNotEmpty()) {
+                            bucket.workspaceArtifacts = bucket.workspaceArtifacts.map { art ->
+                                val nk = AntigravityRemoteClient.normalizePathForMatch(art.path)
+                                val sz = sizeUpdates[nk]
+                                if (sz != null) art.copy(sizeBytes = sz) else art
+                            }
                             _state.update { s ->
                                 if (s.remoteSelectedInstanceUuid != uuid || s.remoteSelectedCascadeId != cid) {
                                     s
                                 } else {
-                                    s.copy(
-                                        remoteWorkspaceArtifacts = s.remoteWorkspaceArtifacts.map { art ->
-                                            val nk = AntigravityRemoteClient.normalizePathForMatch(art.path)
-                                            val sz = sizeUpdates[nk]
-                                            if (sz != null) art.copy(sizeBytes = sz) else art
-                                        }
-                                    )
+                                    s.copy(remoteWorkspaceArtifacts = bucket.workspaceArtifacts)
                                 }
                             }
                         }
@@ -4946,7 +5424,8 @@ class AgydViewModel(
         timeline: List<ChatTimelineItem>,
         path: String,
         sourceCardId: String? = null,
-        allowRemoteCache: Boolean = true
+        allowRemoteCache: Boolean = true,
+        remoteDiffsByPath: Map<String, RemoteTrajectoryFileDiff> = emptyMap()
     ): Triple<List<FileDiffLine>, Int, Int> {
         val editCards = timeline.filterIsInstance<ChatTimelineItem.ToolCard>()
             .filter { !it.fileEditPath.isNullOrBlank() }
@@ -4969,12 +5448,12 @@ class AgydViewModel(
             return Triple(withLines.fileEditDiffLines, withLines.fileEditAddedLines, withLines.fileEditRemovedLines)
         }
 
-        // 3. Fallback to trajectory-level diff cache (Remote mode only).
-        if (allowRemoteCache) {
+        // 3. Fallback to trajectory-level diff cache strictly scoped to this remote session's bucket.
+        if (allowRemoteCache && remoteDiffsByPath.isNotEmpty()) {
             val targetNorm = AntigravityRemoteClient.normalizePathForMatch(path)
-            val remoteCached = remoteFileDiffsByPath[targetNorm]
-                ?: remoteFileDiffsByPath.entries.firstOrNull { (k, _) ->
-                    pathsMatchStrictly(k, targetNorm, allowUniqueBasename = true, allKeys = remoteFileDiffsByPath.keys)
+            val remoteCached = remoteDiffsByPath[targetNorm]
+                ?: remoteDiffsByPath.entries.firstOrNull { (k, _) ->
+                    pathsMatchStrictly(k, targetNorm, allowUniqueBasename = true, allKeys = remoteDiffsByPath.keys)
                 }?.value
             if (remoteCached != null && remoteCached.diffLines.isNotEmpty()) {
                 val mapped = remoteCached.diffLines.map { dl ->
@@ -5001,6 +5480,7 @@ class AgydViewModel(
         val cur = _state.value
         val uuid = cur.remoteSelectedInstanceUuid ?: return
         val cid = cur.remoteSelectedCascadeId ?: return
+        val bucket = bucketFor(uuid, cid)
         val selectedSess = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
         val cleanPath = AntigravityRemoteClient.decodeFileUriToPath(path)
         val normKey = AntigravityRemoteClient.normalizePathForMatch(cleanPath)
@@ -5013,7 +5493,8 @@ class AgydViewModel(
             timeline = cur.remoteTimeline,
             path = cleanPath,
             sourceCardId = sourceCardId,
-            allowRemoteCache = true
+            allowRemoteCache = true,
+            remoteDiffsByPath = bucket.fileDiffsByPath
         )
 
         fun launchOnDemandDiffFetchIfNeeded() {
@@ -5022,17 +5503,26 @@ class AgydViewModel(
                 AntigravityRemoteClient.getTrajectoryFileDiffs(uuid, cid).onSuccess { diffs ->
                     if (diffs.isEmpty()) return@onSuccess
                     diffs.forEach { d ->
-                        remoteFileDiffsByPath[AntigravityRemoteClient.normalizePathForMatch(d.path)] = d
+                        bucket.fileDiffsByPath[AntigravityRemoteClient.normalizePathForMatch(d.path)] = d
+                    }
+                    val latestState = _state.value
+                    if (latestState.remoteSelectedInstanceUuid != uuid || latestState.remoteSelectedCascadeId != cid) {
+                        return@onSuccess
                     }
                     val refreshed = findLatestDiffForPath(
-                        timeline = _state.value.remoteTimeline,
+                        timeline = latestState.remoteTimeline,
                         path = cleanPath,
                         sourceCardId = sourceCardId,
-                        allowRemoteCache = true
+                        allowRemoteCache = true,
+                        remoteDiffsByPath = bucket.fileDiffsByPath
                     )
                     if (refreshed.first.isNotEmpty()) {
                         _state.update { s ->
-                            if (s.previewArtifactPath == cleanPath && s.previewArtifactDiffLines.isEmpty()) {
+                            if (s.remoteSelectedInstanceUuid == uuid &&
+                                s.remoteSelectedCascadeId == cid &&
+                                s.previewArtifactPath == cleanPath &&
+                                s.previewArtifactDiffLines.isEmpty()
+                            ) {
                                 s.copy(
                                     previewArtifactDiffLines = refreshed.first,
                                     previewArtifactAddedLines = refreshed.second,
@@ -5046,9 +5536,9 @@ class AgydViewModel(
         }
 
         val cached = if (forceFresh) null else (
-            remoteArtifactContentCache[cleanPath]
-                ?: remoteArtifactContentCache[path]
-                ?: remoteArtifactContentCache[normKey]
+            bucket.artifactContentCache[cleanPath]
+                ?: bucket.artifactContentCache[path]
+                ?: bucket.artifactContentCache[normKey]
             )
         if (!cached.isNullOrBlank()) {
             _state.update {
@@ -5098,61 +5588,70 @@ class AgydViewModel(
             res.onSuccess { fileRes ->
                 val actualBytes = fileRes.totalBytes
                 if (actualBytes != null && actualBytes >= 0L && normKey.isNotBlank()) {
-                    remoteFileSizeCache[normKey] = actualBytes
+                    bucket.fileSizeCache[normKey] = actualBytes
                 }
                 if (!fileRes.isBinary && !fileRes.text.isNullOrEmpty() && !cleanPath.endsWith(".log", ignoreCase = true)) {
-                    remoteArtifactContentCache = remoteArtifactContentCache + mapOf(
-                        cleanPath to fileRes.text,
-                        normKey to fileRes.text
-                    )
+                    bucket.artifactContentCache[cleanPath] = fileRes.text
+                    bucket.artifactContentCache[normKey] = fileRes.text
                 }
             }
             _state.update { s ->
-                val updatedArtifacts = res.getOrNull()?.totalBytes?.takeIf { it >= 0L }?.let { actualBytes ->
-                    s.remoteWorkspaceArtifacts.map { art ->
-                        if (AntigravityRemoteClient.normalizePathForMatch(art.path) == normKey) {
-                            art.copy(sizeBytes = actualBytes)
-                        } else art
-                    }
-                } ?: s.remoteWorkspaceArtifacts
-
-                if (s.previewArtifactPath != cleanPath) {
-                    s.copy(remoteWorkspaceArtifacts = updatedArtifacts)
+                if (s.remoteSelectedInstanceUuid != uuid || s.remoteSelectedCascadeId != cid) {
+                    s
                 } else {
-                    res.fold(
-                        onSuccess = { fileRes ->
-                            if (isImage && fileRes.bytes != null && fileRes.bytes.isNotEmpty()) {
-                                s.copy(
-                                    remoteWorkspaceArtifacts = updatedArtifacts,
-                                    previewArtifactImageBytes = fileRes.bytes,
-                                    previewArtifactContent = ""
-                                )
-                            } else if (fileRes.isBinary) {
-                                val kb = ((fileRes.totalBytes ?: fileRes.bytes?.size?.toLong() ?: 0L) / 1024L)
-                                s.copy(
-                                    remoteWorkspaceArtifacts = updatedArtifacts,
-                                    previewArtifactContent = "(二进制文件，约 $kb KB，不支持文本预览)",
-                                    previewArtifactImageBytes = null
-                                )
-                            } else {
-                                val loadedText = fileRes.text?.takeIf { it.isNotEmpty() } ?: "(空文件)"
-                                if (s.previewArtifactDiffLines.isEmpty() && !fileRes.text.isNullOrEmpty()) {
-                                    val targetCard = resolveTargetEditCard(s.remoteTimeline, cleanPath, sourceCardId)
-                                    val shouldSynthesizeCreate = targetCard != null &&
-                                        targetCard.fileEditIsCreate &&
-                                        targetCard.fileEditRemovedLines == 0
-                                    if (shouldSynthesizeCreate) {
-                                        val fileLines = fileRes.text.lines()
-                                        val synthesized = listOf(FileDiffLine(DiffLineKind.HUNK, "@@ 新建文件（共 ${fileLines.size} 行）@@")) +
-                                            fileLines.take(300).map { FileDiffLine(DiffLineKind.ADDED, it) } +
-                                            if (fileLines.size > 300) listOf(FileDiffLine(DiffLineKind.HUNK, "… 共 ${fileLines.size} 行（已截取前 300 行）")) else emptyList()
-                                        s.copy(
-                                            remoteWorkspaceArtifacts = updatedArtifacts,
-                                            previewArtifactContent = loadedText,
-                                            previewArtifactImageBytes = null,
-                                            previewArtifactDiffLines = synthesized,
-                                            previewArtifactAddedLines = fileLines.size
-                                        )
+                    val updatedArtifacts = res.getOrNull()?.totalBytes?.takeIf { it >= 0L }?.let { actualBytes ->
+                        s.remoteWorkspaceArtifacts.map { art ->
+                            if (AntigravityRemoteClient.normalizePathForMatch(art.path) == normKey) {
+                                art.copy(sizeBytes = actualBytes)
+                            } else art
+                        }
+                    } ?: s.remoteWorkspaceArtifacts
+                    bucket.workspaceArtifacts = updatedArtifacts
+
+                    if (s.previewArtifactPath != cleanPath) {
+                        s.copy(remoteWorkspaceArtifacts = updatedArtifacts)
+                    } else {
+                        res.fold(
+                            onSuccess = { fileRes ->
+                                if (isImage && fileRes.bytes != null && fileRes.bytes.isNotEmpty()) {
+                                    s.copy(
+                                        remoteWorkspaceArtifacts = updatedArtifacts,
+                                        previewArtifactImageBytes = fileRes.bytes,
+                                        previewArtifactContent = ""
+                                    )
+                                } else if (fileRes.isBinary) {
+                                    val kb = ((fileRes.totalBytes ?: fileRes.bytes?.size?.toLong() ?: 0L) / 1024L)
+                                    s.copy(
+                                        remoteWorkspaceArtifacts = updatedArtifacts,
+                                        previewArtifactContent = "(二进制文件，约 $kb KB，不支持文本预览)",
+                                        previewArtifactImageBytes = null
+                                    )
+                                } else {
+                                    val loadedText = fileRes.text?.takeIf { it.isNotEmpty() } ?: "(空文件)"
+                                    if (s.previewArtifactDiffLines.isEmpty() && !fileRes.text.isNullOrEmpty()) {
+                                        val targetCard = resolveTargetEditCard(s.remoteTimeline, cleanPath, sourceCardId)
+                                        val shouldSynthesizeCreate = targetCard != null &&
+                                            targetCard.fileEditIsCreate &&
+                                            targetCard.fileEditRemovedLines == 0
+                                        if (shouldSynthesizeCreate) {
+                                            val fileLines = fileRes.text.lines()
+                                            val synthesized = listOf(FileDiffLine(DiffLineKind.HUNK, "@@ 新建文件（共 ${fileLines.size} 行）@@")) +
+                                                fileLines.take(300).map { FileDiffLine(DiffLineKind.ADDED, it) } +
+                                                if (fileLines.size > 300) listOf(FileDiffLine(DiffLineKind.HUNK, "… 共 ${fileLines.size} 行（已截取前 300 行）")) else emptyList()
+                                            s.copy(
+                                                remoteWorkspaceArtifacts = updatedArtifacts,
+                                                previewArtifactContent = loadedText,
+                                                previewArtifactImageBytes = null,
+                                                previewArtifactDiffLines = synthesized,
+                                                previewArtifactAddedLines = fileLines.size
+                                            )
+                                        } else {
+                                            s.copy(
+                                                remoteWorkspaceArtifacts = updatedArtifacts,
+                                                previewArtifactContent = loadedText,
+                                                previewArtifactImageBytes = null
+                                            )
+                                        }
                                     } else {
                                         s.copy(
                                             remoteWorkspaceArtifacts = updatedArtifacts,
@@ -5160,23 +5659,17 @@ class AgydViewModel(
                                             previewArtifactImageBytes = null
                                         )
                                     }
-                                } else {
-                                    s.copy(
-                                        remoteWorkspaceArtifacts = updatedArtifacts,
-                                        previewArtifactContent = loadedText,
-                                        previewArtifactImageBytes = null
-                                    )
                                 }
+                            },
+                            onFailure = { err ->
+                                s.copy(
+                                    remoteWorkspaceArtifacts = updatedArtifacts,
+                                    previewArtifactContent = "读取远程文件失败：${err.message ?: "未知错误"}",
+                                    previewArtifactImageBytes = null
+                                )
                             }
-                        },
-                        onFailure = { err ->
-                            s.copy(
-                                remoteWorkspaceArtifacts = updatedArtifacts,
-                                previewArtifactContent = "读取远程文件失败：${err.message ?: "未知错误"}",
-                                previewArtifactImageBytes = null
-                            )
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -5232,27 +5725,18 @@ class AgydViewModel(
         }
     }
 
-    private fun clearRemoteStepWindowCache() {
-        remoteOlderStepsJob?.cancel()
-        remoteOlderStepsJob = null
-        remoteDiffsJob?.cancel()
-        remoteDiffsJob = null
-        remoteFileSizeProbeJob?.cancel()
-        remoteFileSizeProbeJob = null
-        remoteStepsByIndex.clear()
-        remoteFileDiffsByPath.clear()
-        remoteFileSizeCache.clear()
-    }
-
-    private fun enrichStepWithTrajectoryDiff(step: RemoteMessageStep): RemoteMessageStep {
+    private fun enrichStepWithTrajectoryDiff(
+        step: RemoteMessageStep,
+        diffsByPath: Map<String, RemoteTrajectoryFileDiff>
+    ): RemoteMessageStep {
         val rawPath = step.fileEditPath?.trim()?.takeIf { it.isNotBlank() } ?: return step
         if (step.fileEditDiffLines.isNotEmpty() && (step.fileEditAddedLines > 0 || step.fileEditRemovedLines > 0)) {
             return step
         }
         val key = AntigravityRemoteClient.normalizePathForMatch(rawPath)
-        val diff = remoteFileDiffsByPath[key]
-            ?: remoteFileDiffsByPath.entries.firstOrNull { (k, _) ->
-                pathsMatchStrictly(k, key, allowUniqueBasename = true, allKeys = remoteFileDiffsByPath.keys)
+        val diff = diffsByPath[key]
+            ?: diffsByPath.entries.firstOrNull { (k, _) ->
+                pathsMatchStrictly(k, key, allowUniqueBasename = true, allKeys = diffsByPath.keys)
             }?.value
             ?: return step
         if (step.fileEditDiffLines.isNotEmpty()) {
@@ -5290,16 +5774,17 @@ class AgydViewModel(
             AntigravityRemoteClient.getTrajectoryFileDiffs(instanceUuid, cascadeId)
                 .onSuccess { diffs ->
                     if (diffs.isEmpty()) return@onSuccess
-                    val cur = _state.value
-                    if (cur.remoteSelectedInstanceUuid != instanceUuid || cur.remoteSelectedCascadeId != cascadeId) {
-                        return@onSuccess
-                    }
+                    val bucket = bucketFor(instanceUuid, cascadeId)
                     diffs.forEach { d ->
                         val key = AntigravityRemoteClient.normalizePathForMatch(d.path)
-                        remoteFileDiffsByPath[key] = d
+                        bucket.fileDiffsByPath[key] = d
                     }
-                    if (remoteStepsByIndex.isNotEmpty()) {
-                        val enriched = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
+                    if (bucket.stepsByIndex.isNotEmpty()) {
+                        val enriched = bucket.stepsByIndex.values.map {
+                            enrichStepWithTrajectoryDiff(it, bucket.fileDiffsByPath)
+                        }
+                        val mapped = mapRemoteStepsToTimeline(enriched, bucket.timeline)
+                        bucket.timeline = mapped
                         _state.update { latest ->
                             if (latest.remoteSelectedInstanceUuid != instanceUuid || latest.remoteSelectedCascadeId != cascadeId) {
                                 latest
@@ -5355,12 +5840,12 @@ class AgydViewModel(
         val selectedSess = curSnap.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
         val totalSteps = selectedSess?.stepCount ?: 0
         val trajId = selectedSess?.trajectoryId?.ifBlank { cascadeId } ?: cascadeId
-        val prevStart = curSnap.remoteWindowStartIndex
-        val prevEnd = curSnap.remoteWindowEndIndex
+        val targetBucket = peekBucket(instanceUuid, cascadeId)
+        val prevEnd = targetBucket?.windowEndIndex ?: 0
         val useIncrementalTail = incremental &&
             !showSpinner &&
             prevEnd > 0 &&
-            remoteStepsByIndex.isNotEmpty() &&
+            targetBucket?.stepsByIndex?.isNotEmpty() == true &&
             (totalSteps == 0 || totalSteps - prevEnd <= 120)
 
         remoteStepsJob = scope.launch {
@@ -5398,44 +5883,57 @@ class AgydViewModel(
             fetchResult
                 .onSuccess { batch ->
                     val syncTime = System.currentTimeMillis()
+                    val bucket = bucketFor(instanceUuid, cascadeId)
+                    val merged = AgydReducer.mergeRemoteStepWindow(
+                        existing = bucket.stepsByIndex,
+                        batch = batch,
+                        prevWindowStart = bucket.windowStartIndex,
+                        prevWindowEnd = bucket.windowEndIndex
+                    )
+                    bucket.stepsByIndex.clear()
+                    bucket.stepsByIndex.putAll(merged.stepsByIndex)
+                    bucket.windowStartIndex = merged.windowStartIndex
+                    bucket.windowEndIndex = merged.windowEndIndex
+                    if (merged.changed && useIncrementalTail) {
+                        remoteLastActivityAtMs = syncTime
+                    }
+                    val hasUnenrichedEdit = bucket.stepsByIndex.values.any { st ->
+                        !st.fileEditPath.isNullOrBlank() &&
+                            enrichStepWithTrajectoryDiff(st, bucket.fileDiffsByPath).fileEditDiffLines.isEmpty()
+                    }
+                    if (hasUnenrichedEdit && (merged.changed || !useIncrementalTail)) {
+                        loadRemoteTrajectoryFileDiffs(instanceUuid, cascadeId)
+                    }
+                    val orderedSteps = bucket.stepsByIndex.values.map {
+                        enrichStepWithTrajectoryDiff(it, bucket.fileDiffsByPath)
+                    }
                     _state.update { cur ->
-                        if (cur.remoteSelectedInstanceUuid != instanceUuid ||
-                            cur.remoteSelectedCascadeId != cascadeId
-                        ) {
+                        val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
+                        val sessWaiting = activeSess?.waitingInteractions.orEmpty()
+                        val combinedWaiting = (batch.pendingInteractions + sessWaiting)
+                            .distinctBy { it.approval.approvalId }
+                        val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
+                        val mergedBgTasks = mergeRemoteBackgroundTasks(
+                            existing = bucket.backgroundTasks,
+                            batch = batch,
+                            useIncrementalTail = useIncrementalTail,
+                            isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
+                        )
+                        val isCurrentView = cur.remoteSelectedInstanceUuid == instanceUuid &&
+                            cur.remoteSelectedCascadeId == cascadeId
+                        val nextTimeline = mapRemoteStepsToTimeline(
+                            orderedSteps,
+                            if (isCurrentView) cur.remoteTimeline else bucket.timeline
+                        )
+                        bucket.timeline = nextTimeline
+                        bucket.pendingApprovals = approvals
+                        bucket.backgroundTasks = mergedBgTasks
+
+                        if (!isCurrentView) {
                             cur.copy(remoteIsSyncing = false)
                         } else {
-                            val merged = AgydReducer.mergeRemoteStepWindow(
-                                existing = remoteStepsByIndex,
-                                batch = batch,
-                                prevWindowStart = cur.remoteWindowStartIndex,
-                                prevWindowEnd = cur.remoteWindowEndIndex
-                            )
-                            remoteStepsByIndex.clear()
-                            remoteStepsByIndex.putAll(merged.stepsByIndex)
-                            if (merged.changed && useIncrementalTail) {
-                                remoteLastActivityAtMs = syncTime
-                            }
-                            val hasUnenrichedEdit = remoteStepsByIndex.values.any { st ->
-                                !st.fileEditPath.isNullOrBlank() &&
-                                    enrichStepWithTrajectoryDiff(st).fileEditDiffLines.isEmpty()
-                            }
-                            if (hasUnenrichedEdit && (merged.changed || !useIncrementalTail)) {
-                                loadRemoteTrajectoryFileDiffs(instanceUuid, cascadeId)
-                            }
-                            val orderedSteps = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
-                            val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
-                            val sessWaiting = activeSess?.waitingInteractions.orEmpty()
-                            val combinedWaiting = (batch.pendingInteractions + sessWaiting)
-                                .distinctBy { it.approval.approvalId }
-                            val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
-                            val mergedBgTasks = mergeRemoteBackgroundTasks(
-                                existing = cur.remoteBackgroundTasks,
-                                batch = batch,
-                                useIncrementalTail = useIncrementalTail,
-                                isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
-                            )
                             cur.copy(
-                                remoteTimeline = mapRemoteStepsToTimeline(orderedSteps, cur.remoteTimeline),
+                                remoteTimeline = nextTimeline,
                                 remotePendingApprovals = approvals,
                                 remoteBackgroundTasks = mergedBgTasks,
                                 remoteWindowStartIndex = merged.windowStartIndex,
@@ -5452,12 +5950,15 @@ class AgydViewModel(
                 }
                 .onFailure { err ->
                     _state.update {
+                        val isCurrentView = it.remoteSelectedInstanceUuid == instanceUuid &&
+                            it.remoteSelectedCascadeId == cascadeId
                         it.copy(
-                            remoteIsLoadingSteps = false,
-                            remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSessions,
+                            remoteIsLoadingSteps = if (isCurrentView) false else it.remoteIsLoadingSteps,
+                            remoteIsLoading = it.remoteIsLoadingHosts || it.remoteIsLoadingSessions ||
+                                (if (isCurrentView) false else it.remoteIsLoadingSteps),
                             remoteIsSyncing = false,
                             remoteConsecutiveSyncFailures = it.remoteConsecutiveSyncFailures + 1,
-                            remoteError = if (showSpinner) (err.message ?: "加载远程消息失败") else it.remoteError
+                            remoteError = if (showSpinner && isCurrentView) (err.message ?: "加载远程消息失败") else it.remoteError
                         )
                     }
                 }
@@ -5483,21 +5984,33 @@ class AgydViewModel(
                 trajectoryId = trajId
             )
                 .onSuccess { batch ->
+                    val bucket = bucketFor(uuid, cid)
+                    val merged = AgydReducer.mergeRemoteStepWindow(
+                        existing = bucket.stepsByIndex,
+                        batch = batch,
+                        prevWindowStart = bucket.windowStartIndex,
+                        prevWindowEnd = bucket.windowEndIndex
+                    )
+                    bucket.stepsByIndex.clear()
+                    bucket.stepsByIndex.putAll(merged.stepsByIndex)
+                    bucket.windowStartIndex = merged.windowStartIndex
+                    bucket.windowEndIndex = merged.windowEndIndex
+                    val orderedSteps = bucket.stepsByIndex.values.map {
+                        enrichStepWithTrajectoryDiff(it, bucket.fileDiffsByPath)
+                    }
                     _state.update { latest ->
-                        if (latest.remoteSelectedInstanceUuid != uuid || latest.remoteSelectedCascadeId != cid) {
+                        val isCurrentView = latest.remoteSelectedInstanceUuid == uuid &&
+                            latest.remoteSelectedCascadeId == cid
+                        val nextTimeline = mapRemoteStepsToTimeline(
+                            orderedSteps,
+                            if (isCurrentView) latest.remoteTimeline else bucket.timeline
+                        )
+                        bucket.timeline = nextTimeline
+                        if (!isCurrentView) {
                             latest
                         } else {
-                            val merged = AgydReducer.mergeRemoteStepWindow(
-                                existing = remoteStepsByIndex,
-                                batch = batch,
-                                prevWindowStart = latest.remoteWindowStartIndex,
-                                prevWindowEnd = latest.remoteWindowEndIndex
-                            )
-                            remoteStepsByIndex.clear()
-                            remoteStepsByIndex.putAll(merged.stepsByIndex)
-                            val orderedSteps = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
                             latest.copy(
-                                remoteTimeline = mapRemoteStepsToTimeline(orderedSteps, latest.remoteTimeline),
+                                remoteTimeline = nextTimeline,
                                 remoteWindowStartIndex = merged.windowStartIndex,
                                 remoteWindowEndIndex = merged.windowEndIndex,
                                 remoteIsLoadingOlderSteps = false,
@@ -5508,7 +6021,8 @@ class AgydViewModel(
                 }
                 .onFailure { err ->
                     _state.update {
-                        it.copy(
+                        if (it.remoteSelectedInstanceUuid != uuid || it.remoteSelectedCascadeId != cid) it
+                        else it.copy(
                             remoteIsLoadingOlderSteps = false,
                             remoteOlderLoadError = err.message ?: "加载更早消息失败"
                         )
@@ -5568,6 +6082,7 @@ class AgydViewModel(
             it.copy(
                 timeline = if (isViewingTarget) newTimeline else it.timeline,
                 sessionTimelines = nextTimelines,
+                awaitingNewSessionId = if (targetSessionId.isNullOrBlank()) true else it.awaitingNewSessionId,
                 activeTurnStartedAtMs = System.currentTimeMillis(),
                 bannerMessage = null
             )
@@ -5667,8 +6182,10 @@ class AgydViewModel(
         }
         val sendStartedAt = System.currentTimeMillis()
         remoteLastActivityAtMs = sendStartedAt
-        if (existingCid == null) {
-            clearRemoteStepWindowCache()
+        val draftSendToken = if (existingCid == null) {
+            UUID.randomUUID().toString().also { pendingRemoteDraftSendToken = it }
+        } else {
+            null
         }
         val displayBubbleText = if (attachments.isEmpty()) {
             text
@@ -5677,7 +6194,17 @@ class AgydViewModel(
             if (text.isBlank()) header else "$header\n\n$text"
         }
         val optimisticBubbleId = "remote-opt-${UUID.randomUUID()}"
+        val optimisticBubble = ChatTimelineItem.UserParagraph(
+            id = optimisticBubbleId,
+            text = displayBubbleText
+        )
+        if (existingCid != null) {
+            val targetBucket = bucketFor(uuid, existingCid)
+            targetBucket.timeline = targetBucket.timeline + optimisticBubble
+        }
         _state.update {
+            val isViewingTarget = it.remoteSelectedInstanceUuid == uuid &&
+                it.remoteSelectedCascadeId == existingCid
             it.copy(
                 inputDraft = if (overrideText == null) "" else it.inputDraft,
                 remotePendingAttachments = if (overrideAttachments == null) emptyList() else it.remotePendingAttachments,
@@ -5689,10 +6216,7 @@ class AgydViewModel(
                     sendStartedAt
                 },
                 remoteError = null,
-                remoteTimeline = it.remoteTimeline + ChatTimelineItem.UserParagraph(
-                    id = optimisticBubbleId,
-                    text = displayBubbleText
-                )
+                remoteTimeline = if (isViewingTarget) it.remoteTimeline + optimisticBubble else it.remoteTimeline
             )
         }
         scope.launch {
@@ -5700,6 +6224,12 @@ class AgydViewModel(
             for (att in attachments) {
                 val readRes = runtimeManager.readRemoteAttachmentMedia(att)
                 if (readRes.isFailure) {
+                    peekBucket(uuid, existingCid)?.let { b ->
+                        b.timeline = b.timeline.filterNot { item -> item.id == optimisticBubbleId }
+                    }
+                    if (draftSendToken != null && pendingRemoteDraftSendToken == draftSendToken) {
+                        pendingRemoteDraftSendToken = null
+                    }
                     _state.update {
                         it.copy(
                             remoteIsSending = false,
@@ -5715,6 +6245,9 @@ class AgydViewModel(
             }
 
             val cid = existingCid ?: AntigravityRemoteClient.startSession(uuid).getOrElse { err ->
+                if (draftSendToken != null && pendingRemoteDraftSendToken == draftSendToken) {
+                    pendingRemoteDraftSendToken = null
+                }
                 _state.update {
                     it.copy(
                         remoteIsSending = false,
@@ -5726,7 +6259,23 @@ class AgydViewModel(
                 }
                 return@launch
             }
-            _state.update { it.copy(remoteSelectedCascadeId = cid) }
+            if (existingCid == null) {
+                val newBucket = bucketFor(uuid, cid)
+                newBucket.timeline = listOf(optimisticBubble)
+                // Only bind the new cascade to the active screen if the user is STILL on this exact draft!
+                // Never hijack the user away if they switched to another session while StartCascade was in flight.
+                _state.update { s ->
+                    val stillOnThisDraft = s.remoteSelectedInstanceUuid == uuid &&
+                        s.remoteSelectedCascadeId == null &&
+                        pendingRemoteDraftSendToken == draftSendToken
+                    if (stillOnThisDraft) {
+                        pendingRemoteDraftSendToken = null
+                        s.copy(remoteSelectedCascadeId = cid)
+                    } else {
+                        s
+                    }
+                }
+            }
             val resolvedRemoteModel = cur.remoteSelectedModelOverride
                 ?: remoteModelCatalog?.resolveConfig(
                     rawModelOrFamilyKey = cur.remoteSessionConfig.currentModelValue,
@@ -5763,6 +6312,9 @@ class AgydViewModel(
                     startRemotePolling()
                 }
                 .onFailure { err ->
+                    peekBucket(uuid, cid)?.let { b ->
+                        b.timeline = b.timeline.filterNot { item -> item.id == optimisticBubbleId }
+                    }
                     if (isFollowUp) {
                         // Graceful fallback if remote host rejects mid-turn SendUserCascadeMessage:
                         // place into follow-up queue and auto-send as soon as the active run completes.
@@ -5925,14 +6477,14 @@ class AgydViewModel(
                                 val sessionsDeferred = async {
                                     AntigravityRemoteClient.listSessions(uuid, readTimeoutMs = 14_000)
                                 }
-                                val prevEnd = cur.remoteWindowEndIndex
+                                val (prevEnd, hasCachedWindow) = withContext(Dispatchers.Main.immediate) {
+                                    val b = peekBucket(uuid, cid)
+                                    (b?.windowEndIndex ?: 0) to (b?.stepsByIndex?.isNotEmpty() == true)
+                                }
                                 val stepsDeferred = if (!cid.isNullOrBlank()) {
                                     val sel = cur.remoteSessions.firstOrNull { it.cascadeId == cid }
                                     val totalSteps = sel?.stepCount ?: 0
                                     val trajId = sel?.trajectoryId?.ifBlank { cid } ?: cid
-                                    val hasCachedWindow = withContext(Dispatchers.Main.immediate) {
-                                        remoteStepsByIndex.isNotEmpty()
-                                    }
                                     val useIncremental = prevEnd > 0 && hasCachedWindow && (totalSteps == 0 || totalSteps - prevEnd <= 120)
                                     async {
                                         useIncremental to if (useIncremental) {
@@ -6040,46 +6592,59 @@ class AgydViewModel(
     ): Boolean {
         var didChange = false
         val nowMs = System.currentTimeMillis()
+        val bucket = bucketFor(instanceUuid, cascadeId)
+        val merged = AgydReducer.mergeRemoteStepWindow(
+            existing = bucket.stepsByIndex,
+            batch = batch,
+            prevWindowStart = bucket.windowStartIndex,
+            prevWindowEnd = bucket.windowEndIndex
+        )
+        didChange = merged.changed
+        bucket.stepsByIndex.clear()
+        bucket.stepsByIndex.putAll(merged.stepsByIndex)
+        bucket.windowStartIndex = merged.windowStartIndex
+        bucket.windowEndIndex = merged.windowEndIndex
+        if (merged.changed && useIncrementalTail) {
+            remoteLastActivityAtMs = nowMs
+            val hasUnenrichedEdit = batch.steps.any { st ->
+                !st.fileEditPath.isNullOrBlank() &&
+                    (st.fileEditDiffLines.isEmpty() ||
+                        (st.fileEditAddedLines == 0 && st.fileEditRemovedLines == 0))
+            }
+            if (hasUnenrichedEdit) {
+                loadRemoteTrajectoryFileDiffs(instanceUuid, cascadeId)
+            }
+        }
+        val orderedSteps = bucket.stepsByIndex.values.map {
+            enrichStepWithTrajectoryDiff(it, bucket.fileDiffsByPath)
+        }
         _state.update { cur ->
-            if (cur.remoteSelectedInstanceUuid != instanceUuid ||
-                cur.remoteSelectedCascadeId != cascadeId
-            ) {
+            val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
+            val sessWaiting = activeSess?.waitingInteractions.orEmpty()
+            val combinedWaiting = (batch.pendingInteractions + sessWaiting)
+                .distinctBy { it.approval.approvalId }
+            val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
+            val mergedBgTasks = mergeRemoteBackgroundTasks(
+                existing = bucket.backgroundTasks,
+                batch = batch,
+                useIncrementalTail = useIncrementalTail,
+                isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
+            )
+            val isCurrentView = cur.remoteSelectedInstanceUuid == instanceUuid &&
+                cur.remoteSelectedCascadeId == cascadeId
+            val nextTimeline = mapRemoteStepsToTimeline(
+                orderedSteps,
+                if (isCurrentView) cur.remoteTimeline else bucket.timeline
+            )
+            bucket.timeline = nextTimeline
+            bucket.pendingApprovals = approvals
+            bucket.backgroundTasks = mergedBgTasks
+
+            if (!isCurrentView) {
                 cur
             } else {
-                val merged = AgydReducer.mergeRemoteStepWindow(
-                    existing = remoteStepsByIndex,
-                    batch = batch,
-                    prevWindowStart = cur.remoteWindowStartIndex,
-                    prevWindowEnd = cur.remoteWindowEndIndex
-                )
-                didChange = merged.changed
-                remoteStepsByIndex.clear()
-                remoteStepsByIndex.putAll(merged.stepsByIndex)
-                if (merged.changed && useIncrementalTail) {
-                    remoteLastActivityAtMs = nowMs
-                    val hasUnenrichedEdit = batch.steps.any { st ->
-                        !st.fileEditPath.isNullOrBlank() &&
-                            (st.fileEditDiffLines.isEmpty() ||
-                                (st.fileEditAddedLines == 0 && st.fileEditRemovedLines == 0))
-                    }
-                    if (hasUnenrichedEdit) {
-                        loadRemoteTrajectoryFileDiffs(instanceUuid, cascadeId)
-                    }
-                }
-                val orderedSteps = remoteStepsByIndex.values.map { enrichStepWithTrajectoryDiff(it) }
-                val activeSess = cur.remoteSessions.firstOrNull { it.cascadeId == cascadeId }
-                val sessWaiting = activeSess?.waitingInteractions.orEmpty()
-                val combinedWaiting = (batch.pendingInteractions + sessWaiting)
-                    .distinctBy { it.approval.approvalId }
-                val approvals = syncRemotePendingInteractions(cascadeId, combinedWaiting)
-                val mergedBgTasks = mergeRemoteBackgroundTasks(
-                    existing = cur.remoteBackgroundTasks,
-                    batch = batch,
-                    useIncrementalTail = useIncrementalTail,
-                    isSessionRunning = activeSess?.isRunning == true || cur.remoteIsSending
-                )
                 cur.copy(
-                    remoteTimeline = mapRemoteStepsToTimeline(orderedSteps, cur.remoteTimeline),
+                    remoteTimeline = nextTimeline,
                     remotePendingApprovals = approvals,
                     remoteBackgroundTasks = mergedBgTasks,
                     remoteWindowStartIndex = merged.windowStartIndex,

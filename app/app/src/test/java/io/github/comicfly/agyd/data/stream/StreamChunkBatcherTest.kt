@@ -11,19 +11,21 @@ import org.junit.Test
 class StreamChunkBatcherTest {
 
     @Test
-    fun rapidChunksWithinWindowAreCoalescedIntoSingleEmission() = runTest {
-        val emitted = mutableListOf<String>()
+    fun rapidChunksWithinWindowAreCoalescedPerSessionWithoutBleeding() = runTest {
+        val emitted = mutableListOf<Pair<String?, String>>()
         val batcher = StreamChunkBatcher(
             scope = this,
             windowMs = 40L,
-            onFlush = { emitted.add(it) }
+            onFlush = { sid, chunk -> emitted.add(sid to chunk) }
         )
 
-        batcher.append("Hel")
+        batcher.append("sess-A", "Hel")
         advanceTimeBy(10L)
-        batcher.append("lo ")
+        batcher.append("sess-B", "Foo")
+        batcher.append("sess-A", "lo ")
         advanceTimeBy(15L)
-        batcher.append("agyd!")
+        batcher.append("sess-B", "Bar")
+        batcher.append("sess-A", "agyd!")
         runCurrent()
 
         // Still inside the 40ms window -> nothing flushed yet
@@ -31,16 +33,22 @@ class StreamChunkBatcherTest {
 
         advanceTimeBy(20L)
         runCurrent()
-        assertEquals(listOf("Hello agyd!"), emitted)
+        assertEquals(
+            listOf("sess-A" to "Hello agyd!", "sess-B" to "FooBar"),
+            emitted
+        )
 
         // Subsequent burst flushes independently
-        batcher.append("Next")
+        batcher.append("sess-A", "Next")
         batcher.flushNow()
-        assertEquals(listOf("Hello agyd!", "Next"), emitted)
+        assertEquals(
+            listOf("sess-A" to "Hello agyd!", "sess-B" to "FooBar", "sess-A" to "Next"),
+            emitted
+        )
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun rejectsBatchWindowOutside30To50MsBounds() = runTest {
-        StreamChunkBatcher(scope = this, windowMs = 10L, onFlush = {})
+        StreamChunkBatcher(scope = this, windowMs = 10L, onFlush = { _, _ -> })
     }
 }

@@ -2171,4 +2171,56 @@ class AgydReducerTest {
         assertFalse(st.isLoadingLocalSessions)
         assertNull(st.loadingLocalSessionId)
     }
+
+    @Test
+    fun strictLocalSessionIsolationPreventsCrossSessionAndNewSessionBleed() {
+        // 1. Background session A must NEVER hijack an empty NewSession (currentSessionId == null)
+        var st = AgydUiState(
+            currentSessionId = null,
+            awaitingNewSessionId = false,
+            sessions = listOf(io.github.comicfly.agyd.data.protocol.SessionSummary("sess-A", "旧会话 A")),
+            sessionTimelines = mapOf("sess-A" to listOf(ChatTimelineItem.UserParagraph("uA", "A问题"))),
+            timeline = emptyList()
+        )
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.TextDelta(1L, "sess-A", "A的回复"))
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.SessionInfoUpdated(2L, "sess-A", "旧会话 A"))
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.ThoughtDelta(3L, "sess-A", "A的思考"))
+        assertNull(st.currentSessionId)
+        assertTrue(st.timeline.isEmpty())
+        assertTrue(st.sessionTimelines["sess-A"].orEmpty().any { it is ChatTimelineItem.AssistantParagraph && it.text == "A的回复" })
+
+        // 2. When awaitingNewSessionId == true, an EXISTING session A still cannot hijack the draft;
+        //    only a genuinely brand-new session C binds.
+        st = st.copy(
+            currentSessionId = null,
+            awaitingNewSessionId = true,
+            timeline = listOf(ChatTimelineItem.UserParagraph("uNew", "新问题"))
+        )
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.TextDelta(4L, "sess-A", "更多A回复"))
+        assertNull(st.currentSessionId)
+        assertEquals(1, st.timeline.size)
+
+        st = AgydReducer.reduceDaemonEvent(st, DaemonEvent.TextDelta(5L, "sess-C", "新会话C回复"))
+        assertEquals("sess-C", st.currentSessionId)
+        assertFalse(st.awaitingNewSessionId)
+        assertEquals(2, st.timeline.size)
+
+        // 3. Events with sessionId == null while activeTurn belongs to sess-A must route to sess-A,
+        //    NEVER into sess-B that the user switched to.
+        var switched = AgydUiState(
+            currentSessionId = "sess-B",
+            activeTurn = ActiveTurnStatus(state = "running", sessionId = "sess-A"),
+            timeline = listOf(ChatTimelineItem.UserParagraph("uB", "B问题")),
+            sessionTimelines = mapOf(
+                "sess-A" to listOf(ChatTimelineItem.UserParagraph("uA", "A问题")),
+                "sess-B" to listOf(ChatTimelineItem.UserParagraph("uB", "B问题"))
+            )
+        )
+        switched = AgydReducer.reduceDaemonEvent(switched, DaemonEvent.TextDelta(6L, null, "属于A的流式文本"))
+        switched = AgydReducer.reduceDaemonEvent(switched, DaemonEvent.ErrorNotice(code = "ERR", message = "属于A的错误", recoverable = true))
+        assertEquals(1, switched.timeline.size)
+        assertEquals("B问题", (switched.timeline.single() as ChatTimelineItem.UserParagraph).text)
+        assertTrue(switched.sessionTimelines["sess-A"].orEmpty().any { it is ChatTimelineItem.AssistantParagraph && it.text == "属于A的流式文本" })
+        assertTrue(switched.sessionTimelines["sess-A"].orEmpty().any { it is ChatTimelineItem.SystemNotice })
+    }
 }

@@ -193,6 +193,14 @@ fun ChatScreen(
     val isRemote = state.controlMode == ControlMode.REMOTE
     val activeTimeline = if (isRemote) state.remoteTimeline else state.timeline
     val activeSessionKey = if (isRemote) state.remoteSelectedCascadeId else state.currentSessionId
+    val appContext = androidx.compose.ui.platform.LocalContext.current
+    var expandedUserActionItemId by remember(activeSessionKey, isRemote) { mutableStateOf<String?>(null) }
+    var editingUserMessage by remember(activeSessionKey, isRemote) {
+        mutableStateOf<Triple<String, String, Boolean>?>(null)
+    }
+    val latestUserMessageId = remember(activeTimeline) {
+        activeTimeline.lastOrNull { it is ChatTimelineItem.UserParagraph }?.id
+    }
     val selectedRemoteInstance = remember(state.remoteInstances, state.remoteSelectedInstanceUuid) {
         state.remoteInstances.firstOrNull { it.uuid == state.remoteSelectedInstanceUuid }
     }
@@ -444,7 +452,37 @@ fun ChatScreen(
             items(items = displayEntries, key = { it.key }) { entry ->
                 when (entry) {
                     is DisplayTimelineEntry.Single -> when (val item = entry.item) {
-                        is ChatTimelineItem.UserParagraph -> UserMessageRow(item.text)
+                        is ChatTimelineItem.UserParagraph -> {
+                            val isLatestUser = item.id == latestUserMessageId
+                            UserMessageRow(
+                                text = item.text,
+                                actionsExpanded = expandedUserActionItemId == item.id,
+                                isLatestUserMessage = isLatestUser,
+                                onToggleActions = {
+                                    expandedUserActionItemId =
+                                        if (expandedUserActionItemId == item.id) null else item.id
+                                },
+                                onCopy = {
+                                    val cm = appContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                                        as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("agyd_message", item.text))
+                                },
+                                onEdit = {
+                                    expandedUserActionItemId = null
+                                    editingUserMessage = Triple(item.id, item.text, isLatestUser)
+                                },
+                                onRecall = {
+                                    expandedUserActionItemId = null
+                                    onIntent(
+                                        AgydIntent.RecallUserMessage(
+                                            itemId = item.id,
+                                            text = item.text,
+                                            isLatestUserMessage = isLatestUser
+                                        )
+                                    )
+                                }
+                            )
+                        }
                         is ChatTimelineItem.ThinkingBlock -> ThinkingBlockCard(
                             block = item,
                             onToggle = { onIntent(AgydIntent.ToggleThinkingBlock(item.id)) }
@@ -1572,6 +1610,29 @@ fun ChatScreen(
             onDismiss = { onIntent(AgydIntent.OpenFullScreenImage(null)) }
         )
     }
+
+    editingUserMessage?.let { (msgId, originalText, isLatestUser) ->
+        EditUserMessageDialog(
+            initialText = originalText,
+            isLatestUserMessage = isLatestUser,
+            onFillInputOnly = { edited ->
+                editingUserMessage = null
+                onIntent(AgydIntent.UpdateInputDraft(edited))
+            },
+            onConfirmResend = { edited ->
+                editingUserMessage = null
+                onIntent(
+                    AgydIntent.EditAndResendUserMessage(
+                        itemId = msgId,
+                        originalText = originalText,
+                        editedText = edited,
+                        isLatestUserMessage = isLatestUser
+                    )
+                )
+            },
+            onDismiss = { editingUserMessage = null }
+        )
+    }
 }
 
 @Composable
@@ -1701,13 +1762,43 @@ private fun TopSessionGlassPill(
 }
 
 @Composable
-private fun UserMessageRow(text: String) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+private fun UserMessageRow(
+    text: String,
+    actionsExpanded: Boolean = false,
+    isLatestUserMessage: Boolean = false,
+    onToggleActions: () -> Unit = {},
+    onCopy: () -> Unit = {},
+    onEdit: () -> Unit = {},
+    onRecall: () -> Unit = {}
+) {
+    val isDark = LocalAgydDarkTheme.current
+    val onSurface = MiuixTheme.colorScheme.onSurface
+    val primary = MiuixTheme.colorScheme.primary
+    var copiedFeedback by remember(text) { mutableStateOf(false) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            kotlinx.coroutines.delay(1_400L)
+            copiedFeedback = false
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
         Box(
             modifier = Modifier
                 .widthIn(max = 300.dp)
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp))
-                .background(MiuixTheme.colorScheme.primary)
+                .background(primary)
+                .pointerInput(text) {
+                    detectTapGestures(
+                        onTap = { onToggleActions() },
+                        onLongPress = { onToggleActions() }
+                    )
+                }
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Text(
@@ -1716,6 +1807,162 @@ private fun UserMessageRow(text: String) {
                 fontSize = 14.5.sp,
                 lineHeight = 21.sp
             )
+        }
+
+        AnimatedVisibility(
+            visible = actionsExpanded,
+            enter = expandVertically(animationSpec = tween(160)) + fadeIn(animationSpec = tween(140)),
+            exit = shrinkVertically(animationSpec = tween(140)) + fadeOut(animationSpec = tween(120))
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MiuixTheme.colorScheme.surface.copy(alpha = if (isDark) 0.88f else 0.94f))
+                    .border(
+                        0.75.dp,
+                        MiuixTheme.colorScheme.outline.copy(alpha = if (isDark) 0.36f else 0.45f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            onCopy()
+                            copiedFeedback = true
+                        }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (copiedFeedback) "已复制" else "复制",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (copiedFeedback) AgydColors.StatusConnected else onSurface.copy(alpha = 0.88f),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onEdit)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (isLatestUserMessage) "修改" else "编辑重发",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = primary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                if (isLatestUserMessage) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onRecall)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "撤回",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = AgydColors.RiskCritical,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditUserMessageDialog(
+    initialText: String,
+    isLatestUserMessage: Boolean,
+    onFillInputOnly: (String) -> Unit,
+    onConfirmResend: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val cleanInitial = remember(initialText) {
+        val trimmed = initialText.trim()
+        if (trimmed.startsWith("📎 ")) {
+            val sep = trimmed.indexOf("\n\n")
+            if (sep >= 0) trimmed.substring(sep + 2).trim() else trimmed
+        } else {
+            trimmed
+        }
+    }
+    var draft by remember(cleanInitial) { mutableStateOf(cleanInitial) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        AgydDialogCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (isLatestUserMessage) "修改消息" else "编辑并重新发送",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MiuixTheme.colorScheme.onSurface
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(text = "×", fontSize = 15.sp, color = MiuixTheme.colorScheme.onSurface)
+                    }
+                }
+
+                AgydInputField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = "输入修改后的内容…",
+                    singleLine = false,
+                    maxLines = 8
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AgydSecondaryButton(
+                        text = "填入输入框",
+                        enabled = draft.trim().isNotEmpty(),
+                        onClick = { onFillInputOnly(draft.trim()) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    AgydPrimaryButton(
+                        text = "保存并重发",
+                        enabled = draft.trim().isNotEmpty(),
+                        onClick = { onConfirmResend(draft.trim()) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
         }
     }
 }

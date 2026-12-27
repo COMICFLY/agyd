@@ -1415,7 +1415,6 @@ class AgydReducerTest {
     fun appUpdaterSelectsMatchingApkForReleaseAndDebugPackages() {
         val assets = listOf(
             "SHA256SUMS.txt",
-            "agyd-module-v1.0.1.zip",
             "agyd-v1.0.1-aarch64-linux-musl",
             "agyd-v1.0.1-arm64-v8a-debug.apk",
             "agyd-v1.0.1-arm64-v8a.apk"

@@ -9,7 +9,7 @@ Instead, use **GitHub Private Vulnerability Reporting**:
 - Report privately at: `https://github.com/COMICFLY/agyd/security/advisories/new`
 
 When reporting, please include:
-- Affected component (`daemon/`, `app/`, `helper/`, `protocol/`, or `module/`) and version/commit;
+- Affected component (`daemon/`, `app/`, `helper/`, or `protocol/`) and version/commit;
 - Android API level, kernel version, architecture, and Root manager;
 - Clear reproduction steps or proof of concept (with all personal secrets redacted);
 - Impact assessment (e.g., privilege escalation, local IPC bypass, command injection, token leak).

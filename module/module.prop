@@ -1,6 +1,0 @@
-id=agyd_boot
-name=agyd Boot Autostart
-version=v1.0.3-beta.2
-versionCode=10005
-author=COMICFLY
-description=Optional Magisk / KernelSU / APatch boot autostart template for agyd (never bundles closed-source agy).

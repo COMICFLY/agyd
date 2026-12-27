@@ -211,41 +211,10 @@ jobs:
           path: dist/agyd-*-arm64-v8a*.apk
           if-no-files-found: error
 
-  package-module:
-    name: Package optional Root module zip
-    runs-on: ubuntu-latest
-    needs: [meta, build-daemon]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download compiled agyd binary
-        uses: actions/download-artifact@v4
-        with:
-          name: agyd-daemon
-          path: staged-daemon
-
-      - name: Assemble module zip (without closed-source agy)
-        run: |
-          mkdir -p work/module/bin dist
-          cp -r module/. work/module/
-          cp staged-daemon/agyd-*-aarch64-linux-musl work/module/bin/agyd
-          chmod 0755 work/module/bin/agyd work/module/customize.sh work/module/service.sh work/module/uninstall.sh
-          sed -i "s/^version=.*/version=${{ needs.meta.outputs.tag }}/" work/module/module.prop
-          rm -f work/module/README.md
-          (cd work/module && zip -r9 "../../dist/agyd-module-${{ needs.meta.outputs.tag }}.zip" .)
-
-      - name: Upload module zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: agyd-module
-          path: dist/agyd-module-*.zip
-          if-no-files-found: error
-
   release:
     name: Publish GitHub Release & SHA256SUMS
     runs-on: ubuntu-latest
-    needs: [meta, build-daemon, build-apk, package-module]
+    needs: [meta, build-daemon, build-apk]
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4

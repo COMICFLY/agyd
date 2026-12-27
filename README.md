@@ -54,7 +54,6 @@ agyd/
 ├── app/                    # Android 原生客户端 (Kotlin + Jetpack Compose + Miuix)
 ├── helper/                 # 二期纯 Java app_process 辅助执行器 (helper.dex，占位)
 ├── protocol/               # daemon IPC 与 MCP 工具 JSON Schema (独立 MIT 许可)
-├── module/                 # 可选 Magisk / KernelSU / APatch 开机自启模块模板
 ├── .github/                # Release CI 工作流与脱敏 Bug 报告模板
 ├── ASSETS.md               # 品牌名称、图标与定制视觉素材版权声明
 ├── CONTRIBUTING.md         # 贡献规范与明确拒收的 PR 红线

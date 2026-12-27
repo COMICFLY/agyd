@@ -20,6 +20,9 @@ import io.github.comicfly.agyd.data.protocol.SessionUsage
 import io.github.comicfly.agyd.data.protocol.TodoStepItem
 import io.github.comicfly.agyd.data.protocol.TurnUsage
 import io.github.comicfly.agyd.data.runtime.WorkspaceArtifactItem
+import io.github.comicfly.agyd.data.usage.DailyModelBreakdown
+import io.github.comicfly.agyd.data.usage.DailyTokenBucket
+import io.github.comicfly.agyd.data.usage.TokenHeatmapAggregator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -151,7 +154,8 @@ data class RemoteSessionUsageSnapshot(
     val sessionUsage: SessionUsage?,
     val latestModelValue: String? = null,
     val latestModelDisplayName: String? = null,
-    val latestTurnStartedAtMs: Long? = null
+    val latestTurnStartedAtMs: Long? = null,
+    val dailyBuckets: Map<String, DailyTokenBucket> = emptyMap()
 )
 
 data class RemoteModelVariant(
@@ -1760,11 +1764,22 @@ object AntigravityRemoteClient {
     private fun parseTimestampMs(raw: Any?): Long? {
         if (raw == null || raw === JSONObject.NULL) return null
         return when (raw) {
-            is String -> runCatching { java.time.Instant.parse(raw.trim()).toEpochMilli() }.getOrNull()
+            is String -> TokenHeatmapAggregator.parseTimestampStringMs(raw)
+            is Number -> {
+                val n = raw.toLong()
+                val ms = when {
+                    n <= 0L -> return null
+                    n < 100_000_000_000L -> n * 1000L
+                    n > 100_000_000_000_000L -> n / 1_000L
+                    else -> n
+                }
+                ms.takeIf { it >= 946_684_800_000L }
+            }
             is JSONObject -> {
                 val sec = raw.optLongOrNull("seconds") ?: return null
                 val nanos = raw.optLongOrNull("nanos") ?: 0L
-                if (sec <= 0L) null else sec * 1000L + nanos / 1_000_000L
+                val ms = if (sec <= 0L) null else sec * 1000L + nanos / 1_000_000L
+                ms?.takeIf { it >= 946_684_800_000L }
             }
             else -> null
         }
@@ -1958,7 +1973,9 @@ object AntigravityRemoteClient {
         instanceUuid: String,
         cascadeId: String,
         workspaceUri: String? = null,
-        readTimeoutMs: Int = 90_000
+        readTimeoutMs: Int = 90_000,
+        includeTokenBaseFallback: Boolean = true,
+        fallbackModifiedTime: String? = null
     ): Result<RemoteSessionUsageSnapshot> {
         val req = JSONObject()
             .put("cascadeId", cascadeId)
@@ -2007,10 +2024,26 @@ object AntigravityRemoteClient {
                 var maxEndMs: Long? = null,
                 var summedStepMs: Long = 0L
             )
+            data class DayAcc(
+                val dateIso: String,
+                val epochDay: Long,
+                var uncached: Long? = null,
+                var cacheRead: Long? = null,
+                var cacheWrite: Long? = null,
+                var output: Long? = null,
+                var thinking: Long? = null,
+                var steps: Int = 0,
+                val execIds: LinkedHashSet<String> = linkedSetOf(),
+                val byModel: LinkedHashMap<String, ModelAcc> = linkedMapOf()
+            )
 
             val byModelMap = linkedMapOf<String, ModelAcc>()
             val turnOrder = mutableListOf<String>()
             val turnMap = linkedMapOf<String, TurnAcc>()
+            val dailyMap = linkedMapOf<String, DayAcc>()
+            val zoneId = java.time.ZoneId.systemDefault()
+            val fallbackTsMs = TokenHeatmapAggregator.parseTimestampStringMs(fallbackModifiedTime)
+            var lastKnownStepMs: Long? = null
 
             var lastModelValue: String? = null
             var lastModelDisplay: String? = null
@@ -2046,9 +2079,17 @@ object AntigravityRemoteClient {
                 val stepDurMs = (ttftMs + streamMs).takeIf { it > 0L }
                 val startMeta = chatModel.optJSONObject("chatStartMetadata")
                 val createdMs = parseTimestampMs(startMeta?.opt("createdAt"))
+                    ?: parseTimestampMs(startMeta?.opt("startTime"))
+                    ?: parseTimestampMs(chatModel.opt("createdAt"))
+                    ?: parseTimestampMs(entry.opt("createdAt"))
+                    ?: parseTimestampMs(entry.opt("timestamp"))
+                if (createdMs != null && createdMs >= 946_684_800_000L) {
+                    lastKnownStepMs = createdMs
+                }
 
-                val hasMetrics = uncached != null || cacheRead != null || cacheWrite != null ||
-                    output != null || thinking != null || stepDurMs != null
+                val hasTokenMetrics = uncached != null || cacheRead != null || cacheWrite != null ||
+                    output != null || thinking != null
+                val hasMetrics = hasTokenMetrics || stepDurMs != null
 
                 if (hasMetrics) {
                     modelStepCount += 1L
@@ -2084,6 +2125,30 @@ object AntigravityRemoteClient {
                         val endCandidate = createdMs + (stepDurMs ?: 0L)
                         tAcc.maxEndMs = tAcc.maxEndMs?.let { maxOf(it, endCandidate) } ?: endCandidate
                     }
+
+                    val effectiveDayMs = createdMs?.takeIf { it >= 946_684_800_000L }
+                        ?: lastKnownStepMs
+                        ?: fallbackTsMs
+                    if (hasTokenMetrics && effectiveDayMs != null && effectiveDayMs >= 946_684_800_000L) {
+                        val localDate = java.time.Instant.ofEpochMilli(effectiveDayMs).atZone(zoneId).toLocalDate()
+                        val iso = localDate.format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
+                        val dAcc = dailyMap.getOrPut(iso) { DayAcc(iso, localDate.toEpochDay()) }
+                        dAcc.uncached = addOptLong(dAcc.uncached, uncached)
+                        dAcc.cacheRead = addOptLong(dAcc.cacheRead, cacheRead)
+                        dAcc.cacheWrite = addOptLong(dAcc.cacheWrite, cacheWrite)
+                        dAcc.output = addOptLong(dAcc.output, output)
+                        dAcc.thinking = addOptLong(dAcc.thinking, thinking)
+                        dAcc.steps += 1
+                        dAcc.execIds.add(execId)
+                        if (modelKey != "unknown") {
+                            val dm = dAcc.byModel.getOrPut(modelKey) { ModelAcc() }
+                            dm.uncached = addOptLong(dm.uncached, uncached)
+                            dm.cacheRead = addOptLong(dm.cacheRead, cacheRead)
+                            dm.cacheWrite = addOptLong(dm.cacheWrite, cacheWrite)
+                            dm.output = addOptLong(dm.output, output)
+                            dm.thinking = addOptLong(dm.thinking, thinking)
+                        }
+                    }
                 }
 
                 val cwMeta = startMeta?.optJSONObject("contextWindowMetadata")
@@ -2110,7 +2175,7 @@ object AntigravityRemoteClient {
             // fetch official instruction/customization breakdown via GetTokenBase.
             val missingInstructionCategories = lastTokenGroups.isEmpty() ||
                 lastTokenGroups.none { it.type != "CHAT_MESSAGES" }
-            if (missingInstructionCategories && lastCwUsed != null && lastCwUsed > 0L) {
+            if (includeTokenBaseFallback && missingInstructionCategories && lastCwUsed != null && lastCwUsed > 0L) {
                 val basePair = getTokenBaseBreakdown(
                     instanceUuid = instanceUuid,
                     workspaceUri = workspaceUri,
@@ -2209,13 +2274,39 @@ object AntigravityRemoteClient {
                 )
             } else null
 
+            val frozenDailyBuckets = dailyMap.mapValues { (_, d) ->
+                DailyTokenBucket(
+                    dateIso = d.dateIso,
+                    epochDay = d.epochDay,
+                    uncachedInputTokens = d.uncached,
+                    cacheReadTokens = d.cacheRead,
+                    cacheWriteTokens = d.cacheWrite,
+                    outputTokens = d.output,
+                    thinkingTokens = d.thinking,
+                    turnCount = d.execIds.size,
+                    stepCount = d.steps,
+                    sessionIds = setOf("remote:$instanceUuid:$cascadeId"),
+                    byModel = d.byModel.mapValues { (m, a) ->
+                        DailyModelBreakdown(
+                            model = m,
+                            uncachedInputTokens = a.uncached,
+                            cacheReadTokens = a.cacheRead,
+                            cacheWriteTokens = a.cacheWrite,
+                            outputTokens = a.output,
+                            thinkingTokens = a.thinking
+                        )
+                    }
+                )
+            }
+
             RemoteSessionUsageSnapshot(
                 contextWindow = contextWindow,
                 turnUsage = turnsList.lastOrNull(),
                 sessionUsage = sessionUsage,
                 latestModelValue = lastModelValue,
                 latestModelDisplayName = lastModelDisplay,
-                latestTurnStartedAtMs = latestTurnStartedAtMs
+                latestTurnStartedAtMs = latestTurnStartedAtMs,
+                dailyBuckets = frozenDailyBuckets
             )
         }
     }

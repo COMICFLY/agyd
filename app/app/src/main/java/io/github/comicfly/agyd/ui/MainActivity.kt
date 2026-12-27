@@ -45,6 +45,7 @@ import io.github.comicfly.agyd.ui.screens.ChatScreen
 import io.github.comicfly.agyd.ui.screens.ExtensionsScreen
 import io.github.comicfly.agyd.ui.screens.OnboardingScreen
 import io.github.comicfly.agyd.ui.screens.SettingsScreen
+import io.github.comicfly.agyd.ui.screens.TokenHeatmapScreen
 import io.github.comicfly.agyd.ui.screens.UpdatesScreen
 import io.github.comicfly.agyd.ui.theme.AgydTheme
 
@@ -105,6 +106,7 @@ class MainActivity : ComponentActivity() {
                     state.destination == AppDestination.UPDATES ||
                     state.destination == AppDestination.ABOUT ||
                     state.destination == AppDestination.EXTENSIONS ||
+                    state.destination == AppDestination.TOKEN_HEATMAP ||
                     (state.destination == AppDestination.ONBOARDING && prefs.onboardingCompleted)
             ) {
                 val target = if (state.destination == AppDestination.UPDATES ||
@@ -134,6 +136,7 @@ class MainActivity : ComponentActivity() {
                                 targetState == AppDestination.UPDATES ||
                                 targetState == AppDestination.ABOUT ||
                                 targetState == AppDestination.EXTENSIONS ||
+                                targetState == AppDestination.TOKEN_HEATMAP ||
                                 targetState == AppDestination.REMOTE_WEB -> {
                                 (slideInHorizontally(slideSpring) { (it * 0.30f).toInt() } +
                                     scaleIn(tween(260, easing = FastOutSlowInEasing), initialScale = 0.96f) +
@@ -148,6 +151,7 @@ class MainActivity : ComponentActivity() {
                                     initialState == AppDestination.UPDATES ||
                                     initialState == AppDestination.ABOUT ||
                                     initialState == AppDestination.EXTENSIONS ||
+                                    initialState == AppDestination.TOKEN_HEATMAP ||
                                     initialState == AppDestination.REMOTE_WEB) &&
                                     targetState == AppDestination.CHAT) -> {
                                 (slideInHorizontally(slideSpring) { -(it * 0.12f).toInt() } +
@@ -204,6 +208,11 @@ class MainActivity : ComponentActivity() {
                             onIntent = vm::dispatch
                         )
                         AppDestination.EXTENSIONS -> ExtensionsScreen(
+                            state = state,
+                            glassPolicy = glassPolicy,
+                            onIntent = vm::dispatch
+                        )
+                        AppDestination.TOKEN_HEATMAP -> TokenHeatmapScreen(
                             state = state,
                             glassPolicy = glassPolicy,
                             onIntent = vm::dispatch

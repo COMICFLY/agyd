@@ -12,12 +12,16 @@ import io.github.comicfly.agyd.data.prefs.UserPreferences
 import io.github.comicfly.agyd.data.protocol.AgydJson
 import io.github.comicfly.agyd.data.protocol.EXPECTED_DAEMON_PROTOCOL_VERSION
 import io.github.comicfly.agyd.data.remote.RemoteMediaAttachment
+import io.github.comicfly.agyd.data.usage.DailyTokenBucket
+import io.github.comicfly.agyd.data.usage.TokenHeatmapAggregator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -36,6 +40,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
@@ -139,6 +144,19 @@ data class WorkspaceMentionEntry(
 data class DirectoryEntry(
     val name: String,
     val path: String
+)
+
+data class LocalTokenHeatmapScan(
+    val daysByIso: Map<String, DailyTokenBucket>,
+    val scannedSessions: Int
+)
+
+@Serializable
+data class RemoteHeatmapCacheEntry(
+    val instanceUuid: String,
+    val cascadeId: String,
+    val lastModifiedTime: String,
+    val buckets: Map<String, DailyTokenBucket>
 )
 
 data class AppUpdateInfo(
@@ -2681,6 +2699,178 @@ class RootRuntimeManager(
             if (p.isEmpty() || !p.startsWith("/")) return@mapNotNull null
             val name = p.substringAfterLast('/').ifBlank { p }
             DirectoryEntry(name = name, path = p)
+        }
+    }
+
+    private data class CachedTranscriptHeatmap(
+        val mtimeSec: Long,
+        val sizeBytes: Long,
+        val buckets: Map<String, DailyTokenBucket>
+    )
+
+    private val localHeatmapCache = ConcurrentHashMap<String, CachedTranscriptHeatmap>()
+    private val remoteHeatmapCacheLock = Any()
+
+    private fun remoteHeatmapCacheFile(): File =
+        File(context.cacheDir, "agyd_remote_heatmap_cache_v1.json")
+
+    /**
+     * Reads the ephemeral read-through remote session usage cache from `cacheDir`,
+     * strictly keyed by `(instanceUuid, cascadeId, lastModifiedTime)` so any modified
+     * session is always re-fetched from the official remote host.
+     */
+    suspend fun readRemoteHeatmapCache(): List<RemoteHeatmapCacheEntry> = withContext(Dispatchers.IO) {
+        synchronized(remoteHeatmapCacheLock) {
+            val file = remoteHeatmapCacheFile()
+            if (!file.isFile) return@synchronized emptyList()
+            runCatching {
+                AgydJson.decodeFromString<List<RemoteHeatmapCacheEntry>>(file.readText(Charsets.UTF_8))
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    suspend fun writeRemoteHeatmapCache(entries: List<RemoteHeatmapCacheEntry>) = withContext(Dispatchers.IO) {
+        synchronized(remoteHeatmapCacheLock) {
+            runCatching {
+                val bounded = entries.takeLast(240)
+                val target = remoteHeatmapCacheFile()
+                val tmp = File(context.cacheDir, "agyd_remote_heatmap_cache_v1.tmp")
+                tmp.writeText(AgydJson.encodeToString(bounded), Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(tmp.readText(Charsets.UTF_8), Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun clearRemoteHeatmapCache() = withContext(Dispatchers.IO) {
+        synchronized(remoteHeatmapCacheLock) {
+            runCatching { remoteHeatmapCacheFile().delete() }
+        }
+    }
+
+    /**
+     * Scans official native `agy` `transcript_full.jsonl` (falling back to `transcript.jsonl`)
+     * files across local brain roots, caching per `(path, mtime, size)` in memory so re-opening
+     * the Token Heatmap screen only streams newly modified transcripts.
+     */
+    suspend fun loadLocalTokenHeatmap(
+        prefs: UserPreferences,
+        rangeDays: Int = 365,
+        forceRescan: Boolean = false
+    ): Result<LocalTokenHeatmapScan> = withContext(Dispatchers.IO) {
+        runCatching {
+            val roots = linkedSetOf(
+                "$MANAGED_AGY_HOME_DIR/.gemini/antigravity-cli/brain",
+                "$MANAGED_AGY_HOME_DIR/.gemini/antigravity/brain"
+            )
+            if (prefs.agyBinPath.contains("com.termux")) {
+                roots += "/data/data/com.termux/files/home/.gemini/antigravity-cli/brain"
+                roots += "/data/data/com.termux/files/home/.gemini/antigravity/brain"
+            }
+
+            val rootExpr = roots.joinToString(" ") { shellQuote(it) }
+            val discoverScript = """
+                for root in $rootExpr; do
+                  [ -d "${'$'}root" ] || continue
+                  for sdir in "${'$'}root"/*; do
+                    [ -d "${'$'}sdir" ] || continue
+                    sid=${'$'}(basename "${'$'}sdir")
+                    f="${'$'}sdir/.system_generated/logs/transcript_full.jsonl"
+                    if [ ! -f "${'$'}f" ]; then
+                      f="${'$'}sdir/.system_generated/logs/transcript.jsonl"
+                    fi
+                    [ -f "${'$'}f" ] || continue
+                    meta=${'$'}(stat -c '%Y|%s' "${'$'}f" 2>/dev/null || echo '0|0')
+                    printf 'TF|%s|%s|%s\n' "${'$'}meta" "${'$'}sid" "${'$'}f"
+                  done
+                done
+            """.trimIndent()
+
+            val discoverRes = Shell.cmd(discoverScript).exec()
+            val cutoffSec = (System.currentTimeMillis() / 1000L) - ((rangeDays.coerceAtLeast(7) + 2L) * 86_400L)
+            val seenSessions = linkedSetOf<String>()
+            val perSessionBuckets = mutableListOf<Map<String, DailyTokenBucket>>()
+
+            for (line in discoverRes.out) {
+                if (!line.startsWith("TF|")) continue
+                val parts = line.split('|', limit = 5)
+                if (parts.size < 5) continue
+                val mtimeSec = parts[1].trim().toLongOrNull() ?: 0L
+                val sizeBytes = parts[2].trim().toLongOrNull() ?: 0L
+                val sessionId = parts[3].trim()
+                val filePath = parts[4].trim()
+                if (filePath.isEmpty() || sessionId.isEmpty()) continue
+                if (!seenSessions.add(sessionId)) continue
+                if (mtimeSec > 0L && mtimeSec < cutoffSec) continue
+
+                val cached = if (!forceRescan) localHeatmapCache[filePath] else null
+                val buckets = if (cached != null && cached.mtimeSec == mtimeSec && cached.sizeBytes == sizeBytes) {
+                    cached.buckets
+                } else {
+                    val parsed = streamParseTranscriptHeatmapFile(
+                        filePath = filePath,
+                        sessionId = sessionId,
+                        fallbackEpochMs = mtimeSec.takeIf { it > 0L }?.times(1000L)
+                    )
+                    if (localHeatmapCache.size > 512) {
+                        localHeatmapCache.clear()
+                    }
+                    localHeatmapCache[filePath] = CachedTranscriptHeatmap(
+                        mtimeSec = mtimeSec,
+                        sizeBytes = sizeBytes,
+                        buckets = parsed
+                    )
+                    parsed
+                }
+                if (buckets.isNotEmpty()) {
+                    perSessionBuckets += buckets
+                }
+            }
+
+            LocalTokenHeatmapScan(
+                daysByIso = TokenHeatmapAggregator.mergeDailyBucketMaps(perSessionBuckets),
+                scannedSessions = seenSessions.size
+            )
+        }
+    }
+
+    private fun streamParseTranscriptHeatmapFile(
+        filePath: String,
+        sessionId: String,
+        fallbackEpochMs: Long?
+    ): Map<String, DailyTokenBucket> {
+        val directFile = File(filePath)
+        if (directFile.isFile && directFile.canRead()) {
+            return runCatching {
+                directFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                    TokenHeatmapAggregator.parseTranscriptJsonlDailyBuckets(
+                        reader = reader,
+                        sessionId = sessionId,
+                        fallbackEpochMs = fallbackEpochMs
+                    )
+                }
+            }.getOrDefault(emptyMap())
+        }
+
+        // Stream via `su -c cat` so multi-megabyte transcripts never buffer fully in RAM.
+        var proc: Process? = null
+        return try {
+            proc = ProcessBuilder("su", "-c", "cat ${shellQuote(filePath)}")
+                .redirectErrorStream(false)
+                .start()
+            proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                TokenHeatmapAggregator.parseTranscriptJsonlDailyBuckets(
+                    reader = reader,
+                    sessionId = sessionId,
+                    fallbackEpochMs = fallbackEpochMs
+                )
+            }
+        } catch (_: Throwable) {
+            emptyMap()
+        } finally {
+            runCatching { proc?.destroy() }
         }
     }
 

@@ -39,19 +39,24 @@ import io.github.comicfly.agyd.data.runtime.DaemonWsClient
 import io.github.comicfly.agyd.data.runtime.DirectoryEntry
 import io.github.comicfly.agyd.data.runtime.InstalledPluginInfo
 import io.github.comicfly.agyd.data.runtime.LocalSkillInfo
+import io.github.comicfly.agyd.data.runtime.RemoteHeatmapCacheEntry
 import io.github.comicfly.agyd.data.runtime.RootCheckResult
 import io.github.comicfly.agyd.data.runtime.RootRuntimeManager
 import io.github.comicfly.agyd.data.runtime.StagedAttachment
 import io.github.comicfly.agyd.data.runtime.WorkspaceArtifactItem
 import io.github.comicfly.agyd.data.runtime.WorkspaceMentionEntry
 import io.github.comicfly.agyd.data.stream.StreamChunkBatcher
+import io.github.comicfly.agyd.data.usage.DailyTokenBucket
+import io.github.comicfly.agyd.data.usage.TokenHeatmapAggregator
+import io.github.comicfly.agyd.data.usage.TokenHeatmapRange
+import io.github.comicfly.agyd.data.usage.TokenHeatmapSource
+import io.github.comicfly.agyd.data.usage.TokenHeatmapSummary
 import io.github.comicfly.agyd.ui.glass.GlassTierOverride
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,10 +66,18 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 enum class AppDestination {
     ONBOARDING,
@@ -73,6 +86,7 @@ enum class AppDestination {
     UPDATES,
     ABOUT,
     EXTENSIONS,
+    TOKEN_HEATMAP,
     REMOTE_WEB
 }
 
@@ -120,12 +134,34 @@ data class QueuedFollowUpPrompt(
     val sessionId: String? = null
 )
 
+enum class UserMessageDeliveryState {
+    SENT,
+    SENDING,
+    FAILED
+}
+
+data class PendingRemoteUserMessage(
+    val id: String,
+    val rawText: String,
+    val displayText: String,
+    val attachments: List<StagedAttachment> = emptyList(),
+    val createdAtMs: Long,
+    val serverUserCountBeforeSend: Int,
+    val deliveryState: UserMessageDeliveryState = UserMessageDeliveryState.SENDING,
+    val awaitingServerEcho: Boolean = false,
+    val deliveryError: String? = null
+)
+
 sealed interface ChatTimelineItem {
     val id: String
 
     data class UserParagraph(
         override val id: String,
-        val text: String
+        val text: String,
+        val deliveryState: UserMessageDeliveryState = UserMessageDeliveryState.SENT,
+        val deliveryError: String? = null,
+        val rawText: String = text,
+        val rawAttachments: List<StagedAttachment> = emptyList()
     ) : ChatTimelineItem
 
     data class ThinkingBlock(
@@ -339,12 +375,25 @@ data class AgydUiState(
     val remoteConsecutiveSyncFailures: Int = 0,
     val activeTurnStartedAtMs: Long? = null,
     val remoteActiveTurnStartedAtMs: Long? = null,
-    val localTurnDurationsMs: Map<String, Map<Int, Long>> = emptyMap()
+    val localTurnDurationsMs: Map<String, Map<Int, Long>> = emptyMap(),
+    // Token consumption heatmap state (reconciled from native local transcripts & remote RPCs)
+    val tokenHeatmapSource: TokenHeatmapSource = TokenHeatmapSource.LOCAL,
+    val tokenHeatmapRange: TokenHeatmapRange = TokenHeatmapRange.DAYS_180,
+    val tokenHeatmapSummary: TokenHeatmapSummary? = null,
+    val tokenHeatmapSelectedDate: String? = null,
+    val isLoadingTokenHeatmap: Boolean = false,
+    val tokenHeatmapProgressText: String? = null,
+    val tokenHeatmapError: String? = null
 )
 
 sealed interface AgydIntent {
     data class Navigate(val destination: AppDestination) : AgydIntent
     data class OpenExtensions(val tab: io.github.comicfly.agyd.ui.screens.ExtensionsHubTab) : AgydIntent
+    data object OpenTokenHeatmap : AgydIntent
+    data class RefreshTokenHeatmap(val force: Boolean = false) : AgydIntent
+    data class SetTokenHeatmapSource(val source: TokenHeatmapSource) : AgydIntent
+    data class SetTokenHeatmapRange(val range: TokenHeatmapRange) : AgydIntent
+    data class SelectTokenHeatmapDate(val dateIso: String) : AgydIntent
     data class SetControlMode(val mode: ControlMode) : AgydIntent
     data object RefreshRemoteInstances : AgydIntent
     data class SelectRemoteInstance(val uuid: String) : AgydIntent
@@ -392,6 +441,9 @@ sealed interface AgydIntent {
         val editedText: String,
         val isLatestUserMessage: Boolean
     ) : AgydIntent
+    data class RetryFailedUserMessage(val itemId: String) : AgydIntent
+    data class EditFailedUserMessage(val itemId: String) : AgydIntent
+    data class DismissFailedUserMessage(val itemId: String) : AgydIntent
     data object EmergencyStop : AgydIntent
     data class StopTaskForMode(val mode: ControlMode) : AgydIntent
     data class ForceKillProcessGroup(val confirm: Boolean = true) : AgydIntent
@@ -1895,6 +1947,92 @@ object AgydReducer {
         )
     }
 
+    data class PendingUserReconcileResult(
+        val timeline: List<ChatTimelineItem>,
+        val remainingPending: List<PendingRemoteUserMessage>
+    )
+
+    private fun normalizeUserMatchText(raw: String): String =
+        raw.trim().replace("\r\n", "\n").replace(Regex("\\s+"), " ")
+
+    /**
+     * Preserves in-flight, awaiting-echo, and failed optimistic user messages across
+     * lagging/stale remote step polls so unstable networks can never swallow a user message
+     * (or lose failed messages), while automatically deduplicating once the remote host
+     * echoes the real `USER_INPUT` step in [serverTimeline].
+     */
+    fun reconcilePendingRemoteUserMessages(
+        serverTimeline: List<ChatTimelineItem>,
+        pending: List<PendingRemoteUserMessage>,
+        nowMs: Long = System.currentTimeMillis()
+    ): PendingUserReconcileResult {
+        if (pending.isEmpty()) {
+            return PendingUserReconcileResult(serverTimeline, emptyList())
+        }
+        val serverUsers = serverTimeline.filterIsInstance<ChatTimelineItem.UserParagraph>()
+        val remaining = mutableListOf<PendingRemoteUserMessage>()
+        val extraBubbles = mutableListOf<ChatTimelineItem.UserParagraph>()
+        var cursor = 0
+
+        for (p in pending) {
+            val searchStart = maxOf(cursor, p.serverUserCountBeforeSend.coerceAtLeast(0))
+            val normRaw = normalizeUserMatchText(p.rawText)
+            val normDisplay = normalizeUserMatchText(p.displayText)
+            var matchedIdx = -1
+
+            if (searchStart < serverUsers.size) {
+                for (i in searchStart until serverUsers.size) {
+                    val normServer = normalizeUserMatchText(serverUsers[i].text)
+                    val isMatch = if (normRaw.isNotBlank()) {
+                        normServer == normRaw ||
+                            normServer == normDisplay ||
+                            normServer.endsWith(normRaw) ||
+                            normRaw.endsWith(normServer)
+                    } else {
+                        // Attachment-only message: any newly committed server user turn at/after expected count matches.
+                        true
+                    }
+                    if (isMatch) {
+                        matchedIdx = i
+                        break
+                    }
+                }
+            }
+
+            if (matchedIdx >= 0) {
+                cursor = matchedIdx + 1
+                continue
+            }
+
+            // Expire only confirmed-sent awaiting-echo entries after a generous 90s grace window.
+            // Never expire actively SENDING or FAILED entries automatically.
+            if (p.awaitingServerEcho && (nowMs - p.createdAtMs) > 90_000L) {
+                continue
+            }
+
+            remaining += p
+            val uiDeliveryState = if (p.awaitingServerEcho) {
+                UserMessageDeliveryState.SENT
+            } else {
+                p.deliveryState
+            }
+            extraBubbles += ChatTimelineItem.UserParagraph(
+                id = p.id,
+                text = p.displayText,
+                deliveryState = uiDeliveryState,
+                deliveryError = p.deliveryError,
+                rawText = p.rawText,
+                rawAttachments = p.attachments
+            )
+        }
+
+        val combined = if (extraBubbles.isEmpty()) serverTimeline else serverTimeline + extraBubbles
+        return PendingUserReconcileResult(
+            timeline = combined,
+            remainingPending = remaining
+        )
+    }
+
     data class RemoteStepWindowMergeResult(
         val stepsByIndex: Map<Int, RemoteMessageStep>,
         val windowStartIndex: Int,
@@ -2076,6 +2214,20 @@ class AgydViewModel(
     private var remoteArtifactsJob: kotlinx.coroutines.Job? = null
     private var remoteFileSizeProbeJob: kotlinx.coroutines.Job? = null
     private var remoteSilentSessionsJob: kotlinx.coroutines.Job? = null
+    private var remoteDiscoveryDeferred: kotlinx.coroutines.Deferred<Result<Pair<String, List<RemoteSession>>>>? = null
+    private var remoteHeatmapPrewarmJob: kotlinx.coroutines.Job? = null
+    private var lastRemoteDiscoveryAtMs: Long = 0L
+    @Volatile
+    private var remoteHeatmapDiskCacheHydrated: Boolean = false
+    private var tokenHeatmapJob: kotlinx.coroutines.Job? = null
+    private val tokenHeatmapRequestSeq = AtomicLong(0L)
+    private val tokenHeatmapSummaryCache =
+        ConcurrentHashMap<Pair<TokenHeatmapSource, TokenHeatmapRange>, TokenHeatmapSummary>()
+    private data class CachedRemoteSessionHeatmap(
+        val lastModifiedTime: String,
+        val buckets: Map<String, DailyTokenBucket>
+    )
+    private val remoteSessionHeatmapCache = ConcurrentHashMap<RemoteSessionKey, CachedRemoteSessionHeatmap>()
     private var remoteModelCatalog: io.github.comicfly.agyd.data.remote.RemoteModelCatalog? = null
     private var previewArtifactSourceCardId: String? = null
     private var previewArtifactIsRemote: Boolean = false
@@ -2090,6 +2242,7 @@ class AgydViewModel(
         val fileDiffsByPath: MutableMap<String, RemoteTrajectoryFileDiff> = mutableMapOf(),
         val artifactContentCache: MutableMap<String, String> = mutableMapOf(),
         val fileSizeCache: MutableMap<String, Long> = mutableMapOf(),
+        val pendingUserMessages: MutableList<PendingRemoteUserMessage> = mutableListOf(),
         var timeline: List<ChatTimelineItem> = emptyList(),
         var windowStartIndex: Int = 0,
         var windowEndIndex: Int = 0,
@@ -2394,6 +2547,107 @@ class AgydViewModel(
                 }
                 dispatch(AgydIntent.RefreshExtensions)
             }
+            AgydIntent.OpenTokenHeatmap -> {
+                val cur = _state.value
+                val defaultSource = if (cur.controlMode == ControlMode.REMOTE) {
+                    TokenHeatmapSource.REMOTE
+                } else {
+                    TokenHeatmapSource.LOCAL
+                }
+                val cachedSummary = tokenHeatmapSummaryCache[defaultSource to cur.tokenHeatmapRange]
+                val cacheIsFresh = cachedSummary != null &&
+                    (System.currentTimeMillis() - cachedSummary.updatedAtMs) < 120_000L
+                _state.update {
+                    it.copy(
+                        destination = AppDestination.TOKEN_HEATMAP,
+                        drawerOpen = false,
+                        tokenHeatmapSource = defaultSource,
+                        tokenHeatmapSummary = cachedSummary,
+                        tokenHeatmapSelectedDate = resolveDefaultHeatmapDate(cachedSummary, null),
+                        isLoadingTokenHeatmap = !cacheIsFresh,
+                        tokenHeatmapError = null,
+                        tokenHeatmapProgressText = null
+                    )
+                }
+                if (!cacheIsFresh) {
+                    loadTokenHeatmap(
+                        source = defaultSource,
+                        range = cur.tokenHeatmapRange,
+                        force = false
+                    )
+                }
+            }
+            is AgydIntent.RefreshTokenHeatmap -> {
+                val cur = _state.value
+                loadTokenHeatmap(
+                    source = cur.tokenHeatmapSource,
+                    range = cur.tokenHeatmapRange,
+                    force = intent.force
+                )
+            }
+            is AgydIntent.SetTokenHeatmapSource -> {
+                val cur = _state.value
+                if (cur.tokenHeatmapSource == intent.source && cur.tokenHeatmapSummary != null && !cur.isLoadingTokenHeatmap) {
+                    return
+                }
+                val cachedSummary = tokenHeatmapSummaryCache[intent.source to cur.tokenHeatmapRange]
+                val cacheIsFresh = cachedSummary != null &&
+                    (System.currentTimeMillis() - cachedSummary.updatedAtMs) < 120_000L
+                if (cacheIsFresh) {
+                    tokenHeatmapJob?.cancel()
+                    tokenHeatmapRequestSeq.incrementAndGet()
+                }
+                _state.update {
+                    it.copy(
+                        tokenHeatmapSource = intent.source,
+                        tokenHeatmapSummary = cachedSummary,
+                        tokenHeatmapSelectedDate = resolveDefaultHeatmapDate(cachedSummary, null),
+                        isLoadingTokenHeatmap = !cacheIsFresh,
+                        tokenHeatmapError = null,
+                        tokenHeatmapProgressText = null
+                    )
+                }
+                if (!cacheIsFresh) {
+                    loadTokenHeatmap(
+                        source = intent.source,
+                        range = cur.tokenHeatmapRange,
+                        force = false
+                    )
+                }
+            }
+            is AgydIntent.SetTokenHeatmapRange -> {
+                val cur = _state.value
+                if (cur.tokenHeatmapRange == intent.range && cur.tokenHeatmapSummary != null && !cur.isLoadingTokenHeatmap) {
+                    return
+                }
+                val cachedSummary = tokenHeatmapSummaryCache[cur.tokenHeatmapSource to intent.range]
+                val cacheIsFresh = cachedSummary != null &&
+                    (System.currentTimeMillis() - cachedSummary.updatedAtMs) < 120_000L
+                if (cacheIsFresh) {
+                    tokenHeatmapJob?.cancel()
+                    tokenHeatmapRequestSeq.incrementAndGet()
+                }
+                _state.update {
+                    it.copy(
+                        tokenHeatmapRange = intent.range,
+                        tokenHeatmapSummary = cachedSummary,
+                        tokenHeatmapSelectedDate = resolveDefaultHeatmapDate(cachedSummary, cur.tokenHeatmapSelectedDate),
+                        isLoadingTokenHeatmap = !cacheIsFresh,
+                        tokenHeatmapError = null,
+                        tokenHeatmapProgressText = null
+                    )
+                }
+                if (!cacheIsFresh) {
+                    loadTokenHeatmap(
+                        source = cur.tokenHeatmapSource,
+                        range = intent.range,
+                        force = false
+                    )
+                }
+            }
+            is AgydIntent.SelectTokenHeatmapDate -> {
+                _state.update { it.copy(tokenHeatmapSelectedDate = intent.dateIso) }
+            }
             is AgydIntent.SetControlMode -> {
                 val hasCreds = runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(false)
                 _state.update {
@@ -2418,13 +2672,45 @@ class AgydViewModel(
                     }
                     if (hasCreds) {
                         val cur = _state.value
-                        if (cur.remoteInstances.isNotEmpty() && cur.remoteSessions.isNotEmpty()) {
+                        val discoveryFresh = (System.currentTimeMillis() - lastRemoteDiscoveryAtMs) < 60_000L
+                        val inFlightPrewarm = remoteDiscoveryDeferred?.takeIf { it.isActive }
+                        if (inFlightPrewarm != null) {
+                            _state.update { it.copy(remoteIsLoadingHosts = it.remoteInstances.isEmpty(), remoteIsLoadingSessions = it.remoteSessions.isEmpty(), remoteIsLoading = true) }
+                            scope.launch {
+                                inFlightPrewarm.await()
+                                val latest = _state.value
+                                val uuid = latest.remoteSelectedInstanceUuid
+                                val cid = latest.remoteSelectedCascadeId ?: latest.remoteSessions.firstOrNull()?.cascadeId
+                                _state.update { st ->
+                                    st.copy(
+                                        remoteSelectedCascadeId = st.remoteSelectedCascadeId ?: cid,
+                                        remoteIsLoadingHosts = false,
+                                        remoteIsLoadingSessions = false,
+                                        remoteIsLoading = st.remoteIsLoadingSteps
+                                    )
+                                }
+                                if (!uuid.isNullOrBlank() && !cid.isNullOrBlank() && latest.remoteTimeline.isEmpty()) {
+                                    loadRemoteSteps(uuid, cid, showSpinner = true, incremental = false)
+                                    loadRemoteTrajectoryFileDiffs(uuid, cid)
+                                    loadRemoteSessionUsage(uuid, cid, force = false)
+                                }
+                            }
+                        } else if (cur.remoteInstances.isNotEmpty() && cur.remoteSessions.isNotEmpty()) {
                             val uuid = cur.remoteSelectedInstanceUuid
-                            val cid = cur.remoteSelectedCascadeId
+                            val cid = cur.remoteSelectedCascadeId ?: cur.remoteSessions.firstOrNull()?.cascadeId
+                            if (cur.remoteSelectedCascadeId == null && cid != null) {
+                                _state.update { it.copy(remoteSelectedCascadeId = cid) }
+                            }
                             if (!uuid.isNullOrBlank()) {
-                                refreshRemoteSessionsSilent(uuid)
+                                if (!discoveryFresh) {
+                                    refreshRemoteSessionsSilent(uuid)
+                                }
                                 if (!cid.isNullOrBlank()) {
-                                    loadRemoteSteps(uuid, cid, showSpinner = false, incremental = true)
+                                    val needsInitialLoad = cur.remoteTimeline.isEmpty() && peekBucket(uuid, cid) == null
+                                    loadRemoteSteps(uuid, cid, showSpinner = needsInitialLoad, incremental = !needsInitialLoad)
+                                    if (needsInitialLoad) {
+                                        loadRemoteTrajectoryFileDiffs(uuid, cid)
+                                    }
                                     loadRemoteSessionUsage(uuid, cid, force = false)
                                 }
                             }
@@ -2667,6 +2953,14 @@ class AgydViewModel(
                 remoteInteractionMap.clear()
                 dismissedRemoteApprovalIds.clear()
                 remoteModelCatalog = null
+                remoteDiscoveryDeferred?.cancel()
+                remoteDiscoveryDeferred = null
+                remoteHeatmapPrewarmJob?.cancel()
+                remoteHeatmapPrewarmJob = null
+                lastRemoteDiscoveryAtMs = 0L
+                remoteSessionHeatmapCache.clear()
+                tokenHeatmapSummaryCache.keys.removeIf { it.first != TokenHeatmapSource.LOCAL }
+                scope.launch { runtimeManager.clearRemoteHeatmapCache() }
                 AntigravityRemoteClient.clearCredentials {
                     _state.update {
                         it.copy(
@@ -3381,6 +3675,10 @@ class AgydViewModel(
                 editedText = intent.editedText,
                 isLatestUserMessage = intent.isLatestUserMessage
             )
+
+            is AgydIntent.RetryFailedUserMessage -> handleRetryFailedUserMessage(intent.itemId)
+            is AgydIntent.EditFailedUserMessage -> handleEditFailedUserMessage(intent.itemId)
+            is AgydIntent.DismissFailedUserMessage -> handleDismissFailedUserMessage(intent.itemId)
 
             AgydIntent.EmergencyStop -> {
                 suppressAutoQueueDrain = true
@@ -4253,6 +4551,9 @@ class AgydViewModel(
      * `agy`, and auto-connect `agyd serve` when onboarding was already completed.
      */
     private fun autoBootstrapRuntime(prefs: UserPreferences) {
+        if (prefs.onboardingCompleted) {
+            prewarmRemoteInBackground()
+        }
         scope.launch {
             val root = runtimeManager.checkRootAndMountMaster()
             _state.update { it.copy(rootCheck = root) }
@@ -4853,6 +5154,176 @@ class AgydViewModel(
         }
     }
 
+    private suspend fun hydrateRemoteHeatmapDiskCacheIfNeeded() {
+        if (remoteHeatmapDiskCacheHydrated) return
+        val entries = runtimeManager.readRemoteHeatmapCache()
+        for (e in entries) {
+            if (e.instanceUuid.isBlank() || e.cascadeId.isBlank() || e.lastModifiedTime.isBlank()) continue
+            remoteSessionHeatmapCache.putIfAbsent(
+                RemoteSessionKey(e.instanceUuid, e.cascadeId),
+                CachedRemoteSessionHeatmap(
+                    lastModifiedTime = e.lastModifiedTime,
+                    buckets = e.buckets
+                )
+            )
+        }
+        remoteHeatmapDiskCacheHydrated = true
+    }
+
+    private fun persistRemoteHeatmapCacheAsync() {
+        scope.launch(Dispatchers.IO) {
+            val snapshot = remoteSessionHeatmapCache.entries.map { (key, value) ->
+                RemoteHeatmapCacheEntry(
+                    instanceUuid = key.instanceUuid,
+                    cascadeId = key.cascadeId,
+                    lastModifiedTime = value.lastModifiedTime,
+                    buckets = value.buckets
+                )
+            }
+            runtimeManager.writeRemoteHeatmapCache(snapshot)
+        }
+    }
+
+    /**
+     * Silently pre-warms remote hosts, sessions, model catalog, and recent uncached session
+     * usage buckets once at app launch (single-flight deduplicated, off the main thread) so
+     * switching to Remote or opening the Token Heatmap feels instant.
+     */
+    private fun prewarmRemoteInBackground() {
+        scope.launch(Dispatchers.IO) {
+            hydrateRemoteHeatmapDiskCacheIfNeeded()
+            val hasCreds = runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(false)
+            _state.update { it.copy(remoteHasCredentials = hasCreds) }
+            if (!hasCreds) return@launch
+            val res = ensureRemoteDiscoverySingleFlight(force = false)
+            res.onSuccess { (uuid, sessions) ->
+                prewarmRecentRemoteHeatmapBuckets(uuid, sessions)
+            }
+        }
+    }
+
+    private fun prewarmRecentRemoteHeatmapBuckets(
+        instanceUuid: String,
+        sessions: List<RemoteSession>
+    ) {
+        if (remoteHeatmapPrewarmJob?.isActive == true) return
+        remoteHeatmapPrewarmJob = scope.launch(Dispatchers.IO) {
+            hydrateRemoteHeatmapDiskCacheIfNeeded()
+            val cutoffMs = System.currentTimeMillis() - (92L * 86_400_000L)
+            val uncachedRecent = sessions
+                .asSequence()
+                .filter { it.stepCount > 0 }
+                .filter { s ->
+                    val modMs = TokenHeatmapAggregator.parseTimestampStringMs(s.lastModifiedTime)
+                    modMs == null || modMs >= cutoffMs
+                }
+                .sortedByDescending { s ->
+                    TokenHeatmapAggregator.parseTimestampStringMs(s.lastModifiedTime) ?: 0L
+                }
+                .filter { s ->
+                    val cached = remoteSessionHeatmapCache[RemoteSessionKey(instanceUuid, s.cascadeId)]
+                    cached == null || cached.lastModifiedTime != s.lastModifiedTime
+                }
+                .take(8)
+                .toList()
+            if (uncachedRecent.isEmpty()) return@launch
+            val semaphore = Semaphore(2)
+            var fetchedAny = false
+            coroutineScope {
+                uncachedRecent.map { sess ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            AntigravityRemoteClient.getSessionUsage(
+                                instanceUuid = instanceUuid,
+                                cascadeId = sess.cascadeId,
+                                readTimeoutMs = 22_000,
+                                includeTokenBaseFallback = false,
+                                fallbackModifiedTime = sess.lastModifiedTime
+                            ).onSuccess { snap ->
+                                remoteSessionHeatmapCache[RemoteSessionKey(instanceUuid, sess.cascadeId)] =
+                                    CachedRemoteSessionHeatmap(
+                                        lastModifiedTime = sess.lastModifiedTime,
+                                        buckets = snap.dailyBuckets
+                                    )
+                                fetchedAny = true
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+            if (fetchedAny) {
+                persistRemoteHeatmapCacheAsync()
+            }
+        }
+    }
+
+    private suspend fun ensureRemoteDiscoverySingleFlight(
+        force: Boolean
+    ): Result<Pair<String, List<RemoteSession>>> {
+        val cur = _state.value
+        val curUuid = cur.remoteSelectedInstanceUuid
+        val curOnline = curUuid != null && cur.remoteInstances.any { it.uuid == curUuid && it.isOnline }
+        val isFresh = (System.currentTimeMillis() - lastRemoteDiscoveryAtMs) < 60_000L
+
+        if (!force && curUuid != null && curOnline && cur.remoteSessions.isNotEmpty() && isFresh) {
+            return Result.success(curUuid to cur.remoteSessions)
+        }
+
+        if (!force) {
+            remoteDiscoveryDeferred?.takeIf { it.isActive }?.let { inFlight ->
+                return inFlight.await()
+            }
+        }
+
+        val deferred = scope.async(Dispatchers.IO) {
+            val hasCreds = runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(false)
+            if (!hasCreds) {
+                return@async Result.failure<Pair<String, List<RemoteSession>>>(
+                    IllegalStateException("尚未登录远程控制账号，请先在设置中登录")
+                )
+            }
+            val instances = AntigravityRemoteClient.listInstances().getOrElse {
+                return@async Result.failure(IllegalStateException(it.message ?: "获取远程主机列表失败"))
+            }
+            val prevSelected = _state.value.remoteSelectedInstanceUuid
+            val picked = instances.firstOrNull { it.uuid == prevSelected && it.isOnline }
+                ?: instances.firstOrNull { it.isOnline }
+                ?: instances.firstOrNull { it.uuid == prevSelected }
+                ?: instances.firstOrNull()
+                ?: return@async Result.failure(IllegalStateException("未检测到已绑定的远程主机"))
+            if (!picked.isOnline) {
+                _state.update { st ->
+                    st.copy(
+                        remoteHasCredentials = true,
+                        remoteInstances = instances,
+                        remoteSelectedInstanceUuid = st.remoteSelectedInstanceUuid ?: picked.uuid
+                    )
+                }
+                return@async Result.failure(IllegalStateException("远程主机「${picked.name}」当前离线"))
+            }
+            val sessions = AntigravityRemoteClient.listSessions(picked.uuid, readTimeoutMs = 35_000)
+                .getOrElse {
+                    return@async Result.failure(IllegalStateException(it.message ?: "拉取远程会话列表失败"))
+                }
+            lastRemoteDiscoveryAtMs = System.currentTimeMillis()
+            _state.update { st ->
+                val sameHost = st.remoteSelectedInstanceUuid == null || st.remoteSelectedInstanceUuid == picked.uuid
+                st.copy(
+                    remoteHasCredentials = true,
+                    remoteInstances = instances,
+                    remoteSelectedInstanceUuid = if (sameHost) picked.uuid else st.remoteSelectedInstanceUuid,
+                    remoteSessions = if (sameHost) sessions else st.remoteSessions
+                )
+            }
+            if (_state.value.remoteSessionConfig.availableModels.isEmpty()) {
+                loadRemoteModelCatalog(picked.uuid)
+            }
+            Result.success(picked.uuid to sessions)
+        }
+        remoteDiscoveryDeferred = deferred
+        return deferred.await()
+    }
+
     private fun refreshRemoteInstances() {
         scope.launch {
             val hasCreds = runCatching { AntigravityRemoteClient.hasCredentials() }.getOrDefault(false)
@@ -4896,6 +5367,7 @@ class AgydViewModel(
                         )
                     }
                     if (nextUuid != null) {
+                        lastRemoteDiscoveryAtMs = System.currentTimeMillis()
                         loadRemoteSessions(nextUuid)
                     } else {
                         _state.update {
@@ -5110,12 +5582,27 @@ class AgydViewModel(
             remoteUsageJob?.cancel()
         }
         remoteUsageJob = scope.launch {
-            val wsUri = _state.value.remoteSessions
+            val remoteSess = _state.value.remoteSessions
                 .firstOrNull { it.cascadeId == cascadeId }
+            val wsUri = remoteSess
                 ?.workspaceUri
                 ?.takeIf { it.isNotBlank() }
-            AntigravityRemoteClient.getSessionUsage(instanceUuid, cascadeId, workspaceUri = wsUri)
+            AntigravityRemoteClient.getSessionUsage(
+                instanceUuid = instanceUuid,
+                cascadeId = cascadeId,
+                workspaceUri = wsUri,
+                fallbackModifiedTime = remoteSess?.lastModifiedTime
+            )
                 .onSuccess { snap ->
+                    val modTime = remoteSess?.lastModifiedTime
+                    if (snap.dailyBuckets.isNotEmpty() && !modTime.isNullOrBlank()) {
+                        remoteSessionHeatmapCache[RemoteSessionKey(instanceUuid, cascadeId)] =
+                            CachedRemoteSessionHeatmap(
+                                lastModifiedTime = modTime,
+                                buckets = snap.dailyBuckets
+                            )
+                        persistRemoteHeatmapCacheAsync()
+                    }
                     _state.update { cur ->
                         if (cur.remoteSelectedInstanceUuid != instanceUuid ||
                             cur.remoteSelectedCascadeId != cascadeId
@@ -5921,10 +6408,18 @@ class AgydViewModel(
                         )
                         val isCurrentView = cur.remoteSelectedInstanceUuid == instanceUuid &&
                             cur.remoteSelectedCascadeId == cascadeId
-                        val nextTimeline = mapRemoteStepsToTimeline(
+                        val serverTimeline = mapRemoteStepsToTimeline(
                             orderedSteps,
                             if (isCurrentView) cur.remoteTimeline else bucket.timeline
                         )
+                        val reconciled = AgydReducer.reconcilePendingRemoteUserMessages(
+                            serverTimeline = serverTimeline,
+                            pending = bucket.pendingUserMessages,
+                            nowMs = syncTime
+                        )
+                        bucket.pendingUserMessages.clear()
+                        bucket.pendingUserMessages.addAll(reconciled.remainingPending)
+                        val nextTimeline = reconciled.timeline
                         bucket.timeline = nextTimeline
                         bucket.pendingApprovals = approvals
                         bucket.backgroundTasks = mergedBgTasks
@@ -6001,10 +6496,17 @@ class AgydViewModel(
                     _state.update { latest ->
                         val isCurrentView = latest.remoteSelectedInstanceUuid == uuid &&
                             latest.remoteSelectedCascadeId == cid
-                        val nextTimeline = mapRemoteStepsToTimeline(
+                        val serverTimeline = mapRemoteStepsToTimeline(
                             orderedSteps,
                             if (isCurrentView) latest.remoteTimeline else bucket.timeline
                         )
+                        val reconciled = AgydReducer.reconcilePendingRemoteUserMessages(
+                            serverTimeline = serverTimeline,
+                            pending = bucket.pendingUserMessages
+                        )
+                        bucket.pendingUserMessages.clear()
+                        bucket.pendingUserMessages.addAll(reconciled.remainingPending)
+                        val nextTimeline = reconciled.timeline
                         bucket.timeline = nextTimeline
                         if (!isCurrentView) {
                             latest
@@ -6065,14 +6567,18 @@ class AgydViewModel(
             if (rawText.isBlank()) header else "$header\n\n$rawText"
         }
 
+        val localBubbleId = "usr-${UUID.randomUUID()}"
         // Append the user bubble BEFORE sending over WebSocket so rapid TurnStatusUpdated
         // or session/new responses can never observe a timeline missing the user turn.
         _state.update {
             val isViewingTarget = targetSessionId == null || targetSessionId == it.currentSessionId
             val baseTimeline = if (isViewingTarget) it.timeline else it.sessionTimelines[targetSessionId].orEmpty()
             val newTimeline = baseTimeline + ChatTimelineItem.UserParagraph(
-                id = "usr-${UUID.randomUUID()}",
-                text = displayBubbleText
+                id = localBubbleId,
+                text = displayBubbleText,
+                deliveryState = UserMessageDeliveryState.SENT,
+                rawText = rawText,
+                rawAttachments = attachments
             )
             val nextTimelines = if (!targetSessionId.isNullOrBlank()) {
                 it.sessionTimelines + (targetSessionId to newTimeline)
@@ -6105,8 +6611,28 @@ class AgydViewModel(
             thoughtLevel = desiredThought
         )
         if (!sent) {
-            _state.update {
-                it.copy(bannerMessage = "本地服务未连接，请先启动连接后再发送。")
+            fun markFailed(list: List<ChatTimelineItem>): List<ChatTimelineItem> = list.map { item ->
+                if (item is ChatTimelineItem.UserParagraph && item.id == localBubbleId) {
+                    item.copy(
+                        deliveryState = UserMessageDeliveryState.FAILED,
+                        deliveryError = "本地服务未连接"
+                    )
+                } else item
+            }
+            _state.update { s ->
+                val isViewingTarget = targetSessionId == null || targetSessionId == s.currentSessionId
+                val updatedMap = if (!targetSessionId.isNullOrBlank()) {
+                    s.sessionTimelines[targetSessionId]?.let { tl ->
+                        s.sessionTimelines + (targetSessionId to markFailed(tl))
+                    } ?: s.sessionTimelines
+                } else s.sessionTimelines
+                s.copy(
+                    timeline = if (isViewingTarget) markFailed(s.timeline) else s.timeline,
+                    sessionTimelines = updatedMap,
+                    awaitingNewSessionId = if (targetSessionId.isNullOrBlank()) false else s.awaitingNewSessionId,
+                    activeTurnStartedAtMs = null,
+                    bannerMessage = "本地服务未连接，可点消息下方重试或编辑。"
+                )
             }
         }
     }
@@ -6194,14 +6720,70 @@ class AgydViewModel(
             if (text.isBlank()) header else "$header\n\n$text"
         }
         val optimisticBubbleId = "remote-opt-${UUID.randomUUID()}"
+        val serverUserCountBeforeSend = existingCid?.let { cid ->
+            peekBucket(uuid, cid)?.stepsByIndex?.values?.count {
+                it.role == RemoteStepRole.USER && it.text.isNotBlank()
+            }
+        } ?: cur.remoteTimeline.count {
+            it is ChatTimelineItem.UserParagraph && !it.id.startsWith("remote-opt-")
+        }
+        val pendingRecord = PendingRemoteUserMessage(
+            id = optimisticBubbleId,
+            rawText = text,
+            displayText = displayBubbleText,
+            attachments = attachments,
+            createdAtMs = sendStartedAt,
+            serverUserCountBeforeSend = serverUserCountBeforeSend,
+            deliveryState = UserMessageDeliveryState.SENDING,
+            awaitingServerEcho = false,
+            deliveryError = null
+        )
         val optimisticBubble = ChatTimelineItem.UserParagraph(
             id = optimisticBubbleId,
-            text = displayBubbleText
+            text = displayBubbleText,
+            deliveryState = UserMessageDeliveryState.SENDING,
+            rawText = text,
+            rawAttachments = attachments
         )
         if (existingCid != null) {
             val targetBucket = bucketFor(uuid, existingCid)
+            targetBucket.pendingUserMessages += pendingRecord
             targetBucket.timeline = targetBucket.timeline + optimisticBubble
         }
+
+        fun updateOptimisticInBucketAndUi(
+            boundCid: String?,
+            transformPending: (PendingRemoteUserMessage) -> PendingRemoteUserMessage?,
+            transformBubble: (ChatTimelineItem.UserParagraph) -> ChatTimelineItem.UserParagraph?
+        ) {
+            if (boundCid != null) {
+                peekBucket(uuid, boundCid)?.let { b ->
+                    val idx = b.pendingUserMessages.indexOfFirst { it.id == optimisticBubbleId }
+                    if (idx >= 0) {
+                        val updated = transformPending(b.pendingUserMessages[idx])
+                        if (updated == null) b.pendingUserMessages.removeAt(idx)
+                        else b.pendingUserMessages[idx] = updated
+                    }
+                    b.timeline = b.timeline.mapNotNull { item ->
+                        if (item is ChatTimelineItem.UserParagraph && item.id == optimisticBubbleId) {
+                            transformBubble(item)
+                        } else item
+                    }
+                }
+            }
+            _state.update { s ->
+                val matchesTarget = s.remoteSelectedInstanceUuid == uuid &&
+                    (boundCid == null || s.remoteSelectedCascadeId == boundCid || s.remoteSelectedCascadeId == null)
+                if (!matchesTarget) s else s.copy(
+                    remoteTimeline = s.remoteTimeline.mapNotNull { item ->
+                        if (item is ChatTimelineItem.UserParagraph && item.id == optimisticBubbleId) {
+                            transformBubble(item)
+                        } else item
+                    }
+                )
+            }
+        }
+
         _state.update {
             val isViewingTarget = it.remoteSelectedInstanceUuid == uuid &&
                 it.remoteSelectedCascadeId == existingCid
@@ -6224,19 +6806,31 @@ class AgydViewModel(
             for (att in attachments) {
                 val readRes = runtimeManager.readRemoteAttachmentMedia(att)
                 if (readRes.isFailure) {
-                    peekBucket(uuid, existingCid)?.let { b ->
-                        b.timeline = b.timeline.filterNot { item -> item.id == optimisticBubbleId }
-                    }
+                    val errMsg = readRes.exceptionOrNull()?.message ?: "读取上传文件失败"
                     if (draftSendToken != null && pendingRemoteDraftSendToken == draftSendToken) {
                         pendingRemoteDraftSendToken = null
                     }
+                    updateOptimisticInBucketAndUi(
+                        boundCid = existingCid,
+                        transformPending = {
+                            it.copy(
+                                deliveryState = UserMessageDeliveryState.FAILED,
+                                awaitingServerEcho = false,
+                                deliveryError = errMsg
+                            )
+                        },
+                        transformBubble = {
+                            it.copy(
+                                deliveryState = UserMessageDeliveryState.FAILED,
+                                deliveryError = errMsg
+                            )
+                        }
+                    )
                     _state.update {
                         it.copy(
                             remoteIsSending = false,
                             remoteActiveTurnStartedAtMs = if (isFollowUp) it.remoteActiveTurnStartedAtMs else null,
-                            remotePendingAttachments = attachments + it.remotePendingAttachments,
-                            remoteTimeline = it.remoteTimeline.filterNot { item -> item.id == optimisticBubbleId },
-                            remoteError = readRes.exceptionOrNull()?.message ?: "读取上传文件失败"
+                            remoteError = errMsg
                         )
                     }
                     return@launch
@@ -6245,22 +6839,38 @@ class AgydViewModel(
             }
 
             val cid = existingCid ?: AntigravityRemoteClient.startSession(uuid).getOrElse { err ->
+                val errMsg = err.message ?: "创建远程会话失败"
                 if (draftSendToken != null && pendingRemoteDraftSendToken == draftSendToken) {
                     pendingRemoteDraftSendToken = null
                 }
+                updateOptimisticInBucketAndUi(
+                    boundCid = null,
+                    transformPending = {
+                        it.copy(
+                            deliveryState = UserMessageDeliveryState.FAILED,
+                            awaitingServerEcho = false,
+                            deliveryError = errMsg
+                        )
+                    },
+                    transformBubble = {
+                        it.copy(
+                            deliveryState = UserMessageDeliveryState.FAILED,
+                            deliveryError = errMsg
+                        )
+                    }
+                )
                 _state.update {
                     it.copy(
                         remoteIsSending = false,
                         remoteActiveTurnStartedAtMs = null,
-                        remotePendingAttachments = attachments + it.remotePendingAttachments,
-                        remoteTimeline = it.remoteTimeline.filterNot { item -> item.id == optimisticBubbleId },
-                        remoteError = err.message ?: "创建远程会话失败"
+                        remoteError = errMsg
                     )
                 }
                 return@launch
             }
             if (existingCid == null) {
                 val newBucket = bucketFor(uuid, cid)
+                newBucket.pendingUserMessages += pendingRecord.copy(serverUserCountBeforeSend = 0)
                 newBucket.timeline = listOf(optimisticBubble)
                 // Only bind the new cascade to the active screen if the user is STILL on this exact draft!
                 // Never hijack the user away if they switched to another session while StartCascade was in flight.
@@ -6292,6 +6902,24 @@ class AgydViewModel(
                 .onSuccess {
                     attachments.forEach { runtimeManager.deleteStagedRemoteAttachmentFiles(it) }
                     remoteLastActivityAtMs = System.currentTimeMillis()
+                    // Keep optimistic bubble protected until GetCascadeTrajectorySteps actually echoes
+                    // the committed USER_INPUT step, preventing lagging polls from swallowing it.
+                    updateOptimisticInBucketAndUi(
+                        boundCid = cid,
+                        transformPending = {
+                            it.copy(
+                                deliveryState = UserMessageDeliveryState.SENT,
+                                awaitingServerEcho = true,
+                                deliveryError = null
+                            )
+                        },
+                        transformBubble = {
+                            it.copy(
+                                deliveryState = UserMessageDeliveryState.SENT,
+                                deliveryError = null
+                            )
+                        }
+                    )
                     _state.update { s ->
                         s.copy(
                             remoteIsSending = false,
@@ -6312,10 +6940,12 @@ class AgydViewModel(
                     startRemotePolling()
                 }
                 .onFailure { err ->
-                    peekBucket(uuid, cid)?.let { b ->
-                        b.timeline = b.timeline.filterNot { item -> item.id == optimisticBubbleId }
-                    }
                     if (isFollowUp) {
+                        updateOptimisticInBucketAndUi(
+                            boundCid = cid,
+                            transformPending = { null },
+                            transformBubble = { null }
+                        )
                         // Graceful fallback if remote host rejects mid-turn SendUserCascadeMessage:
                         // place into follow-up queue and auto-send as soon as the active run completes.
                         val queued = QueuedFollowUpPrompt(
@@ -6328,25 +6958,125 @@ class AgydViewModel(
                         _state.update { s ->
                             s.copy(
                                 remoteIsSending = false,
-                                remoteTimeline = s.remoteTimeline.filterNot { item -> item.id == optimisticBubbleId },
                                 queuedPrompts = s.queuedPrompts + queued,
                                 bannerMessage = "当前轮次执行中，已加入待发送队列并在结束后自动发送"
                             )
                         }
                         startRemotePolling()
                     } else {
+                        val errMsg = err.message ?: "发送远程消息失败"
+                        // Keep the failed bubble visible in-place (with Retry / Edit / Delete)
+                        // so network instability NEVER silently swallows the user's message.
+                        updateOptimisticInBucketAndUi(
+                            boundCid = cid,
+                            transformPending = {
+                                it.copy(
+                                    deliveryState = UserMessageDeliveryState.FAILED,
+                                    awaitingServerEcho = false,
+                                    deliveryError = errMsg
+                                )
+                            },
+                            transformBubble = {
+                                it.copy(
+                                    deliveryState = UserMessageDeliveryState.FAILED,
+                                    deliveryError = errMsg
+                                )
+                            }
+                        )
                         _state.update {
                             it.copy(
                                 remoteIsSending = false,
                                 remoteActiveTurnStartedAtMs = null,
-                                remotePendingAttachments = attachments + it.remotePendingAttachments,
-                                remoteTimeline = it.remoteTimeline.filterNot { item -> item.id == optimisticBubbleId },
-                                remoteError = err.message ?: "发送远程消息失败"
+                                remoteError = errMsg
                             )
                         }
                     }
                 }
         }
+    }
+
+    private fun removeFailedUserMessageFromState(itemId: String): Pair<ChatTimelineItem.UserParagraph?, ControlMode> {
+        val cur = _state.value
+        if (cur.controlMode == ControlMode.REMOTE) {
+            val found = cur.remoteTimeline
+                .filterIsInstance<ChatTimelineItem.UserParagraph>()
+                .firstOrNull { it.id == itemId }
+            val uuid = cur.remoteSelectedInstanceUuid
+            val cid = cur.remoteSelectedCascadeId
+            if (!uuid.isNullOrBlank() && !cid.isNullOrBlank()) {
+                peekBucket(uuid, cid)?.let { b ->
+                    b.pendingUserMessages.removeAll { it.id == itemId }
+                    b.timeline = b.timeline.filterNot { it.id == itemId }
+                }
+            }
+            _state.update { s ->
+                s.copy(
+                    remoteTimeline = s.remoteTimeline.filterNot { it.id == itemId },
+                    remoteError = null
+                )
+            }
+            return found to ControlMode.REMOTE
+        } else {
+            val found = cur.timeline
+                .filterIsInstance<ChatTimelineItem.UserParagraph>()
+                .firstOrNull { it.id == itemId }
+            val sid = cur.currentSessionId
+            _state.update { s ->
+                val nextTl = s.timeline.filterNot { it.id == itemId }
+                val nextMap = if (!sid.isNullOrBlank()) {
+                    s.sessionTimelines + (sid to nextTl)
+                } else s.sessionTimelines
+                s.copy(
+                    timeline = nextTl,
+                    sessionTimelines = nextMap,
+                    bannerMessage = null
+                )
+            }
+            return found to ControlMode.LOCAL
+        }
+    }
+
+    private fun handleRetryFailedUserMessage(itemId: String) {
+        val (target, mode) = removeFailedUserMessageFromState(itemId)
+        if (target == null) return
+        if (mode == ControlMode.REMOTE) {
+            sendRemotePrompt(
+                overrideText = target.rawText,
+                overrideAttachments = target.rawAttachments,
+                targetCascadeId = _state.value.remoteSelectedCascadeId,
+                forceImmediate = true
+            )
+        } else {
+            if (_state.value.connectionState != DaemonConnectionState.CONNECTED) {
+                dispatch(AgydIntent.EnsureConnected)
+            }
+            dispatchLocalPromptNow(
+                rawText = target.rawText,
+                attachments = target.rawAttachments,
+                targetSessionId = _state.value.currentSessionId
+            )
+        }
+    }
+
+    private fun handleEditFailedUserMessage(itemId: String) {
+        val (target, mode) = removeFailedUserMessageFromState(itemId)
+        if (target == null) return
+        _state.update { s ->
+            val mergedDraft = if (s.inputDraft.isBlank()) target.rawText else "${target.rawText}\n${s.inputDraft}"
+            s.copy(
+                inputDraft = mergedDraft,
+                pendingAttachments = if (mode == ControlMode.LOCAL) {
+                    target.rawAttachments + s.pendingAttachments
+                } else s.pendingAttachments,
+                remotePendingAttachments = if (mode == ControlMode.REMOTE) {
+                    target.rawAttachments + s.remotePendingAttachments
+                } else s.remotePendingAttachments
+            )
+        }
+    }
+
+    private fun handleDismissFailedUserMessage(itemId: String) {
+        removeFailedUserMessageFromState(itemId)
     }
 
     private fun cancelRemoteSession() {
@@ -6852,5 +7582,319 @@ class AgydViewModel(
             }
         }
         return out
+    }
+
+    private fun resolveDefaultHeatmapDate(
+        summary: TokenHeatmapSummary?,
+        preferredDateIso: String?
+    ): String? {
+        if (summary == null) return null
+        val todayIso = LocalDate.ofEpochDay(summary.endEpochDay).format(DateTimeFormatter.ISO_LOCAL_DATE)
+        val prevEpochDay = preferredDateIso?.let {
+            runCatching { LocalDate.parse(it).toEpochDay() }.getOrNull()
+        }
+        val keepPrev = preferredDateIso != null &&
+            prevEpochDay != null &&
+            prevEpochDay in summary.startEpochDay..summary.endEpochDay &&
+            (summary.daysByIso.containsKey(preferredDateIso) || summary.daysByIso.isEmpty())
+        return when {
+            keepPrev -> preferredDateIso
+            summary.daysByIso.containsKey(todayIso) -> todayIso
+            summary.daysByIso.isNotEmpty() -> summary.daysByIso.values.maxByOrNull { it.epochDay }?.dateIso
+            else -> todayIso
+        }
+    }
+
+    private fun loadTokenHeatmap(
+        source: TokenHeatmapSource,
+        range: TokenHeatmapRange,
+        force: Boolean
+    ) {
+        tokenHeatmapJob?.cancel()
+        val reqSeq = tokenHeatmapRequestSeq.incrementAndGet()
+        tokenHeatmapJob = scope.launch(Dispatchers.Default) {
+            _state.update { cur ->
+                if (cur.tokenHeatmapSource != source || cur.tokenHeatmapRange != range) cur
+                else cur.copy(
+                    isLoadingTokenHeatmap = true,
+                    tokenHeatmapError = null,
+                    tokenHeatmapProgressText = if (source == TokenHeatmapSource.LOCAL) null else "正在准备远程数据…"
+                )
+            }
+
+            val prefs = _state.value.preferences
+            val today = LocalDate.now()
+            val localDaysRef = AtomicReference<Map<String, DailyTokenBucket>>(emptyMap())
+            val localScannedRef = AtomicInteger(0)
+            val remoteDaysRef = AtomicReference<Map<String, DailyTokenBucket>>(emptyMap())
+            val remoteScannedRef = AtomicInteger(0)
+            val lastUiEmitMs = AtomicLong(0L)
+
+            fun emitSummary(
+                finalizing: Boolean,
+                progressText: String? = null,
+                errorText: String? = null,
+                forceEmit: Boolean = false
+            ) {
+                if (tokenHeatmapRequestSeq.get() != reqSeq) return
+                val now = System.currentTimeMillis()
+                if (!finalizing && !forceEmit && (now - lastUiEmitMs.get()) < 450L) {
+                    // Only refresh lightweight progress text without rebuilding summary & canvas
+                    if (progressText != null) {
+                        _state.update { cur ->
+                            if (tokenHeatmapRequestSeq.get() != reqSeq ||
+                                cur.tokenHeatmapSource != source ||
+                                cur.tokenHeatmapRange != range
+                            ) cur else cur.copy(tokenHeatmapProgressText = progressText)
+                        }
+                    }
+                    return
+                }
+                lastUiEmitMs.set(now)
+                val combinedMaps = buildList {
+                    if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) {
+                        localDaysRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                    if (source == TokenHeatmapSource.REMOTE || source == TokenHeatmapSource.ALL) {
+                        remoteDaysRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                }
+                val totalScanned =
+                    (if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) localScannedRef.get() else 0) +
+                        (if (source == TokenHeatmapSource.REMOTE || source == TokenHeatmapSource.ALL) remoteScannedRef.get() else 0)
+                val merged = TokenHeatmapAggregator.mergeDailyBucketMaps(combinedMaps)
+                val failedWithNoData = finalizing && errorText != null && merged.isEmpty()
+                val summary = if (failedWithNoData) {
+                    null
+                } else {
+                    TokenHeatmapAggregator.buildSummary(
+                        mergedDays = merged,
+                        rangeDays = range.days,
+                        scannedSessions = totalScanned,
+                        today = today
+                    )
+                }
+                if (finalizing && summary != null && (errorText == null || summary.activeDays > 0)) {
+                    tokenHeatmapSummaryCache[source to range] = summary
+                }
+                _state.update { cur ->
+                    if (tokenHeatmapRequestSeq.get() != reqSeq ||
+                        cur.tokenHeatmapSource != source ||
+                        cur.tokenHeatmapRange != range
+                    ) {
+                        cur
+                    } else {
+                        cur.copy(
+                            tokenHeatmapSummary = summary,
+                            tokenHeatmapSelectedDate = resolveDefaultHeatmapDate(summary, cur.tokenHeatmapSelectedDate),
+                            isLoadingTokenHeatmap = !finalizing,
+                            tokenHeatmapProgressText = if (finalizing) null else progressText,
+                            tokenHeatmapError = errorText
+                        )
+                    }
+                }
+            }
+
+            val errors = java.util.Collections.synchronizedList(mutableListOf<String>())
+            try {
+                coroutineScope {
+                    val localDeferred = if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) {
+                        async(Dispatchers.IO) {
+                            runtimeManager.loadLocalTokenHeatmap(
+                                prefs = prefs,
+                                rangeDays = range.days,
+                                forceRescan = force
+                            ).onSuccess { scan ->
+                                localDaysRef.set(scan.daysByIso)
+                                localScannedRef.set(scan.scannedSessions)
+                                if (source == TokenHeatmapSource.ALL) {
+                                    emitSummary(
+                                        finalizing = false,
+                                        progressText = "本地已就绪，同步远程中…",
+                                        forceEmit = true
+                                    )
+                                }
+                            }.onFailure { err ->
+                                errors += (err.message ?: "无法读取本地会话记录")
+                            }
+                        }
+                    } else null
+
+                    val remoteDeferred = if (source == TokenHeatmapSource.REMOTE || source == TokenHeatmapSource.ALL) {
+                        async(Dispatchers.IO) {
+                            loadRemoteTokenHeatmap(
+                                rangeDays = range.days,
+                                force = force,
+                                onProgress = { partialDays, scannedSoFar, doneCount, totalCount, isSeed ->
+                                    if (tokenHeatmapRequestSeq.get() != reqSeq) return@loadRemoteTokenHeatmap
+                                    remoteDaysRef.set(partialDays)
+                                    remoteScannedRef.set(scannedSoFar)
+                                    val label = if (totalCount > 0) {
+                                        "同步远程 $doneCount/$totalCount"
+                                    } else {
+                                        "正在同步远程…"
+                                    }
+                                    emitSummary(
+                                        finalizing = false,
+                                        progressText = label,
+                                        forceEmit = isSeed
+                                    )
+                                }
+                            ).onSuccess { (daysMap, count) ->
+                                remoteDaysRef.set(daysMap)
+                                remoteScannedRef.set(count)
+                            }.onFailure { err ->
+                                errors += (err.message ?: "无法读取远程主机用量")
+                            }
+                        }
+                    } else null
+
+                    localDeferred?.await()
+                    remoteDeferred?.await()
+                }
+
+                val hasAnyData = localDaysRef.get().isNotEmpty() || remoteDaysRef.get().isNotEmpty()
+                val effectiveError = if (!hasAnyData && errors.isNotEmpty()) {
+                    errors.distinct().joinToString("；")
+                } else null
+                emitSummary(finalizing = true, errorText = effectiveError, forceEmit = true)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (tokenHeatmapRequestSeq.get() == reqSeq) {
+                    _state.update { cur ->
+                        if (cur.tokenHeatmapSource != source || cur.tokenHeatmapRange != range) cur
+                        else cur.copy(
+                            isLoadingTokenHeatmap = false,
+                            tokenHeatmapProgressText = null,
+                            tokenHeatmapError = t.message ?: "统计 Token 用量失败"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun loadRemoteTokenHeatmap(
+        rangeDays: Int,
+        force: Boolean,
+        onProgress: (Map<String, DailyTokenBucket>, Int, Int, Int, Boolean) -> Unit
+    ): Result<Pair<Map<String, DailyTokenBucket>, Int>> {
+        hydrateRemoteHeatmapDiskCacheIfNeeded()
+        val discoveryRes = ensureRemoteDiscoverySingleFlight(force = force)
+        val (targetUuid, sessions) = discoveryRes.getOrElse { return Result.failure(it) }
+
+        if (sessions.isEmpty()) {
+            return Result.success(emptyMap<String, DailyTokenBucket>() to 0)
+        }
+
+        val cutoffMs = System.currentTimeMillis() - ((rangeDays.coerceAtLeast(7) + 2L) * 86_400_000L)
+        val maxSessions = when {
+            rangeDays <= 90 -> 28
+            rangeDays <= 180 -> 36
+            else -> 48
+        }
+        val candidates = sessions
+            .asSequence()
+            .filter { it.stepCount > 0 }
+            .filter { s ->
+                val modMs = TokenHeatmapAggregator.parseTimestampStringMs(s.lastModifiedTime)
+                modMs == null || modMs >= cutoffMs
+            }
+            .sortedByDescending { s ->
+                TokenHeatmapAggregator.parseTimestampStringMs(s.lastModifiedTime) ?: 0L
+            }
+            .take(maxSessions)
+            .toList()
+
+        if (candidates.isEmpty()) {
+            return Result.success(emptyMap<String, DailyTokenBucket>() to 0)
+        }
+
+        val totalCount = candidates.size
+        val bucketBySession = ConcurrentHashMap<String, Map<String, DailyTokenBucket>>()
+        val completedCount = AtomicInteger(0)
+        val succeededCount = AtomicInteger(0)
+        val firstErrorRef = AtomicReference<String?>(null)
+        val pendingFetch = mutableListOf<RemoteSession>()
+
+        // 1. Seed immediately from memory + disk read-through cache so known sessions render in < 20ms.
+        for (sess in candidates) {
+            val key = RemoteSessionKey(targetUuid, sess.cascadeId)
+            val cached = if (!force) remoteSessionHeatmapCache[key] else null
+            if (cached != null && cached.lastModifiedTime == sess.lastModifiedTime) {
+                if (cached.buckets.isNotEmpty()) {
+                    bucketBySession[sess.cascadeId] = cached.buckets
+                }
+                completedCount.incrementAndGet()
+                succeededCount.incrementAndGet()
+            } else {
+                pendingFetch += sess
+            }
+        }
+
+        if (completedCount.get() > 0 || pendingFetch.isNotEmpty()) {
+            val seedMerged = TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values)
+            onProgress(seedMerged, succeededCount.get(), completedCount.get(), totalCount, true)
+        }
+
+        // 2. Fetch remaining uncached/modified sessions concurrently (6 workers, bounded 25s timeout)
+        //    and throttle UI emissions cleanly off the main thread.
+        var fetchedAnyNew = false
+        if (pendingFetch.isNotEmpty()) {
+            val semaphore = Semaphore(6)
+            val lastProgressMergeMs = AtomicLong(0L)
+            coroutineScope {
+                pendingFetch.map { sess ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val res = AntigravityRemoteClient.getSessionUsage(
+                                instanceUuid = targetUuid,
+                                cascadeId = sess.cascadeId,
+                                readTimeoutMs = 25_000,
+                                includeTokenBaseFallback = false,
+                                fallbackModifiedTime = sess.lastModifiedTime
+                            )
+                            res.onSuccess { snap ->
+                                succeededCount.incrementAndGet()
+                                if (remoteSessionHeatmapCache.size > 256) {
+                                    remoteSessionHeatmapCache.clear()
+                                }
+                                remoteSessionHeatmapCache[RemoteSessionKey(targetUuid, sess.cascadeId)] =
+                                    CachedRemoteSessionHeatmap(
+                                        lastModifiedTime = sess.lastModifiedTime,
+                                        buckets = snap.dailyBuckets
+                                    )
+                                fetchedAnyNew = true
+                                if (snap.dailyBuckets.isNotEmpty()) {
+                                    bucketBySession[sess.cascadeId] = snap.dailyBuckets
+                                }
+                            }.onFailure { err ->
+                                firstErrorRef.compareAndSet(null, err.message ?: "读取远程会话用量失败")
+                            }
+                            val doneNow = completedCount.incrementAndGet()
+                            val now = System.currentTimeMillis()
+                            val prev = lastProgressMergeMs.get()
+                            if ((now - prev) >= 450L && lastProgressMergeMs.compareAndSet(prev, now)) {
+                                val liveMerged = TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values)
+                                onProgress(liveMerged, succeededCount.get(), doneNow, totalCount, false)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        if (fetchedAnyNew) {
+            persistRemoteHeatmapCacheAsync()
+        }
+
+        if (succeededCount.get() == 0 && firstErrorRef.get() != null) {
+            return Result.failure(IllegalStateException(firstErrorRef.get()!!))
+        }
+
+        return Result.success(
+            TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values) to succeededCount.get()
+        )
     }
 }

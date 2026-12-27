@@ -456,6 +456,8 @@ fun ChatScreen(
                             val isLatestUser = item.id == latestUserMessageId
                             UserMessageRow(
                                 text = item.text,
+                                deliveryState = item.deliveryState,
+                                deliveryError = item.deliveryError,
                                 actionsExpanded = expandedUserActionItemId == item.id,
                                 isLatestUserMessage = isLatestUser,
                                 onToggleActions = {
@@ -480,6 +482,18 @@ fun ChatScreen(
                                             isLatestUserMessage = isLatestUser
                                         )
                                     )
+                                },
+                                onRetryFailed = {
+                                    expandedUserActionItemId = null
+                                    onIntent(AgydIntent.RetryFailedUserMessage(item.id))
+                                },
+                                onEditFailed = {
+                                    expandedUserActionItemId = null
+                                    onIntent(AgydIntent.EditFailedUserMessage(item.id))
+                                },
+                                onDismissFailed = {
+                                    expandedUserActionItemId = null
+                                    onIntent(AgydIntent.DismissFailedUserMessage(item.id))
                                 }
                             )
                         }
@@ -1448,6 +1462,9 @@ fun ChatScreen(
             onOpenExtensions = { tab ->
                 onIntent(AgydIntent.OpenExtensions(tab))
             },
+            onOpenTokenHeatmap = {
+                onIntent(AgydIntent.OpenTokenHeatmap)
+            },
             onRenameSession = { sessionId, title ->
                 onIntent(AgydIntent.RenameSession(sessionId, title))
             },
@@ -1764,16 +1781,24 @@ private fun TopSessionGlassPill(
 @Composable
 private fun UserMessageRow(
     text: String,
+    deliveryState: io.github.comicfly.agyd.state.UserMessageDeliveryState =
+        io.github.comicfly.agyd.state.UserMessageDeliveryState.SENT,
+    deliveryError: String? = null,
     actionsExpanded: Boolean = false,
     isLatestUserMessage: Boolean = false,
     onToggleActions: () -> Unit = {},
     onCopy: () -> Unit = {},
     onEdit: () -> Unit = {},
-    onRecall: () -> Unit = {}
+    onRecall: () -> Unit = {},
+    onRetryFailed: () -> Unit = {},
+    onEditFailed: () -> Unit = {},
+    onDismissFailed: () -> Unit = {}
 ) {
     val isDark = LocalAgydDarkTheme.current
     val onSurface = MiuixTheme.colorScheme.onSurface
     val primary = MiuixTheme.colorScheme.primary
+    val isSending = deliveryState == io.github.comicfly.agyd.state.UserMessageDeliveryState.SENDING
+    val isFailed = deliveryState == io.github.comicfly.agyd.state.UserMessageDeliveryState.FAILED
     var copiedFeedback by remember(text) { mutableStateOf(false) }
 
     LaunchedEffect(copiedFeedback) {
@@ -1788,14 +1813,28 @@ private fun UserMessageRow(
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
+        val bubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
         Box(
             modifier = Modifier
                 .widthIn(max = 300.dp)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp))
-                .background(primary)
-                .pointerInput(text) {
+                .clip(bubbleShape)
+                .background(
+                    when {
+                        isFailed -> primary.copy(alpha = if (isDark) 0.56f else 0.72f)
+                        isSending -> primary.copy(alpha = 0.84f)
+                        else -> primary
+                    }
+                )
+                .then(
+                    if (isFailed) {
+                        Modifier.border(1.dp, AgydColors.RiskCritical.copy(alpha = 0.78f), bubbleShape)
+                    } else {
+                        Modifier
+                    }
+                )
+                .pointerInput(text, isFailed) {
                     detectTapGestures(
-                        onTap = { onToggleActions() },
+                        onTap = { if (!isFailed) onToggleActions() },
                         onLongPress = { onToggleActions() }
                     )
                 }
@@ -1807,6 +1846,86 @@ private fun UserMessageRow(
                 fontSize = 14.5.sp,
                 lineHeight = 21.sp
             )
+        }
+
+        if (isSending) {
+            Text(
+                text = "发送中…",
+                fontSize = 11.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.80f),
+                modifier = Modifier.padding(end = 4.dp)
+            )
+        } else if (isFailed) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 320.dp)
+                    .padding(end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(AgydColors.RiskCritical)
+                )
+                Text(
+                    text = deliveryError?.takeIf { it.isNotBlank() }?.let { "发送失败 · $it" } ?: "发送失败",
+                    fontSize = 11.sp,
+                    color = AgydColors.RiskCritical,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(primary.copy(alpha = if (isDark) 0.22f else 0.14f))
+                        .clickable(onClick = onRetryFailed)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "重发",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = primary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(onSurface.copy(alpha = if (isDark) 0.10f else 0.07f))
+                        .clickable(onClick = onEditFailed)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "编辑",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = onSurface.copy(alpha = 0.86f),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(AgydColors.RiskCritical.copy(alpha = if (isDark) 0.16f else 0.10f))
+                        .clickable(onClick = onDismissFailed)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "删除",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AgydColors.RiskCritical,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -5894,6 +6013,7 @@ private fun SessionDrawerOverlay(
     onToggleGroupCollapsed: (String) -> Unit,
     onOpenWorkDirManager: () -> Unit,
     onOpenExtensions: (ExtensionsHubTab) -> Unit,
+    onOpenTokenHeatmap: () -> Unit,
     onRenameSession: (String, String) -> Unit,
     onToggleArchiveSession: (String, Boolean) -> Unit,
     onDeleteSession: (String) -> Unit,
@@ -6735,6 +6855,47 @@ private fun SessionDrawerOverlay(
                     )
                 }
             }
+            }
+
+            // Bottom sidebar dock: full-screen Token Consumption Heatmap entry (both Local & Remote)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.56f))
+                    .border(
+                        0.75.dp,
+                        MiuixTheme.colorScheme.outline.copy(alpha = 0.42f),
+                        RoundedCornerShape(14.dp)
+                    )
+                    .clickable(onClick = onOpenTokenHeatmap)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TokenHeatmapGridGlyph(color = MiuixTheme.colorScheme.primary)
+                Text(
+                    text = "Token 消耗热力图",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                val heatmapMatchesMode = (isRemoteMode && state.tokenHeatmapSource == io.github.comicfly.agyd.data.usage.TokenHeatmapSource.REMOTE) ||
+                    (!isRemoteMode && state.tokenHeatmapSource == io.github.comicfly.agyd.data.usage.TokenHeatmapSource.LOCAL)
+                state.tokenHeatmapSummary?.takeIf { heatmapMatchesMode && it.activeDays > 0 }?.let { hm ->
+                    Text(
+                        text = io.github.comicfly.agyd.data.usage.TokenHeatmapAggregator.formatTokenCount(hm.totalTokens),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1
+                    )
+                }
+                DrawerChevronRightGlyph(
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f)
+                )
             }
                 }
             }
@@ -10721,5 +10882,47 @@ private fun InteractiveQuestionFormCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun TokenHeatmapGridGlyph(color: Color) {
+    Canvas(modifier = Modifier.size(16.dp)) {
+        val gap = 1.6.dp.toPx()
+        val cell = (size.width - gap * 2f) / 3f
+        val radius = 1.1.dp.toPx()
+        val opacities = floatArrayOf(
+            0.26f, 0.55f, 0.26f,
+            0.55f, 1.00f, 0.78f,
+            0.26f, 0.78f, 1.00f
+        )
+        for (row in 0..2) {
+            for (col in 0..2) {
+                val alpha = opacities[row * 3 + col]
+                drawRoundRect(
+                    color = color.copy(alpha = alpha),
+                    topLeft = Offset(col * (cell + gap), row * (cell + gap)),
+                    size = Size(cell, cell),
+                    cornerRadius = CornerRadius(radius, radius)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerChevronRightGlyph(color: Color) {
+    Canvas(modifier = Modifier.size(14.dp)) {
+        val stroke = 1.6.dp.toPx()
+        val path = Path().apply {
+            moveTo(size.width * 0.36f, size.height * 0.22f)
+            lineTo(size.width * 0.68f, size.height * 0.50f)
+            lineTo(size.width * 0.36f, size.height * 0.78f)
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
     }
 }

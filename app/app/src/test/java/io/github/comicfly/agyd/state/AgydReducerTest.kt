@@ -2222,4 +2222,89 @@ class AgydReducerTest {
         assertTrue(switched.sessionTimelines["sess-A"].orEmpty().any { it is ChatTimelineItem.AssistantParagraph && it.text == "属于A的流式文本" })
         assertTrue(switched.sessionTimelines["sess-A"].orEmpty().any { it is ChatTimelineItem.SystemNotice })
     }
+
+    @Test
+    fun reconcilePendingRemoteUserMessages_preventsSwallowAndPreservesFailures() {
+        val baseServer = listOf<ChatTimelineItem>(
+            ChatTimelineItem.UserParagraph("remote-u-0", "继续"),
+            ChatTimelineItem.AssistantParagraph("remote-a-1", "好的")
+        )
+        val pendingSecond = PendingRemoteUserMessage(
+            id = "remote-opt-1",
+            rawText = "继续",
+            displayText = "继续",
+            createdAtMs = 10_000L,
+            serverUserCountBeforeSend = 1,
+            deliveryState = UserMessageDeliveryState.SENDING,
+            awaitingServerEcho = false
+        )
+
+        // 1. Stale poll returning pre-send timeline (containing an earlier identical "继续")
+        //    must NOT swallow or falsely match the new pending message.
+        val stalePoll = AgydReducer.reconcilePendingRemoteUserMessages(
+            serverTimeline = baseServer,
+            pending = listOf(pendingSecond),
+            nowMs = 12_000L
+        )
+        assertEquals(3, stalePoll.timeline.size)
+        val preserved = stalePoll.timeline.last() as ChatTimelineItem.UserParagraph
+        assertEquals("remote-opt-1", preserved.id)
+        assertEquals(UserMessageDeliveryState.SENDING, preserved.deliveryState)
+        assertEquals(1, stalePoll.remainingPending.size)
+
+        // 2. Once sendMessage succeeds (awaitingServerEcho = true), lagging poll still preserves it
+        //    rendered cleanly as SENT until the server echoes the real step.
+        val awaiting = pendingSecond.copy(
+            deliveryState = UserMessageDeliveryState.SENT,
+            awaitingServerEcho = true
+        )
+        val laggingAfterAck = AgydReducer.reconcilePendingRemoteUserMessages(
+            serverTimeline = baseServer,
+            pending = listOf(awaiting),
+            nowMs = 15_000L
+        )
+        assertEquals(3, laggingAfterAck.timeline.size)
+        assertEquals(UserMessageDeliveryState.SENT, (laggingAfterAck.timeline.last() as ChatTimelineItem.UserParagraph).deliveryState)
+        assertEquals(1, laggingAfterAck.remainingPending.size)
+
+        // 3. When the server echoes the new USER_INPUT step, optimistic bubble deduplicates cleanly.
+        val echoedServer = baseServer + ChatTimelineItem.UserParagraph("remote-u-2", "继续")
+        val synced = AgydReducer.reconcilePendingRemoteUserMessages(
+            serverTimeline = echoedServer,
+            pending = listOf(awaiting),
+            nowMs = 16_000L
+        )
+        assertEquals(3, synced.timeline.size)
+        assertEquals("remote-u-2", synced.timeline.last().id)
+        assertTrue(synced.remainingPending.isEmpty())
+
+        // 4. Failed message survives polls indefinitely (never swallowed), yet auto-clears if the
+        //    server actually committed the request before the response dropped.
+        val failed = pendingSecond.copy(
+            id = "remote-opt-fail",
+            rawText = "修复弱网丢消息",
+            displayText = "修复弱网丢消息",
+            deliveryState = UserMessageDeliveryState.FAILED,
+            awaitingServerEcho = false,
+            deliveryError = "连接超时"
+        )
+        val afterFailPoll = AgydReducer.reconcilePendingRemoteUserMessages(
+            serverTimeline = baseServer,
+            pending = listOf(failed),
+            nowMs = 500_000L
+        )
+        assertEquals(3, afterFailPoll.timeline.size)
+        val failedBubble = afterFailPoll.timeline.last() as ChatTimelineItem.UserParagraph
+        assertEquals(UserMessageDeliveryState.FAILED, failedBubble.deliveryState)
+        assertEquals("连接超时", failedBubble.deliveryError)
+
+        val serverActuallyGotIt = AgydReducer.reconcilePendingRemoteUserMessages(
+            serverTimeline = baseServer + ChatTimelineItem.UserParagraph("remote-u-2", "修复弱网丢消息"),
+            pending = listOf(failed),
+            nowMs = 505_000L
+        )
+        assertEquals(3, serverActuallyGotIt.timeline.size)
+        assertEquals("remote-u-2", serverActuallyGotIt.timeline.last().id)
+        assertTrue(serverActuallyGotIt.remainingPending.isEmpty())
+    }
 }

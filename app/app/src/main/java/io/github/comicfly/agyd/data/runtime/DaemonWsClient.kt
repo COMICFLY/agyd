@@ -64,6 +64,9 @@ class DaemonWsClient(
 
     private var webSocket: WebSocket? = null
     private val lastSeenSeq = AtomicLong(0L)
+    private val highestDeliveredSeq = AtomicLong(0L)
+    @Volatile
+    private var lastDaemonPid: Int = -1
     @Volatile
     private var lastHello: ServerHello? = null
     // Track ACP toolCallId -> special kind ("todo" | "focus") across two-phase tool_call -> tool_call_update frames.
@@ -304,6 +307,20 @@ class DaemonWsClient(
         val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
         val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: 0L
         if (seq > 0L) {
+            // Strictly drop duplicate sequenced frames (e.g. overlapping replay_slice + live broadcast
+            // on WebSocket reconnect) so TextDelta / ToolCallUpdate never render twice.
+            var dropped = false
+            while (true) {
+                val prev = highestDeliveredSeq.get()
+                if (seq <= prev) {
+                    dropped = true
+                    break
+                }
+                if (highestDeliveredSeq.compareAndSet(prev, seq)) {
+                    break
+                }
+            }
+            if (dropped) return
             lastSeenSeq.accumulateAndGet(seq) { cur, next -> maxOf(cur, next) }
         }
 
@@ -311,6 +328,14 @@ class DaemonWsClient(
             "server_hello" -> {
                 val hello = runCatching { AgydJson.decodeFromString<ServerHello>(raw) }.getOrNull() ?: return
                 lastHello = hello
+                if (hello.pid > 0 && lastDaemonPid > 0 && hello.pid != lastDaemonPid) {
+                    // Daemon restarted with a fresh seq counter; reset deduplication watermark.
+                    highestDeliveredSeq.set(0L)
+                    lastSeenSeq.set(0L)
+                }
+                if (hello.pid > 0) {
+                    lastDaemonPid = hello.pid
+                }
                 if (hello.latestSeq > lastSeenSeq.get()) {
                     lastSeenSeq.set(hello.latestSeq)
                 }

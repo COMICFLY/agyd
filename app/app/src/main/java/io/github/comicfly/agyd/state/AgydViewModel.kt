@@ -1525,6 +1525,18 @@ object AgydReducer {
         if (cleanedStart.isBlank()) {
             return list
         }
+        // Guard against duplicate full-reply replay within the same turn (e.g. ACP session/load
+        // or retry re-emitting an identical finalized AssistantParagraph back-to-back).
+        val lastUserIdx = list.indexOfLast { it is ChatTimelineItem.UserParagraph }
+        val prevAsst = list.drop((lastUserIdx + 1).coerceAtLeast(0))
+            .lastOrNull { it is ChatTimelineItem.AssistantParagraph } as? ChatTimelineItem.AssistantParagraph
+        if (prevAsst != null &&
+            !prevAsst.isStreaming &&
+            cleanedStart.trim().length >= 24 &&
+            prevAsst.text.trim() == cleanedStart.trim()
+        ) {
+            return list
+        }
         list.add(
             ChatTimelineItem.AssistantParagraph(
                 id = "asst-${list.size}-${cleanedStart.hashCode()}-${UUID.randomUUID().toString().take(6)}",
@@ -1543,7 +1555,7 @@ object AgydReducer {
         )
     }
 
-    private data class ParsedFileEditMeta(
+    internal data class ParsedFileEditMeta(
         val path: String,
         val isCreate: Boolean,
         val addedLines: Int,
@@ -1818,7 +1830,7 @@ object AgydReducer {
         )
     }
 
-    private fun extractShellFileMutation(
+    internal fun extractShellFileMutation(
         toolName: String,
         kindLower: String,
         inputText: String,
@@ -1827,30 +1839,140 @@ object AgydReducer {
         val isShellCandidate = kindLower in setOf("execute", "command", "shell", "other", "") ||
             inputText.contains("CommandLine") ||
             inputText.contains("\"command\"") ||
-            inputText.contains("\"cmd\"")
+            inputText.contains("\"cmd\"") ||
+            inputText.contains("\"root_shell\"")
         if (!isShellCandidate || inputText.isBlank()) return null
 
-        val cmdText = if (inputText.trimStart().startsWith("{")) {
-            runCatching {
-                val obj = AgydJson.parseToJsonElement(inputText.trim()) as? kotlinx.serialization.json.JsonObject
+        fun extractCommandScript(raw: String): String {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("{")) return trimmed
+            return runCatching {
+                val obj = AgydJson.parseToJsonElement(trimmed) as? kotlinx.serialization.json.JsonObject
+                    ?: return@runCatching trimmed
                 fun kotlinx.serialization.json.JsonObject.str(k: String): String =
                     (this[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
-                obj?.str("CommandLine")?.ifBlank { obj.str("command") }?.ifBlank { obj.str("cmd") }
-            }.getOrNull().orEmpty().ifBlank { inputText }
-        } else {
-            inputText
+                fun extractFromArgsObj(argsObj: kotlinx.serialization.json.JsonObject): String {
+                    val direct = argsObj.str("CommandLine")
+                        .ifBlank { argsObj.str("command") }
+                        .ifBlank { argsObj.str("cmd") }
+                    if (direct.isNotBlank()) return direct
+                    val argsArr = argsObj["args"] as? kotlinx.serialization.json.JsonArray
+                    if (argsArr != null && argsArr.isNotEmpty()) {
+                        val parts = argsArr.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                        val cIdx = parts.indexOf("-c")
+                        if (cIdx >= 0 && cIdx + 1 < parts.size) {
+                            return parts[cIdx + 1]
+                        }
+                        val prog = argsObj.str("program")
+                        return if (prog.isNotBlank()) "$prog ${parts.joinToString(" ")}" else parts.joinToString(" ")
+                    }
+                    return ""
+                }
+
+                // Unwrap MCP call_mcp_tool { "Arguments": "{\"args\":[\"-c\",\"...\"]}", "ToolName": "root_shell" }
+                val nestedArgs = obj["Arguments"] ?: obj["arguments"]
+                val fromNested = when (nestedArgs) {
+                    is kotlinx.serialization.json.JsonObject -> extractFromArgsObj(nestedArgs)
+                    is kotlinx.serialization.json.JsonPrimitive -> {
+                        val nestedStr = nestedArgs.content.trim()
+                        if (nestedStr.startsWith("{")) {
+                            (AgydJson.parseToJsonElement(nestedStr) as? kotlinx.serialization.json.JsonObject)
+                                ?.let { extractFromArgsObj(it) }
+                                .orEmpty()
+                        } else ""
+                    }
+                    else -> ""
+                }
+                if (fromNested.isNotBlank()) return@runCatching fromNested
+                extractFromArgsObj(obj).ifBlank { trimmed }
+            }.getOrDefault(trimmed)
         }
+
+        val cmdText = extractCommandScript(inputText)
         if (cmdText.isBlank()) return null
+
+        // Strip quoted strings, comments, and heredoc bodies so `grep -E '^(< |> )'`,
+        // `echo "a -> b"`, `awk '$1 > 10.5'`, or embedded script text NEVER trigger false redirections.
+        fun stripQuotedAndHeredocBodies(script: String): String {
+            val out = StringBuilder(script.length)
+            val lines = script.replace("\r\n", "\n").lines()
+            var heredocEnd: String? = null
+            val heredocRx = Regex("""<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?""")
+            for (line in lines) {
+                if (heredocEnd != null) {
+                    if (line.trim() == heredocEnd) {
+                        heredocEnd = null
+                    }
+                    out.append('\n')
+                    continue
+                }
+                val hd = heredocRx.find(line)
+                if (hd != null) {
+                    heredocEnd = hd.groupValues[1]
+                }
+                var inSingle = false
+                var inDouble = false
+                var escaped = false
+                for (ch in line) {
+                    if (escaped) {
+                        out.append(' ')
+                        escaped = false
+                        continue
+                    }
+                    if (ch == '\\' && !inSingle) {
+                        out.append(' ')
+                        escaped = true
+                        continue
+                    }
+                    if (ch == '\'' && !inDouble) {
+                        inSingle = !inSingle
+                        out.append(' ')
+                        continue
+                    }
+                    if (ch == '"' && !inSingle) {
+                        inDouble = !inDouble
+                        out.append(' ')
+                        continue
+                    }
+                    if (ch == '#' && !inSingle && !inDouble) {
+                        break
+                    }
+                    out.append(if (inSingle || inDouble) ' ' else ch)
+                }
+                out.append('\n')
+            }
+            return out.toString()
+        }
+
+        val sanitizedCmd = stripQuotedAndHeredocBodies(cmdText)
 
         fun isValidTargetFile(raw: String): Boolean {
             val p = raw.trim().trim('"', '\'', ';', ',', ')')
-            if (p.isBlank() || p.startsWith("-") || p.startsWith("&") || p.startsWith("$")) return false
+            if (p.isBlank() || p.length > 260) return false
+            if (p.startsWith("-") || p.startsWith("&") || p.startsWith("$") || p.startsWith("~")) return false
             if (p.endsWith("/")) return false
+            if (p.any { it == '\\' || it == '\n' || it == '\r' || it == '*' || it == '?' || it == '$' || it == '`' || it == '(' || it == ')' || it == '[' || it == ']' || it == '{' || it == '}' || it == ':' || it == '=' }) {
+                return false
+            }
+            if (p.matches(Regex("""^\d+(?:\.\d+)+$"""))) return false
             val low = p.lowercase()
-            if (low.startsWith("/dev/") || low.startsWith("/proc/") || low.startsWith("/sys/")) return false
-            if (low.endsWith(".tmp") || low.endsWith(".bak") || low.endsWith(".pid") || low.endsWith(".lock")) return false
+            if (low.startsWith("http://") || low.startsWith("https://")) return false
+            if (low.startsWith("/dev/") ||
+                low.startsWith("/proc/") ||
+                low.startsWith("/sys/") ||
+                low.startsWith("/tmp/") ||
+                low.startsWith("/var/tmp/") ||
+                low.startsWith("/data/local/tmp/agyd/tmp/") ||
+                low.startsWith("/data/local/tmp/sb_diag") ||
+                low.contains("/.system_generated/")
+            ) return false
+            if (low.endsWith(".tmp") || low.endsWith(".bak") || low.endsWith(".pid") || low.endsWith(".lock") || low.endsWith(".log")) return false
             if (low == "null" || low == "nul") return false
-            return p.contains('/') || p.contains('.')
+            // On Android, root `/` is read-only; a single-segment path like `/login` is a URL route, not a real file.
+            if (p.startsWith("/") && p.count { it == '/' } < 2) return false
+            val fileName = p.substringAfterLast('/')
+            if (fileName.isBlank() || fileName == "." || fileName == "..") return false
+            return p.contains('/') || fileName.contains('.')
         }
 
         val titleLower = toolName.lowercase()
@@ -1865,18 +1987,16 @@ object AgydReducer {
             toolName.contains("倒") ||
             toolName.contains("替换")
         val titleSuggestsCreate = titleLower.contains("create") ||
-            titleLower.contains("write") ||
-            titleLower.contains("generate") ||
+            titleLower.contains("new file") ||
             toolName.contains("新建") ||
-            toolName.contains("创建") ||
-            toolName.contains("生成")
+            toolName.contains("创建")
 
         var detectedPath: String? = null
         var isCreate = false
 
         // 1. Atomic replace pattern: `mv <src> <dst>` (e.g. `... > foo.txt.tmp && mv foo.txt.tmp foo.txt`)
-        val mvRegex = Regex("""(?:^|[\s;&|])mv\s+(?:-[a-zA-Z]+\s+)*["']?([^\s"'|;&>]+)["']?\s+["']?([^\s"'|;&>]+)["']?""")
-        val mvMatch = mvRegex.findAll(cmdText).lastOrNull { m ->
+        val mvRegex = Regex("""(?:^|[\s;&|])mv\s+(?:-[a-zA-Z]+\s+)*([^\s"'|;&>]+)\s+([^\s"'|;&>]+)""")
+        val mvMatch = mvRegex.findAll(sanitizedCmd).lastOrNull { m ->
             isValidTargetFile(m.groupValues[2])
         }
         if (mvMatch != null) {
@@ -1886,39 +2006,39 @@ object AgydReducer {
                 src.endsWith(".new", ignoreCase = true) ||
                 src.endsWith(".bak", ignoreCase = true) ||
                 src.contains(".tmp.")
-            if (srcIsTemp || cmdText.contains(">")) {
+            if (srcIsTemp || sanitizedCmd.contains(">")) {
                 detectedPath = dst
                 isCreate = titleSuggestsCreate && !titleSuggestsEdit && !srcIsTemp
             }
         }
 
-        // 2. Output redirection `>` / `>>` or `tee`
+        // 2. Output redirection `>` / `>>` or `tee` (only outside quotes/heredocs; never match `->`, `=>`, `>=`, `2>`)
         if (detectedPath == null) {
-            val redirRegex = Regex("""(?:(?<![0-9&])(>>?)|(?:^|[\s|;&])(tee(?:\s+-a)?))\s+["']?([^\s"'|;&<>]+)["']?""")
-            val matches = redirRegex.findAll(cmdText).filter { m ->
+            val redirRegex = Regex("""(?:(?<![0-9&\-=<>])(>>?)(?![=>&])|(?:^|[\s|;&])(tee(?:\s+-a)?))\s+([^\s"'|;&<>]+)""")
+            val matches = redirRegex.findAll(sanitizedCmd).filter { m ->
                 isValidTargetFile(m.groupValues[3])
             }.toList()
             val chosen = matches.lastOrNull()
             if (chosen != null) {
-                val op = chosen.groupValues[1].ifBlank { chosen.groupValues[2] }.trim()
                 detectedPath = chosen.groupValues[3].trim('"', '\'')
-                val isAppend = op == ">>" || op.contains("-a")
-                isCreate = !isAppend && !titleSuggestsEdit
+                // Shell redirections frequently overwrite existing configs; only mark as "新建"
+                // when the tool title explicitly states creating a new file.
+                isCreate = titleSuggestsCreate && !titleSuggestsEdit
             }
         }
 
         // 3. In-place edit `sed -i` or `touch`
         if (detectedPath == null) {
-            val sedMatch = Regex("""(?:^|[\s;&|])sed\s+-i[^\n;&|]*\s+["']?([^\s"'|;&<>]+)["']?(?:\s*$|[\s;&|])""")
-                .find(cmdText)
+            val sedMatch = Regex("""(?:^|[\s;&|])sed\s+-i[^\n;&|]*\s+([^\s"'|;&<>]+)(?:\s*$|[\s;&|])""")
+                .find(sanitizedCmd)
             if (sedMatch != null && isValidTargetFile(sedMatch.groupValues[1])) {
                 detectedPath = sedMatch.groupValues[1].trim('"', '\'')
                 isCreate = false
             }
         }
         if (detectedPath == null) {
-            val touchMatch = Regex("""(?:^|[\s;&|])touch\s+(?:-[a-zA-Z]+\s+)*["']?([^\s"'|;&<>]+)["']?""")
-                .find(cmdText)
+            val touchMatch = Regex("""(?:^|[\s;&|])touch\s+(?:-[a-zA-Z]+\s+)*([^\s"'|;&<>]+)""")
+                .find(sanitizedCmd)
             if (touchMatch != null && isValidTargetFile(touchMatch.groupValues[1])) {
                 detectedPath = touchMatch.groupValues[1].trim('"', '\'')
                 isCreate = true
@@ -4496,13 +4616,17 @@ class AgydViewModel(
         }
         modelProbeAttemptedThisConnection = true
         val probeWorkDir = candidate.workDir?.takeIf { it.isNotBlank() } ?: cur.preferences.workDir
+        inFlightLocalLoadSessionIds += candidate.sessionId
         _state.update { latest ->
             latest.copy(
                 backgroundModelProbeSessionId = candidate.sessionId,
                 sessionTimelines = latest.sessionTimelines - candidate.sessionId
             )
         }
-        wsClient.requestSessionLoad(candidate.sessionId, probeWorkDir)
+        val reqId = wsClient.requestSessionLoad(candidate.sessionId, probeWorkDir)
+        if (reqId == null) {
+            inFlightLocalLoadSessionIds.remove(candidate.sessionId)
+        }
     }
 
     private fun queryAccountUsage(forceRefresh: Boolean) {
@@ -5669,12 +5793,36 @@ class AgydViewModel(
         sourceCardId: String? = null
     ) {
         scope.launch {
-            val cleanedPath = AntigravityRemoteClient.decodeFileUriToPath(path)
+            val curState = _state.value
+            val cleanedPath = AntigravityRemoteClient.decodeFileUriToPath(path).trim()
             val resolvedPath = if (cleanedPath.startsWith("/") || (cleanedPath.length >= 2 && cleanedPath[1] == ':')) {
                 cleanedPath
             } else {
-                val wd = _state.value.preferences.workDir.trimEnd('/')
-                if (wd.isNotBlank()) "$wd/$cleanedPath" else cleanedPath
+                // Prefer matching an absolute path already seen in the current session's tool cards,
+                // then active session's workDir, then global preferences.workDir.
+                val fromToolCard = curState.timeline
+                    .filterIsInstance<ChatTimelineItem.ToolCard>()
+                    .asReversed()
+                    .firstNotNullOfOrNull { card ->
+                        val cands = buildList {
+                            card.fileEditPath?.let { add(it) }
+                            addAll(card.locations)
+                        }
+                        cands.map { AntigravityRemoteClient.decodeFileUriToPath(it) }
+                            .firstOrNull { cand ->
+                                cand.startsWith("/") &&
+                                    (cand.endsWith("/$cleanedPath") || cand.substringAfterLast('/') == cleanedPath)
+                            }
+                    }
+                if (fromToolCard != null) {
+                    fromToolCard
+                } else {
+                    val sessionWd = curState.currentSessionId?.let { sid ->
+                        curState.sessions.firstOrNull { it.sessionId == sid }?.workDir?.takeIf { it.isNotBlank() }
+                    }
+                    val wd = (sessionWd ?: curState.preferences.workDir).trimEnd('/')
+                    if (wd.isNotBlank()) "$wd/$cleanedPath" else cleanedPath
+                }
             }
             previewBackgroundJob?.cancel()
             previewBackgroundJob = null

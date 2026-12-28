@@ -2794,7 +2794,8 @@ internal fun buildDisplayTimelineEntries(
                 var nextIdx = idx + 1
                 while (nextIdx < timeline.size && timeline[nextIdx] is ChatTimelineItem.AssistantParagraph) {
                     val next = timeline[nextIdx] as ChatTimelineItem.AssistantParagraph
-                    if (next.text.isNotBlank()) {
+                    val trimmedNext = next.text.trim()
+                    if (trimmedNext.isNotEmpty() && parts.lastOrNull()?.trim() != trimmedNext) {
                         parts.add(next.text)
                     }
                     if (next.isStreaming) {
@@ -2899,19 +2900,18 @@ private fun recordAssistantMentionedFileChanges(
             line.contains("已新建") ||
             line.contains("新建了") ||
             line.contains("创建了") ||
-            line.contains("已生成") ||
-            line.contains("已写入") ||
-            low.contains("created file") ||
-            low.contains("created ") ||
-            low.contains("wrote ")
+            low.contains("created file")
         val lineEdit = line.contains("已修改") ||
             line.contains("修改了") ||
             line.contains("已更新") ||
             line.contains("更新了") ||
             line.contains("已编辑") ||
+            line.contains("已写入") ||
+            line.contains("已生成") ||
             low.contains("modified ") ||
             low.contains("updated ") ||
-            low.contains("edited ")
+            low.contains("edited ") ||
+            low.contains("wrote ")
         if (!lineCreate && !lineEdit) return@forEach
 
         ASSISTANT_FILE_LINK_REGEX.findAll(line).forEach { match ->
@@ -2921,8 +2921,15 @@ private fun recordAssistantMentionedFileChanges(
             if (cleanPath.isBlank()) return@forEach
             val pathNorm = io.github.comicfly.agyd.data.remote.AntigravityRemoteClient.normalizePathForMatch(cleanPath)
             if (pathNorm.contains("/.system_generated/") ||
+                pathNorm.startsWith("/tmp/") ||
+                pathNorm.startsWith("/var/tmp/") ||
+                pathNorm.startsWith("/dev/") ||
+                pathNorm.startsWith("/proc/") ||
+                pathNorm.startsWith("/sys/") ||
                 pathNorm.endsWith(".tmp") ||
-                pathNorm.endsWith(".log")
+                pathNorm.endsWith(".bak") ||
+                pathNorm.endsWith(".log") ||
+                (cleanPath.startsWith("/") && cleanPath.count { it == '/' } < 2)
             ) {
                 return@forEach
             }

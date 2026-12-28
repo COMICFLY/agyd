@@ -225,26 +225,23 @@ pub(crate) async fn resolve_via_dnsproxyd_path(
     }
 }
 
-/// Interleave IPv6 and IPv4 candidates (RFC 8305 style) so Happy Eyeballs tries both families quickly.
+/// Interleave IPv4 and IPv6 candidates (IPv4-first) so Happy Eyeballs avoids common mobile 5G /
+/// TPROXY IPv6 blackholes while still racing IPv6 within 250 ms if IPv4 is unavailable.
 fn interleave_families(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
-    let Some(first) = addrs.first() else {
-        return Vec::new();
-    };
-    let first_is_v6 = first.is_ipv6();
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for &addr in addrs {
-        if addr.is_ipv6() == first_is_v6 {
-            primary.push(addr);
+        if addr.is_ipv4() {
+            v4.push(addr);
         } else {
-            secondary.push(addr);
+            v6.push(addr);
         }
     }
     let mut out = Vec::with_capacity(addrs.len());
-    let mut p = primary.into_iter();
-    let mut s = secondary.into_iter();
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
     loop {
-        match (p.next(), s.next()) {
+        match (i4.next(), i6.next()) {
             (Some(a), Some(b)) => {
                 out.push(a);
                 out.push(b);
@@ -255,6 +252,56 @@ fn interleave_families(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
         }
     }
     out
+}
+
+/// Configure `TCP_NODELAY` and aggressive TCP keepalive (20 s idle / 10 s interval / 3 probes)
+/// so long-thinking SSE streams are not silently dropped by mobile 5G NAT or proxy idle timers.
+fn tune_tcp_stream(stream: &TcpStream, enable_keepalive: bool) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    if enable_keepalive {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        unsafe {
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let idle: libc::c_int = 20;
+                let intvl: libc::c_int = 10;
+                let cnt: libc::c_int = 3;
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = enable_keepalive;
 }
 
 async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
@@ -466,10 +513,13 @@ async fn handle_client(mut client: TcpStream) -> Result<()> {
         }
     };
 
+    tune_tcp_stream(&client, false);
+    tune_tcp_stream(&upstream, true);
+
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 64 * 1024, 64 * 1024).await;
     Ok(())
 }
 
@@ -514,7 +564,7 @@ mod tests {
         let v4b: SocketAddr = "142.251.2.96:443".parse().unwrap();
         assert_eq!(
             interleave_families(&[v6a, v6b, v4a, v4b]),
-            vec![v6a, v4a, v6b, v4b]
+            vec![v4a, v6a, v4b, v6b]
         );
     }
 

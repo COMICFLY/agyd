@@ -2043,7 +2043,11 @@ class RootRuntimeManager(
             }
 
             val qp = shellQuote(cleanPath)
-            val statRes = Shell.cmd("if [ -f $qp ]; then stat -c %s $qp 2>/dev/null || wc -c < $qp; elif [ -d $qp ]; then echo DIR; else echo MISSING; fi").exec()
+            val statRes = Shell.cmd(
+                "if [ -f $qp ]; then " +
+                    "stat -L -c %s $qp 2>/dev/null || stat -c %s $qp 2>/dev/null || wc -c < $qp; " +
+                    "elif [ -d $qp ]; then echo DIR; else echo MISSING; fi"
+            ).exec()
             val statVal = statRes.out.firstOrNull()?.trim().orEmpty()
             if (statVal == "DIR") return@withContext "(这是一个目录，非文件)"
             if (statVal == "MISSING" || statVal.isEmpty()) return@withContext "(文件不存在：$cleanPath)"
@@ -2051,7 +2055,9 @@ class RootRuntimeManager(
             if (totalLen == 0L) return@withContext "(空文件)"
 
             // Read raw bytes via base64 so trailing newlines, NUL bytes, and UTF-8 stay 100% lossless
-            val b64Res = Shell.cmd("head -c $maxBytes $qp 2>/dev/null | base64").exec()
+            val b64Res = Shell.cmd(
+                "(head -c $maxBytes $qp 2>/dev/null || dd if=$qp bs=4096 count=${(maxBytes + 4095) / 4096} 2>/dev/null || cat $qp 2>/dev/null) | (base64 2>/dev/null || toybox base64 2>/dev/null)"
+            ).exec()
             val b64 = b64Res.out.joinToString("").trim()
             if (b64.isEmpty()) return@withContext "(读取失败或无权限)"
             val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull()

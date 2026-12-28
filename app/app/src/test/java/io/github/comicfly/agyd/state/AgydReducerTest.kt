@@ -2307,4 +2307,60 @@ class AgydReducerTest {
         assertEquals("remote-u-2", serverActuallyGotIt.timeline.last().id)
         assertTrue(serverActuallyGotIt.remainingPending.isEmpty())
     }
+
+    @Test
+    fun extractShellFileMutation_rejectsQuotedArrowsUrlsTmpAndEscapedJson() {
+        // 1. Quoted regex `grep -E '^(< |> )'` and `curl` verbose output must NOT create fake files.
+        assertNull(
+            AgydReducer.extractShellFileMutation(
+                toolName = "root_shell",
+                kindLower = "execute",
+                inputText = """{"Arguments":"{\"args\":[\"-c\",\"curl -sS -v https://s.comicfly.top/login 2>&1 | grep -E '^(< |\\\\* |> )'\"]}","ToolName":"root_shell"}""",
+                outputText = ""
+            )
+        )
+        // 2. Arrows (`-> /login`, `-> s.comicfly.top:443`) and numeric comparisons (`awk '$3 > 10.5'`) rejected.
+        assertNull(
+            AgydReducer.extractShellFileMutation(
+                toolName = "run_command",
+                kindLower = "execute",
+                inputText = """{"CommandLine":"echo 'redirect -> /login -> s.comicfly.top:443'; awk '${'$'}3 > 10.5' data.txt"}""",
+                outputText = ""
+            )
+        )
+        // 3. Ephemeral `/tmp/` scratch files and nested JSON escaped `\n` must NOT create bogus files.
+        assertNull(
+            AgydReducer.extractShellFileMutation(
+                toolName = "run_command",
+                kindLower = "execute",
+                inputText = """{"CommandLine":"curl -s https://example.com > /tmp/ADD.txt\ncat /tmp/ADD.txt"}""",
+                outputText = ""
+            )
+        )
+        // 4. Real config overwrite via shell redirection marks as edit (`isCreate = false`), not fake create.
+        val realEdit = AgydReducer.extractShellFileMutation(
+            toolName = "root_shell",
+            kindLower = "execute",
+            inputText = """{"Arguments":"{\"args\":[\"-c\",\"cat <<'EOF' > /data/adb/modules/netproxy/config/singbox/config.json\n{}\nEOF\"]}","ToolName":"root_shell"}""",
+            outputText = ""
+        )
+        assertNotNull(realEdit)
+        assertEquals("/data/adb/modules/netproxy/config/singbox/config.json", realEdit!!.path)
+        assertFalse(realEdit.isCreate)
+    }
+
+    @Test
+    fun appendStreamedParagraphsToList_deduplicatesIdenticalReplyInSameTurn() {
+        val reply = "已经筛选并实测了 3 个候选节点，全部端到端验证通过并已写入配置文件。"
+        val base = listOf<ChatTimelineItem>(
+            ChatTimelineItem.UserParagraph("u1", "帮我筛选节点"),
+            ChatTimelineItem.AssistantParagraph("a1", reply, isStreaming = false)
+        )
+        val afterDup = AgydReducer.appendStreamedParagraphsToList(base, reply)
+        assertEquals(2, afterDup.size)
+
+        // A genuinely different follow-up paragraph still appends cleanly.
+        val afterNew = AgydReducer.appendStreamedParagraphsToList(base, "另外已同步刷新订阅分组。")
+        assertEquals(3, afterNew.size)
+    }
 }

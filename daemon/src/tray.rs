@@ -98,39 +98,88 @@ fn run_tray_loop(state: Arc<WebUiState>, shutdown_tx: watch::Sender<bool>) -> an
     Ok(())
 }
 
-/// Generate a crisp 32x32 RGBA emerald rounded badge with a white "A" glyph in memory.
+/// Generate a crisp 32x32 RGBA `agyd` icon (`#1E293B` squircle + `#4F8FF7` `>` + `#F0F6FC` `_`).
 fn build_tray_icon() -> anyhow::Result<Icon> {
     const W: usize = 32;
     const H: usize = 32;
+    const SS: usize = 2;
+
+    fn dist_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let c1 = vx * wx + vy * wy;
+        if c1 <= 0.0 {
+            return (px - ax).hypot(py - ay);
+        }
+        let c2 = vx * vx + vy * vy;
+        if c2 <= c1 {
+            return (px - bx).hypot(py - by);
+        }
+        let t = c1 / c2;
+        (px - (ax + t * vx)).hypot(py - (ay + t * vy))
+    }
+
+    fn sdf_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+        let qx = (px - cx).abs() - (hw - r);
+        let qy = (py - cy).abs() - (hh - r);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    let half_stroke = 3.8_f32;
     let mut rgba = vec![0u8; W * H * 4];
     for y in 0..H {
         for x in 0..W {
-            let idx = (y * W + x) * 4;
-            let fx = x as f32 - 15.5;
-            let fy = y as f32 - 15.5;
-            let dist = (fx * fx + fy * fy).sqrt();
-            if dist <= 14.5 {
-                // Emerald gradient background (#10b981 -> #059669)
-                let t = (y as f32 / H as f32).clamp(0.0, 1.0);
-                rgba[idx] = (16.0 * (1.0 - t) + 5.0 * t) as u8;
-                rgba[idx + 1] = (185.0 * (1.0 - t) + 150.0 * t) as u8;
-                rgba[idx + 2] = (129.0 * (1.0 - t) + 105.0 * t) as u8;
-                rgba[idx + 3] = 255;
+            let mut r_acc = 0.0_f32;
+            let mut g_acc = 0.0_f32;
+            let mut b_acc = 0.0_f32;
+            let mut a_acc = 0.0_f32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * (108.0 / W as f32);
+                    let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * (108.0 / H as f32);
+                    let d_rect = sdf_round_rect(px, py, 54.0, 54.0, 52.0, 52.0, 24.0);
+                    if d_rect > 1.2 {
+                        continue;
+                    }
+                    let bg_a = ((1.2 - d_rect) / 1.2).clamp(0.0, 1.0);
+                    let t = ((px * 0.35 + py * 0.65) / 108.0).clamp(0.0, 1.0);
+                    let mut cr = 37.0 * (1.0 - t) + 20.0 * t;
+                    let mut cg = 51.0 * (1.0 - t) + 28.0 * t;
+                    let mut cb = 73.0 * (1.0 - t) + 43.0 * t;
 
-                // Minimalist crisp "A" glyph
-                let ny = y as i32;
-                let nx = x as i32;
-                let in_left =
-                    (7..=24).contains(&ny) && ((nx - (16 - (ny - 7) * 7 / 17)).abs() <= 1);
-                let in_right =
-                    (7..=24).contains(&ny) && ((nx - (16 + (ny - 7) * 7 / 17)).abs() <= 1);
-                let in_bar = (18..=20).contains(&ny) && (12..=20).contains(&nx);
-                if in_left || in_right || in_bar {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
+                    let d_chev = dist_seg(px, py, 34.0, 39.0, 52.5, 54.0)
+                        .min(dist_seg(px, py, 52.5, 54.0, 34.0, 69.0))
+                        - half_stroke;
+                    if d_chev < 1.2 {
+                        let ca = ((1.2 - d_chev) / 1.2).clamp(0.0, 1.0);
+                        cr = cr * (1.0 - ca) + 79.0 * ca;
+                        cg = cg * (1.0 - ca) + 143.0 * ca;
+                        cb = cb * (1.0 - ca) + 247.0 * ca;
+                    }
+
+                    let d_cur = dist_seg(px, py, 56.0, 67.0, 74.5, 67.0) - half_stroke;
+                    if d_cur < 1.2 {
+                        let ca = ((1.2 - d_cur) / 1.2).clamp(0.0, 1.0);
+                        cr = cr * (1.0 - ca) + 240.0 * ca;
+                        cg = cg * (1.0 - ca) + 246.0 * ca;
+                        cb = cb * (1.0 - ca) + 252.0 * ca;
+                    }
+
+                    r_acc += cr * bg_a;
+                    g_acc += cg * bg_a;
+                    b_acc += cb * bg_a;
+                    a_acc += bg_a;
                 }
+            }
+            let a = a_acc / (SS * SS) as f32;
+            if a > 1e-4 {
+                let idx = (y * W + x) * 4;
+                rgba[idx] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }

@@ -8,7 +8,7 @@
 
 *Unofficial Root-only Android client & Rust daemon for hosting and driving the unmodified official Antigravity CLI (`agy acp --stdio`) on-device and across PCs.*
 
-`v1.1.0` · `GPL-3.0-only` · `Android 12+ (arm64-v8a)` · `Rust edition 2024` · `agy >= 1.5.25`
+`v1.1.1` · `GPL-3.0-only` · `Android 12+ (arm64-v8a)` · `Rust edition 2024` · `agy >= 1.5.25`
 
 </div>
 

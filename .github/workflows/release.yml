@@ -211,10 +211,40 @@ jobs:
           path: dist/agyd-*-arm64-v8a*.apk
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows PC daemon (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    needs: [meta]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+
+      - name: Build Windows agyd.exe release binary (with embedded icon)
+        shell: pwsh
+        run: |
+          cargo build --manifest-path daemon/Cargo.toml --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "daemon/target/release/agyd.exe" "dist/agyd-${{ needs.meta.outputs.tag }}-windows-x86_64.exe"
+
+      - name: Upload Windows PC daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agyd-windows
+          path: dist/agyd-*-windows-x86_64.exe
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release & SHA256SUMS
     runs-on: ubuntu-latest
-    needs: [meta, build-daemon, build-apk]
+    needs: [meta, build-daemon, build-windows, build-apk]
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v4

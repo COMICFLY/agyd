@@ -496,6 +496,7 @@ const WEBUI_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='24' fill='%231E293B'/%3E%3Cpath d='M36.7 41.5L53 54 36.7 66.5' fill='none' stroke='%234F8FF7' stroke-width='6.7' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M56 65.5h16.2' fill='none' stroke='%23F0F6FC' stroke-width='6.7' stroke-linecap='round'/%3E%3C/svg%3E">
 <title>agyd 远程节点管理</title>
 <style>
   :root { color-scheme: dark; --bg:#0b1020; --card:#131b2e; --border:#24314f; --text:#e2e8f0; --muted:#94a3b8; --accent:#10b981; --danger:#ef4444; }

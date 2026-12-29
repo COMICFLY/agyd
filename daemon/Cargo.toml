@@ -1,6 +1,6 @@
 [package]
 name = "agyd"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Root-only on-device Android daemon and MCP bridge for unmodified official Antigravity CLI (agy)"
@@ -34,6 +34,9 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tray-icon = "0.19"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

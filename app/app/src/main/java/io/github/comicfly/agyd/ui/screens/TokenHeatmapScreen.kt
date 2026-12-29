@@ -234,23 +234,31 @@ fun TokenHeatmapScreen(
                                 }
                             }
 
-                            if (state.tokenHeatmapSource == TokenHeatmapSource.REMOTE ||
-                                state.tokenHeatmapSource == TokenHeatmapSource.ALL
-                            ) {
+                            if (state.tokenHeatmapSource != TokenHeatmapSource.LOCAL) {
                                 val onlineHostName = state.remoteInstances
                                     .firstOrNull { it.uuid == state.remoteSelectedInstanceUuid && it.isOnline }
                                     ?.name
                                     ?: state.remoteInstances.firstOrNull { it.isOnline }?.name
+                                val hasRemotePc = state.preferences.remoteDaemonUrl.isNotBlank() &&
+                                    state.preferences.remoteDaemonToken.isNotBlank()
                                 val scopeNote = when (state.tokenHeatmapSource) {
-                                    TokenHeatmapSource.REMOTE -> if (!onlineHostName.isNullOrBlank()) {
-                                        "仅统计在线主机「$onlineHostName」的可用远程会话"
+                                    TokenHeatmapSource.REMOTE_PC -> if (hasRemotePc) {
+                                        "统计已配对远程 PC（含 CLI 与 Desktop 会话，已按会话 ID 去重）"
                                     } else {
-                                        "仅统计当前在线主机的可用远程会话"
+                                        "尚未配对远程 PC，请先在设置中扫码或填写连接信息"
                                     }
-                                    TokenHeatmapSource.ALL -> if (!onlineHostName.isNullOrBlank()) {
-                                        "合并本地记录与在线主机「$onlineHostName」的可用远程会话"
+                                    TokenHeatmapSource.REMOTE -> if (!onlineHostName.isNullOrBlank()) {
+                                        "仅统计官方远程在线主机「$onlineHostName」的可用会话"
                                     } else {
-                                        "合并本地记录与当前在线主机的可用远程会话"
+                                        "仅统计官方远程当前在线主机的可用会话"
+                                    }
+                                    TokenHeatmapSource.ALL -> {
+                                        val parts = buildList {
+                                            add("本机")
+                                            if (hasRemotePc) add("远程 PC")
+                                            add(if (!onlineHostName.isNullOrBlank()) "官方远程($onlineHostName)" else "官方远程")
+                                        }
+                                        "合并 ${parts.joinToString(" + ")} · 按会话 ID 自动去重"
                                     }
                                     TokenHeatmapSource.LOCAL -> ""
                                 }
@@ -410,11 +418,13 @@ fun TokenHeatmapScreen(
                                         Text(
                                             text = when (state.tokenHeatmapSource) {
                                                 TokenHeatmapSource.LOCAL ->
-                                                    "开始本地对话或扩大时间范围后，每日消耗会自动统计于此。"
+                                                    "开始本机对话或扩大时间范围后，每日消耗会自动统计于此。"
+                                                TokenHeatmapSource.REMOTE_PC ->
+                                                    "确认远程 PC 已配对且在线后，点击右上角刷新即可拉取 PC 端用量。"
                                                 TokenHeatmapSource.REMOTE ->
-                                                    "确认远程主机已在线并完成对话后，可点击右上角刷新同步。"
+                                                    "确认官方远程主机已在线并完成对话后，可点击右上角刷新同步。"
                                                 TokenHeatmapSource.ALL ->
-                                                    "本地与远程主机在当前时间范围内均未记录到 Token 消耗。"
+                                                    "本机、远程 PC 与官方远程在当前时间范围内均未记录到 Token 消耗。"
                                             },
                                             fontSize = 12.5.sp,
                                             lineHeight = 18.sp,

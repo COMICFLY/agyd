@@ -21,8 +21,8 @@ android {
         applicationId = "io.github.comicfly.agyd"
         minSdk = 31
         targetSdk = 36
-        versionCode = 10007
-        versionName = ciVersionName ?: "1.0.4"
+        versionCode = 10100
+        versionName = ciVersionName ?: "1.1.0-debug.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -136,6 +136,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

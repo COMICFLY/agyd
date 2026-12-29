@@ -7,4 +7,8 @@ pub mod mcp;
 pub mod netbridge;
 pub mod policy;
 pub mod runtime;
+#[cfg(windows)]
+pub mod tray;
 pub mod usage;
+#[cfg(windows)]
+pub mod webui;

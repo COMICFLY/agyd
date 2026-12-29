@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
         vm = container.viewModel
         liveNotifications = container.liveNotificationManager
         liveNotifications.ensureStarted()
+        handlePairingIntent(intent)
 
         setContent {
             val state by vm.state.collectAsState()
@@ -358,6 +359,22 @@ class MainActivity : ComponentActivity() {
         }
         runCatching { startActivity(installIntent) }.onFailure { err ->
             Toast.makeText(this, "无法打开安装界面：${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairingIntent(intent)
+    }
+
+    private fun handlePairingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("agyd", ignoreCase = true) &&
+            data.host.equals("pair", ignoreCase = true)
+        ) {
+            vm.dispatch(AgydIntent.ApplyRemotePairingUri(data.toString(), autoSwitchToRemotePc = true))
+            Toast.makeText(this, "已识别远程 PC 配对二维码，正在连接...", Toast.LENGTH_SHORT).show()
         }
     }
 }

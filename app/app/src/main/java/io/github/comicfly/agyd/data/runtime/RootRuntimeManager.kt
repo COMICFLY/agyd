@@ -148,7 +148,8 @@ data class DirectoryEntry(
 
 data class LocalTokenHeatmapScan(
     val daysByIso: Map<String, DailyTokenBucket>,
-    val scannedSessions: Int
+    val scannedSessions: Int,
+    val bySession: Map<String, Map<String, DailyTokenBucket>> = emptyMap()
 )
 
 @Serializable
@@ -2798,6 +2799,7 @@ class RootRuntimeManager(
             val cutoffSec = (System.currentTimeMillis() / 1000L) - ((rangeDays.coerceAtLeast(7) + 2L) * 86_400L)
             val seenSessions = linkedSetOf<String>()
             val perSessionBuckets = mutableListOf<Map<String, DailyTokenBucket>>()
+            val bySession = linkedMapOf<String, Map<String, DailyTokenBucket>>()
 
             for (line in discoverRes.out) {
                 if (!line.startsWith("TF|")) continue
@@ -2832,12 +2834,14 @@ class RootRuntimeManager(
                 }
                 if (buckets.isNotEmpty()) {
                     perSessionBuckets += buckets
+                    bySession[sessionId] = buckets
                 }
             }
 
             LocalTokenHeatmapScan(
                 daysByIso = TokenHeatmapAggregator.mergeDailyBucketMaps(perSessionBuckets),
-                scannedSessions = seenSessions.size
+                scannedSessions = seenSessions.size,
+                bySession = bySession
             )
         }
     }

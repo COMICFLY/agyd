@@ -81,28 +81,37 @@ data class SessionWorkspaceGroup(
  */
 fun groupSessionsByWorkDir(
     sessions: List<SessionSummary>,
-    activeWorkDir: String
+    activeWorkDir: String,
+    isRemotePc: Boolean = false
 ): List<SessionWorkspaceGroup> {
     if (sessions.isEmpty()) return emptyList()
     val normDefault = normalizeWorkDirPath(DEFAULT_WORK_DIR)
-    val normActive = normalizeWorkDirPath(activeWorkDir)
+    val normActive = if (activeWorkDir.isBlank()) {
+        if (isRemotePc) "" else normDefault
+    } else normalizeWorkDirPath(activeWorkDir)
     val buckets = LinkedHashMap<String, MutableList<SessionSummary>>()
 
     for (session in sessions) {
         val raw = session.workDir?.trim().orEmpty()
-        val norm = if (raw.isEmpty()) normDefault else normalizeWorkDirPath(raw)
-        val key = if (norm == normDefault) DEFAULT_WORK_DIR_GROUP_KEY else norm
+        val norm = if (raw.isEmpty()) {
+            if (isRemotePc) "" else normDefault
+        } else normalizeWorkDirPath(raw)
+        val key = if ((!isRemotePc && norm == normDefault) || (isRemotePc && norm.isEmpty())) {
+            DEFAULT_WORK_DIR_GROUP_KEY
+        } else norm
         buckets.getOrPut(key) { mutableListOf() }.add(session)
     }
 
-    val activeKey = if (normActive == normDefault) DEFAULT_WORK_DIR_GROUP_KEY else normActive
+    val activeKey = if ((!isRemotePc && normActive == normDefault) || (isRemotePc && normActive.isEmpty())) {
+        DEFAULT_WORK_DIR_GROUP_KEY
+    } else normActive
     return buckets.entries.map { (key, list) ->
         val isDef = key == DEFAULT_WORK_DIR_GROUP_KEY
-        val path = if (isDef) normDefault else key
+        val path = if (isDef) (if (isRemotePc) "" else normDefault) else key
         val label = if (isDef) {
-            "默认工作区"
+            io.github.comicfly.agyd.state.SessionWorkDirResolver.fallbackLabel(isRemotePc)
         } else {
-            path.substringAfterLast('/').ifBlank { path }
+            io.github.comicfly.agyd.state.SessionWorkDirResolver.displayName(path, isRemotePc = isRemotePc)
         }
         SessionWorkspaceGroup(
             groupKey = key,
@@ -122,6 +131,7 @@ fun groupSessionsByWorkDir(
 internal fun WorkDirManagerDialog(
     currentWorkDir: String,
     savedWorkDirs: List<String>,
+    isRemotePc: Boolean = false,
     tmpDir: String,
     browsingDirPath: String,
     browsingChildDirs: List<DirectoryEntry>,
@@ -151,12 +161,20 @@ internal fun WorkDirManagerDialog(
     val normDefault = normalizeWorkDirPath(DEFAULT_WORK_DIR)
     val normTmp = normalizeWorkDirPath(tmpDir)
 
-    val rootShortcuts = remember {
-        listOf(
-            "内部存储" to "/storage/emulated/0",
-            "Download" to "/storage/emulated/0/Download",
-            "agyd 目录" to "/data/local/tmp/agyd"
-        )
+    val rootShortcuts = remember(isRemotePc) {
+        if (isRemotePc) {
+            listOf(
+                "所有磁盘" to "",
+                "C:\\" to "C:\\",
+                "D:\\" to "D:\\"
+            )
+        } else {
+            listOf(
+                "内部存储" to "/storage/emulated/0",
+                "Download" to "/storage/emulated/0/Download",
+                "agyd 目录" to "/data/local/tmp/agyd"
+            )
+        }
     }
 
     fun validateAndAddPath(rawPath: String, selectAfterAdd: Boolean) {
@@ -165,12 +183,13 @@ internal fun WorkDirManagerDialog(
             inputError = "请输入或选择工作文件夹路径"
             return
         }
-        if (!trimmed.startsWith("/")) {
-            inputError = "必须使用以 / 开头的绝对路径"
+        val isAbs = trimmed.startsWith("/") || io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(trimmed)
+        if (!isAbs) {
+            inputError = if (isRemotePc) "必须使用绝对路径（如 D:\\agyd）" else "必须使用以 / 开头的绝对路径"
             return
         }
         val norm = normalizeWorkDirPath(trimmed)
-        if (norm == normTmp || norm.startsWith("$normTmp/") || normTmp.startsWith("$norm/")) {
+        if (!isRemotePc && (norm == normTmp || norm.startsWith("$normTmp/") || normTmp.startsWith("$norm/"))) {
             inputError = "不能与临时目录（$normTmp）重合"
             return
         }
@@ -261,7 +280,7 @@ internal fun WorkDirManagerDialog(
                             val normDir = normalizeWorkDirPath(dir)
                             val isSelected = normDir == normCurrent
                             val isDefault = normDir == normDefault
-                            val displayName = if (isDefault) "默认工作区" else normDir.substringAfterLast('/').ifBlank { normDir }
+                            val displayName = io.github.comicfly.agyd.data.prefs.workDirDisplayName(normDir, isRemotePc = isRemotePc)
                             val rowShape = RoundedCornerShape(14.dp)
 
                             Row(
@@ -356,7 +375,7 @@ internal fun WorkDirManagerDialog(
                             onClick = {
                                 inputError = null
                                 isBrowsing = true
-                                onBrowseDirectory(browsingDirPath.ifBlank { "/storage/emulated/0" })
+                                onBrowseDirectory(if (isRemotePc) (normCurrent.takeIf { io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(it) } ?: "") else browsingDirPath.ifBlank { "/storage/emulated/0" })
                             },
                             height = 42.dp,
                             modifier = Modifier.weight(1.25f)
@@ -428,8 +447,21 @@ internal fun WorkDirManagerDialog(
                 // Interactive Root-backed Visual Directory Picker Browser
                 val parentPath = remember(browsingDirPath) {
                     val trimmed = browsingDirPath.trimEnd('/')
-                    if (trimmed.isEmpty() || trimmed == "/") null
-                    else trimmed.substringBeforeLast('/').ifEmpty { "/" }
+                    if (isRemotePc) {
+                        if (trimmed.isEmpty()) null
+                        else if (io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(trimmed)) {
+                            val norm = normalizeWorkDirPath(trimmed)
+                            if (norm.length <= 3) ""
+                            else {
+                                val up = norm.substringBeforeLast(92.toChar())
+                                if (up.length == 2 && up[1] == ':') "$up\\" else up
+                            }
+                        } else if (trimmed == "/") null
+                        else trimmed.substringBeforeLast('/').ifEmpty { "/" }
+                    } else {
+                        if (trimmed.isEmpty() || trimmed == "/") null
+                        else trimmed.substringBeforeLast('/').ifEmpty { "/" }
+                    }
                 }
 
                 // Quick root jump chips

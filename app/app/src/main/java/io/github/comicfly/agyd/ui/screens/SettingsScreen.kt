@@ -82,6 +82,7 @@ fun SettingsScreen(
     val prefs = state.preferences
     var showAccountDialog by remember { mutableStateOf(false) }
     var showRemoteAccountDialog by remember { mutableStateOf(false) }
+    var showRemoteDaemonDialog by remember { mutableStateOf(false) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showFullSuWarningDialog by remember { mutableStateOf(false) }
 
@@ -139,6 +140,15 @@ fun SettingsScreen(
                             title = "本地账号与 API",
                             summary = localAuthSummary,
                             onClick = { showAccountDialog = true }
+                        )
+                        ArrowPreference(
+                            title = "远程 PC 节点（agyd WS/ACP）",
+                            summary = when {
+                                prefs.remoteDaemonUrl.isBlank() -> "未配置 · 点击设置远程电脑 agyd 地址与 Token"
+                                prefs.isRemotePcDaemon -> "当前已启用 · ${prefs.remoteDaemonUrl}"
+                                else -> "已配置 · ${prefs.remoteDaemonUrl}"
+                            },
+                            onClick = { showRemoteDaemonDialog = true }
                         )
                         ArrowPreference(
                             title = "远程控制账号",
@@ -405,6 +415,26 @@ fun SettingsScreen(
         )
     }
 
+    if (showRemoteDaemonDialog) {
+        RemoteDaemonConfigDialog(
+            url = prefs.remoteDaemonUrl,
+            token = prefs.remoteDaemonToken,
+            workDir = prefs.remoteDaemonWorkDir,
+            isTesting = state.isTestingRemoteDaemon,
+            testStatus = state.remoteDaemonTestStatus,
+            onScanPairingUri = { rawUri ->
+                onIntent(AgydIntent.ApplyRemotePairingUri(rawUri, autoSwitchToRemotePc = true))
+                showRemoteDaemonDialog = false
+            },
+            onTest = { u, t -> onIntent(AgydIntent.TestRemoteDaemonConnection(u, t)) },
+            onSave = { u, t, wd ->
+                onIntent(AgydIntent.SaveRemoteDaemonConfig(u, t, wd))
+                showRemoteDaemonDialog = false
+            },
+            onDismiss = { showRemoteDaemonDialog = false }
+        )
+    }
+
     if (showProxyDialog) {
         ProxyEditDialog(
             http = prefs.httpProxy,
@@ -593,6 +623,130 @@ private fun ProxyEditDialog(
                 AgydPrimaryButton(
                     text = stringResource(R.string.common_save),
                     onClick = { onSave(h, hs, a) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteDaemonConfigDialog(
+    url: String,
+    token: String,
+    workDir: String,
+    isTesting: Boolean,
+    testStatus: String?,
+    onScanPairingUri: (String) -> Unit,
+    onTest: (String, String) -> Unit,
+    onSave: (String, String, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var urlDraft by remember(url) { mutableStateOf(url) }
+    var tokenDraft by remember(token) { mutableStateOf(token) }
+    var workDirDraft by remember(workDir) { mutableStateOf(workDir) }
+    var localHint by remember { mutableStateOf<String?>(null) }
+    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+
+    val qrLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = com.journeyapps.barcodescanner.ScanContract()
+    ) { result ->
+        val raw = result.contents?.trim().orEmpty()
+        if (raw.isNotEmpty()) {
+            onScanPairingUri(raw)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        AgydDialogCard {
+            Text(
+                text = "远程 PC 节点（agyd WS/ACP）",
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                color = MiuixTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "打开电脑端 agyd 托盘管理面板，扫描配对二维码即可自动填入地址与密钥并连接。",
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AgydPrimaryButton(
+                    text = "扫码配对",
+                    onClick = {
+                        val opts = com.journeyapps.barcodescanner.ScanOptions().apply {
+                            setDesiredBarcodeFormats(com.journeyapps.barcodescanner.ScanOptions.QR_CODE)
+                            setPrompt("对准电脑 agyd WebUI 的配对二维码")
+                            setBeepEnabled(false)
+                            setOrientationLocked(true)
+                        }
+                        qrLauncher.launch(opts)
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                AgydSecondaryButton(
+                    text = "粘贴配对链接",
+                    onClick = {
+                        val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                        if (clip.startsWith("agyd://pair", ignoreCase = true)) {
+                            onScanPairingUri(clip)
+                        } else {
+                            localHint = "剪贴板中未检测到 agyd://pair 配对链接"
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            AgydInputField(
+                value = urlDraft,
+                onValueChange = { urlDraft = it },
+                label = "WebSocket 地址（wss:// 或 ws://）",
+                placeholder = "输入远程 PC 的 wss:// 或 ws:// 地址"
+            )
+            AgydInputField(
+                value = tokenDraft,
+                onValueChange = { tokenDraft = it },
+                label = "Bearer Token",
+                placeholder = "扫码自动填充，或手动粘贴 Token"
+            )
+            AgydInputField(
+                value = workDirDraft,
+                onValueChange = { workDirDraft = it },
+                label = "电脑端默认工作目录（可选）",
+                placeholder = "输入电脑端项目目录路径"
+            )
+            val statusText = localHint ?: testStatus
+            if (!statusText.isNullOrBlank()) {
+                Text(
+                    text = statusText,
+                    fontSize = 12.sp,
+                    color = if (statusText.startsWith("连接成功") || statusText.startsWith("扫码配对成功")) {
+                        Color(0xFF10B981)
+                    } else if (statusText.startsWith("连接失败") || statusText.contains("无效") || statusText.contains("未检测")) {
+                        Color(0xFFEF4444)
+                    } else {
+                        MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    }
+                )
+            }
+            AgydSecondaryButton(
+                text = if (isTesting) "测试中..." else "测试连接",
+                onClick = {
+                    localHint = null
+                    if (!isTesting) onTest(urlDraft, tokenDraft)
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AgydSecondaryButton(
+                    text = stringResource(R.string.common_cancel),
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                )
+                AgydPrimaryButton(
+                    text = stringResource(R.string.common_save),
+                    onClick = { onSave(urlDraft, tokenDraft, workDirDraft) },
                     modifier = Modifier.weight(1f)
                 )
             }

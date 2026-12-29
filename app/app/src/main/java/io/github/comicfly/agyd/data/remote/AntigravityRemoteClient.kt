@@ -3374,16 +3374,21 @@ object AntigravityRemoteClient {
     internal fun decodeFileUriToPath(uriOrPath: String): String {
         val trimmed = uriOrPath.trim()
         if (trimmed.isEmpty()) return ""
-        val decoded = runCatching { java.net.URLDecoder.decode(trimmed, "UTF-8") }
-            .getOrDefault(trimmed)
+        val isFileUri = trimmed.startsWith("file://", ignoreCase = true)
+        val decoded = (if (isFileUri) {
+            runCatching { java.net.URLDecoder.decode(trimmed.replace("+", "%2B"), "UTF-8") }
+                .getOrDefault(trimmed)
+        } else {
+            trimmed
+        })
             .substringBefore('#')
             .replace(Regex(""":\d+(?::\d+)?$"""), "")
         val stripped = when {
-            decoded.startsWith("file:///") -> {
-                val rest = decoded.removePrefix("file:///")
+            decoded.startsWith("file:///", ignoreCase = true) -> {
+                val rest = decoded.substring(8)
                 if (rest.length >= 2 && rest[1] == ':') rest else "/$rest"
             }
-            decoded.startsWith("file://") -> decoded.removePrefix("file://")
+            decoded.startsWith("file://", ignoreCase = true) -> decoded.substring(7)
             else -> decoded
         }
         return if (stripped.length >= 3 && stripped[0] == '/' && stripped[2] == ':') {

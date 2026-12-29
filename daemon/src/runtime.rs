@@ -12,11 +12,13 @@ use crate::diagnostics::{RecentLogBuffer, build_diagnostics_bundle};
 use crate::executor::Executor;
 use crate::ipc::app_ws::{
     ActiveTurnStatus, AppWsHub, EmergencyStopMode, EmergencyStopStage, RuntimeJson, TurnState,
-    WsClientAction, bind_loopback_ws, generate_bearer_token, serve_app_ws,
-    write_runtime_json_atomic,
+    WsClientAction, bind_ws, generate_bearer_token, serve_app_ws, write_runtime_json_atomic,
 };
+#[cfg(unix)]
 use crate::ipc::mcp_sock::{McpLineHandler, McpSockServer};
-use crate::mcp::{McpRouter, detect_mcp_config_paths, merge_and_write_mcp_config_with_owner};
+#[cfg(unix)]
+use crate::mcp::McpRouter;
+use crate::mcp::{detect_mcp_config_paths, merge_and_write_mcp_config_with_owner};
 use crate::policy::{ActionDescriptor, ApprovalOutcome, PolicyEngine, unix_now_ms};
 use crate::usage::{
     ContextWindowUsage, QuotaCache, TranscriptUsageStore, TurnUsage,
@@ -698,7 +700,7 @@ fn extract_argv_from_value(val: &Value) -> Option<Vec<String>> {
 
 /// Run the full `agyd serve` orchestration loop until shutdown signal arrives.
 pub async fn run_serve(
-    mut cfg: ServeConfig,
+    #[allow(unused_mut)] mut cfg: ServeConfig,
     executor: Arc<dyn Executor>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -717,7 +719,10 @@ pub async fn run_serve(
     let policy = Arc::new(PolicyEngine::new(Duration::from_secs(
         cfg.approval_timeout_secs,
     )));
-    let token = generate_bearer_token()?;
+    let token = match cfg.ws_token.clone() {
+        Some(t) => t,
+        None => generate_bearer_token()?,
+    };
 
     let pending_policy = Arc::clone(&policy);
     let hub = Arc::new(AppWsHub::new(
@@ -731,8 +736,8 @@ pub async fn run_serve(
     let quota_cache = Arc::new(QuotaCache::default());
     let usage_store = Arc::new(TranscriptUsageStore::new());
 
-    // Bind 127.0.0.1:0 WebSocket and atomically write runtime.json (0o600 + chown App UID/GID).
-    let (ws_listener, ws_addr) = bind_loopback_ws().await?;
+    // Bind configured WebSocket listener (default 127.0.0.1:0) and atomically write runtime.json.
+    let (ws_listener, ws_addr) = bind_ws(&cfg.ws_bind, cfg.ws_port).await?;
     let runtime_info = RuntimeJson {
         port: ws_addr.port(),
         token,
@@ -741,14 +746,11 @@ pub async fn run_serve(
     };
     write_runtime_json_atomic(&cfg.runtime_json, &runtime_info, cfg.app_uid, cfg.app_gid)?;
     tracing::info!(
-        port = ws_addr.port(),
+        addr = %ws_addr,
         runtime_json = %cfg.runtime_json.display(),
-        "published loopback WebSocket runtime.json atomically"
+        "published WebSocket runtime.json atomically"
     );
-    recent_logs.push(format!(
-        "loopback WS listening on 127.0.0.1:{}",
-        ws_addr.port()
-    ));
+    recent_logs.push(format!("WS listening on {ws_addr}"));
 
     let (ws_action_tx, mut ws_action_rx) = mpsc::channel::<WsClientAction>(64);
     let ws_task = tokio::spawn(serve_app_ws(
@@ -758,64 +760,89 @@ pub async fn run_serve(
         shutdown_rx.clone(),
     ));
 
-    // Start `mcp.sock` server (default `/data/local/tmp/agyd/run/mcp.sock`) bridging MCP JSON-RPC -> Policy -> Executor.
-    let mcp_router = Arc::new(McpRouter::new(
-        Arc::clone(&policy),
-        Arc::clone(&hub),
-        Arc::clone(&executor),
-    ));
-    let mcp_handler: McpLineHandler = Arc::new(move |line: Vec<u8>| {
-        let router = Arc::clone(&mcp_router);
-        Box::pin(async move { router.handle_jsonrpc_line(&line).await })
-    });
-    let mcp_server = McpSockServer::new(cfg.mcp_sock.clone(), drop_creds.uid);
-    let mcp_task = tokio::spawn(mcp_server.run(mcp_handler, shutdown_rx.clone()));
-
-    // Ensure `mcpServers.agyd` is registered in `mcp_config.json` BEFORE spawning `agy acp --stdio`
-    // so the agent immediately discovers `root_shell` and Android root tools, with ownership/perms
-    // readable by the dropped UID running `agy`.
-    let agyd_mcp_bin = resolve_mcp_bridge_bin(&cfg);
-    let mcp_probe =
-        detect_mcp_config_paths(&cfg.home_dir, &cfg.work_dir, &agyd_mcp_bin, &cfg.mcp_sock);
-    match merge_and_write_mcp_config_with_owner(
-        &mcp_probe.recommended_path,
-        &agyd_mcp_bin,
-        &cfg.mcp_sock,
-        Some((drop_creds.uid, drop_creds.gid)),
-    ) {
-        Ok(res) => {
-            tracing::info!(
-                path = %res.target_path.display(),
-                agyd_bin = %agyd_mcp_bin.display(),
-                "ensured agyd MCP server registration in mcp_config.json"
-            );
-            recent_logs.push(format!(
-                "ensured agyd MCP server in {}",
-                res.target_path.display()
-            ));
+    #[cfg(windows)]
+    let _webui_task = if cfg.webui_port > 0 {
+        let webui_state = Arc::new(crate::webui::WebUiState::new(
+            &cfg,
+            Arc::clone(&hub),
+            ws_addr,
+            cfg.webui_port,
+        ));
+        if !cfg.no_tray {
+            let (tray_shutdown_tx, _) = watch::channel(false);
+            crate::tray::spawn_tray_thread(Arc::clone(&webui_state), tray_shutdown_tx);
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to auto-register agyd MCP server in mcp_config.json");
-            recent_logs.push(format!("auto-register mcp_config.json failed: {err}"));
-        }
-    }
+        recent_logs.push(format!("WebUI listening on 127.0.0.1:{}", cfg.webui_port));
+        Some(tokio::spawn(crate::webui::serve_webui(
+            webui_state,
+            shutdown_rx.clone(),
+        )))
+    } else {
+        None
+    };
 
-    // Android has no /etc/resolv.conf for musl `agy`: when no user proxy is configured,
-    // route agy egress through a strictly-loopback CONNECT bridge that resolves via agyd.
-    if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
-        match crate::netbridge::start(shutdown_rx.clone()).await {
-            Ok(port) => {
-                let url = format!("http://127.0.0.1:{port}");
-                cfg.http_proxy = Some(url.clone());
-                cfg.https_proxy = Some(url);
-                tracing::info!(port, "loopback DNS CONNECT bridge enabled for agy");
-                recent_logs.push(format!("loopback DNS bridge on 127.0.0.1:{port}"));
+    // Start `mcp.sock` server and Android DNS bridge on Unix hosts only; on Windows remote PC
+    // hosting, `agy.exe` uses native Windows networking and the user's existing `~/.gemini/config/mcp_config.json`.
+    #[cfg(unix)]
+    let mcp_task = {
+        let mcp_router = Arc::new(McpRouter::new(
+            Arc::clone(&policy),
+            Arc::clone(&hub),
+            Arc::clone(&executor),
+        ));
+        let mcp_handler: McpLineHandler = Arc::new(move |line: Vec<u8>| {
+            let router = Arc::clone(&mcp_router);
+            Box::pin(async move { router.handle_jsonrpc_line(&line).await })
+        });
+        let mcp_server = McpSockServer::new(cfg.mcp_sock.clone(), drop_creds.uid);
+        let task = tokio::spawn(mcp_server.run(mcp_handler, shutdown_rx.clone()));
+
+        let agyd_mcp_bin = resolve_mcp_bridge_bin(&cfg);
+        let mcp_probe =
+            detect_mcp_config_paths(&cfg.home_dir, &cfg.work_dir, &agyd_mcp_bin, &cfg.mcp_sock);
+        match merge_and_write_mcp_config_with_owner(
+            &mcp_probe.recommended_path,
+            &agyd_mcp_bin,
+            &cfg.mcp_sock,
+            Some((drop_creds.uid, drop_creds.gid)),
+        ) {
+            Ok(res) => {
+                tracing::info!(
+                    path = %res.target_path.display(),
+                    agyd_bin = %agyd_mcp_bin.display(),
+                    "ensured agyd MCP server registration in mcp_config.json"
+                );
+                recent_logs.push(format!(
+                    "ensured agyd MCP server in {}",
+                    res.target_path.display()
+                ));
             }
             Err(err) => {
-                tracing::warn!(error = %err, "failed to start loopback DNS bridge");
+                tracing::warn!(error = %err, "failed to auto-register agyd MCP server in mcp_config.json");
+                recent_logs.push(format!("auto-register mcp_config.json failed: {err}"));
             }
         }
-    }
+
+        // Android has no /etc/resolv.conf for musl `agy`: when no user proxy is configured,
+        // route agy egress through a strictly-loopback CONNECT bridge that resolves via agyd.
+        if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
+            match crate::netbridge::start(shutdown_rx.clone()).await {
+                Ok(port) => {
+                    let url = format!("http://127.0.0.1:{port}");
+                    cfg.http_proxy = Some(url.clone());
+                    cfg.https_proxy = Some(url);
+                    tracing::info!(port, "loopback DNS CONNECT bridge enabled for agy");
+                    recent_logs.push(format!("loopback DNS bridge on 127.0.0.1:{port}"));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start loopback DNS bridge");
+                }
+            }
+        }
+        task
+    };
+    #[cfg(not(unix))]
+    let mcp_task = tokio::spawn(async { Ok::<(), anyhow::Error>(()) });
 
     // Spawn `agy acp --stdio` (if binary is present; otherwise stay alive in degraded mode for diagnostics).
     let (agy_proc, mut agy_rx) = match AgyProcess::spawn(&cfg) {
@@ -1448,6 +1475,74 @@ async fn handle_ws_action(
                 "updated approval policy mode to {mode:?} (session_id={session_id:?})"
             ));
         }
+        WsClientAction::WorkspaceList { request_id, work_dir, touched_paths } => {
+            let effective_dir = work_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from).unwrap_or_else(|| cfg.work_dir.clone());
+            let hub_clone = Arc::clone(hub);
+            tokio::spawn(async move {
+                let dir_str = effective_dir.to_string_lossy().into_owned();
+                match tokio::task::spawn_blocking(move || list_host_workspace_artifacts(&effective_dir, &touched_paths)).await {
+                    Ok(items) => hub_clone.publish_rpc_result(request_id, "workspace_list".to_string(), true, serde_json::json!({"work_dir": dir_str, "artifacts": items})),
+                    Err(err) => hub_clone.publish_rpc_result(request_id, "workspace_list".to_string(), false, serde_json::json!({"error": format!("workspace list failed: {err}")})),
+                }
+            });
+        }
+        WsClientAction::WorkspaceRead { request_id, path, work_dir } => {
+            let hub_clone = Arc::clone(hub);
+            let base_dir = work_dir
+                .as_deref()
+                .map(normalize_host_cwd)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| cfg.work_dir.clone());
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || read_host_workspace_artifact(&base_dir, &path)).await {
+                    Ok(Ok(payload)) => hub_clone.publish_rpc_result(request_id, "workspace_read".to_string(), true, payload),
+                    Ok(Err(msg)) => hub_clone.publish_rpc_result(request_id, "workspace_read".to_string(), false, serde_json::json!({"error": msg})),
+                    Err(err) => hub_clone.publish_rpc_result(request_id, "workspace_read".to_string(), false, serde_json::json!({"error": format!("workspace read failed: {err}")})),
+                }
+            });
+        }
+        WsClientAction::WorkspaceDirs { request_id, path } => {
+            let hub_clone = Arc::clone(hub);
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || list_host_child_dirs(path.as_deref())).await {
+                    Ok(Ok(payload)) => hub_clone.publish_rpc_result(request_id, "workspace_dirs".to_string(), true, payload),
+                    Ok(Err(msg)) => hub_clone.publish_rpc_result(request_id, "workspace_dirs".to_string(), false, serde_json::json!({"error": msg})),
+                    Err(err) => hub_clone.publish_rpc_result(request_id, "workspace_dirs".to_string(), false, serde_json::json!({"error": format!("workspace dirs failed: {err}")})),
+                }
+            });
+        }
+        WsClientAction::WorkspaceMkdir { request_id, parent_path, folder_name } => {
+            let hub_clone = Arc::clone(hub);
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || create_host_subdir(&parent_path, &folder_name)).await {
+                    Ok(Ok(new_path)) => hub_clone.publish_rpc_result(request_id, "workspace_mkdir".to_string(), true, serde_json::json!({"path": new_path})),
+                    Ok(Err(msg)) => hub_clone.publish_rpc_result(request_id, "workspace_mkdir".to_string(), false, serde_json::json!({"error": msg})),
+                    Err(err) => hub_clone.publish_rpc_result(request_id, "workspace_mkdir".to_string(), false, serde_json::json!({"error": format!("workspace mkdir failed: {err}")})),
+                }
+            });
+        }
+        WsClientAction::TokenHeatmap { request_id, range_days, tz_offset_minutes } => {
+            let hub_clone = Arc::clone(hub);
+            let home_dir = cfg.home_dir.clone();
+            tokio::spawn(async move {
+                match tokio::task::spawn_blocking(move || {
+                    crate::usage::scan_token_heatmap(&home_dir, range_days, tz_offset_minutes)
+                }).await {
+                    Ok(payload) => {
+                        let val = serde_json::to_value(payload).unwrap_or_else(|_| serde_json::json!({}));
+                        hub_clone.publish_rpc_result(request_id, "token_heatmap".to_string(), true, val)
+                    }
+                    Err(err) => hub_clone.publish_rpc_result(
+                        request_id,
+                        "token_heatmap".to_string(),
+                        false,
+                        serde_json::json!({"error": format!("token heatmap failed: {err}")}),
+                    ),
+                };
+            });
+        }
     }
 }
 
@@ -1921,8 +2016,9 @@ async fn handle_agy_event(
                                         serde_json::json!({ "error": msg }),
                                     );
                                 } else {
-                                    let payload = parsed_result
+                                    let mut payload = parsed_result
                                         .unwrap_or_else(|| serde_json::json!({ "sessions": [] }));
+                                    enrich_session_list_titles(&cfg.home_dir, &mut payload);
                                     hub.publish_rpc_result(
                                         request_id,
                                         "session_list".to_string(),
@@ -2045,9 +2141,267 @@ async fn handle_agy_event(
     }
 }
 
+fn list_host_workspace_artifacts(work_dir: &std::path::Path, touched_paths: &[String]) -> Vec<Value> {
+    use std::collections::HashSet;
+    use std::time::UNIX_EPOCH;
+    const SKIP: &[&str] = &[".git", ".gradle", ".idea", ".vscode", "target", "build", "node_modules", "__pycache__", ".venv", "venv", "dist", "out"];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(u64, String, Value)> = Vec::new();
+    let mut push_file = |path: &std::path::Path| -> usize {
+        let Ok(meta) = std::fs::metadata(path) else { return out.len(); };
+        if !meta.is_file() { return out.len(); }
+        let abs = path.to_string_lossy().into_owned();
+        if !seen.insert(abs.to_ascii_lowercase()) { return out.len(); }
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let rel = path.strip_prefix(work_dir).ok().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| abs.clone()));
+        out.push((mtime, rel.to_ascii_lowercase(), serde_json::json!({"name": rel, "path": abs, "size_bytes": meta.len(), "modified_sec": mtime, "is_directory": false})));
+        out.len()
+    };
+    for raw in touched_paths {
+        let cleaned = sanitize_host_artifact_path(raw);
+        if cleaned.is_empty() { continue; }
+        let p = std::path::PathBuf::from(&cleaned);
+        if p.is_absolute() { push_file(&p); } else { push_file(&work_dir.join(&p)); }
+    }
+    if work_dir.is_dir() {
+        let mut stack = vec![(work_dir.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue; };
+                if ft.is_symlink() { continue; }
+                let p = e.path();
+                if ft.is_dir() && depth < 4 {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if !SKIP.iter().any(|s| s.eq_ignore_ascii_case(&n)) { stack.push((p, depth + 1)); }
+                } else if ft.is_file() {
+                    if push_file(&p) >= 600 { stack.clear(); break; }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.truncate(200);
+    out.into_iter().map(|(_, _, v)| v).collect()
+}
+
+fn sanitize_host_artifact_path(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() { return s; }
+    if s.starts_with("file://") || s.starts_with("FILE://") {
+        if let Some(decoded) = decode_workspace_uri_to_cwd(&s) {
+            s = decoded;
+        }
+    }
+    if let Some(idx) = s.find('#') {
+        s.truncate(idx);
+    }
+    // Strip trailing :line or :line:col (without touching Windows drive letter C:)
+    loop {
+        if let Some(colon) = s.rfind(':') {
+            let tail = &s[colon + 1..];
+            if colon > 1 && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                s.truncate(colon);
+                continue;
+            }
+        }
+        break;
+    }
+    #[cfg(windows)]
+    {
+        let b = s.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            s.remove(0);
+        }
+        s = s.replace('/', "\\");
+    }
+    s.trim().to_string()
+}
+
+fn read_host_workspace_artifact(default_work_dir: &std::path::Path, raw_path: &str) -> Result<Value, String> {
+    use base64::Engine as _;
+    let t = sanitize_host_artifact_path(raw_path);
+    if t.is_empty() { return Err("path is empty".to_string()); }
+    let p = std::path::PathBuf::from(&t);
+    let path = if p.is_absolute() { p } else { default_work_dir.join(&p) };
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法访问文件 {}: {e}", path.display()))?;
+    if !meta.is_file() { return Err(format!("目标不是普通文件：{}", path.display())); }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico");
+    let size = meta.len();
+    if is_image {
+        if size > 8 * 1024 * 1024 { return Err("图片超过 8MB 预览限制".to_string()); }
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取图片失败: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(serde_json::json!({"path": path.to_string_lossy(), "is_image": true, "image_base64": b64, "size_bytes": size, "truncated": false}))
+    } else {
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+        let trunc = bytes.len() > 512 * 1024;
+        let slice = if trunc { &bytes[..512 * 1024] } else { &bytes[..] };
+        let mut text = String::from_utf8_lossy(slice).into_owned();
+        if trunc { text.push_str("\n\n…（文件超过 512KB，已截断显示）"); }
+        Ok(serde_json::json!({"path": path.to_string_lossy(), "is_image": false, "content": text, "size_bytes": size, "truncated": trunc}))
+    }
+}
+
+fn normalize_host_cwd(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return String::new(); }
+    #[cfg(windows)]
+    {
+        let mut norm = trimmed.replace('/', "\\");
+        let b = norm.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let up = (b[0] as char).to_ascii_uppercase();
+            norm.replace_range(0..1, &up.to_string());
+            if norm.len() == 2 { norm.push(std::path::MAIN_SEPARATOR); }
+            else { while norm.len() > 3 && norm.ends_with(std::path::MAIN_SEPARATOR) { norm.pop(); } }
+        } else {
+            while norm.len() > 1 && norm.ends_with(std::path::MAIN_SEPARATOR) { norm.pop(); }
+        }
+        norm
+    }
+    #[cfg(not(windows))]
+    {
+        let mut norm = trimmed.to_string();
+        while norm.len() > 1 && norm.ends_with('/') { norm.pop(); }
+        norm
+    }
+}
+
+fn decode_workspace_uri_to_cwd(raw_uris: &str) -> Option<String> {
+    let t = raw_uris.trim();
+    if t.is_empty() { return None; }
+    let first = if t.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(t).ok()?.into_iter().find(|u| !u.trim().is_empty())?
+    } else { t.to_string() };
+    let mut s = first.trim().to_string();
+    if let Some(r) = s.strip_prefix("file:///") { s = r.to_string(); }
+    else if let Some(r) = s.strip_prefix("file://") { s = r.to_string(); }
+    let mut out = Vec::with_capacity(s.len());
+    let raw = s.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(h), Some(l)) = ((raw[i+1] as char).to_digit(16), (raw[i+2] as char).to_digit(16)) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    let norm = normalize_host_cwd(&String::from_utf8(out).unwrap_or(s));
+    if norm.is_empty() { None } else { Some(norm) }
+}
+
+fn list_host_child_dirs(raw_path: Option<&str>) -> Result<Value, String> {
+    let t = raw_path.unwrap_or("").trim();
+    #[cfg(windows)]
+    if t.is_empty() || t == "/" || t == "\\" {
+        let mut entries = Vec::new();
+        for c in b'A'..=b'Z' {
+            let root = format!("{}:\\", c as char);
+            if std::path::Path::new(&root).is_dir() {
+                entries.push(serde_json::json!({ "name": root, "path": root }));
+            }
+        }
+        return Ok(serde_json::json!({ "current_path": "", "parent_path": Value::Null, "entries": entries }));
+    }
+    let dir_str = if t.is_empty() { "/".to_string() } else { normalize_host_cwd(t) };
+    let dir_path = std::path::PathBuf::from(&dir_str);
+    if !dir_path.is_dir() { return Err(format!("目录不存在：{dir_str}")); }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&dir_path).map_err(|e| format!("无法读取目录：{e}"))?.flatten() {
+        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) { continue; }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('$') || name.eq_ignore_ascii_case("System Volume Information") { continue; }
+        entries.push((name, normalize_host_cwd(&entry.path().to_string_lossy())));
+    }
+    entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    entries.truncate(300);
+    let parent_path = match dir_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            let ps = normalize_host_cwd(&p.to_string_lossy());
+            Value::String(if ps == dir_str { String::new() } else { ps })
+        }
+        _ => if cfg!(windows) { Value::String(String::new()) } else { Value::Null },
+    };
+    let json_entries: Vec<Value> = entries.into_iter().map(|(n, p)| serde_json::json!({"name": n, "path": p})).collect();
+    Ok(serde_json::json!({ "current_path": dir_str, "parent_path": parent_path, "entries": json_entries }))
+}
+
+fn create_host_subdir(parent_path: &str, folder_name: &str) -> Result<String, String> {
+    let parent = normalize_host_cwd(parent_path);
+    let name = folder_name.trim();
+    if parent.is_empty() { return Err("请先进入具体目录后再新建文件夹".to_string()); }
+    if name.is_empty() || name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) || name == "." || name == ".." {
+        return Err("文件夹名称不合法".to_string());
+    }
+    let target = std::path::Path::new(&parent).join(name);
+    std::fs::create_dir_all(&target).map_err(|e| format!("新建文件夹失败：{e}"))?;
+    Ok(normalize_host_cwd(&target.to_string_lossy()))
+}
+
+#[cfg(windows)]
+fn enrich_session_list_titles(home_dir: &std::path::Path, payload: &mut Value) {
+    let Some(sessions) = payload.get_mut("sessions").and_then(Value::as_array_mut) else { return; };
+    if sessions.is_empty() { return; }
+
+    let mut meta: std::collections::HashMap<String, (String, String, Option<String>)> = std::collections::HashMap::new();
+    let db_candidates = [
+        home_dir.join(".gemini").join("antigravity-cli").join("conversation_summaries.db"),
+        home_dir.join(".gemini").join("antigravity").join("conversation_summaries.db"),
+    ];
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    for db_path in &db_candidates {
+        if !db_path.exists() { continue; }
+        let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else { continue; };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, ''), COALESCE(workspace_uris, '') FROM conversation_summaries",
+        ) else { continue; };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        }) else { continue; };
+        for (cid, title, preview, uris) in rows.flatten() {
+            let e = meta.entry(cid).or_insert_with(|| (String::new(), String::new(), None));
+            if e.0.is_empty() && !title.trim().is_empty() { e.0 = title.trim().to_string(); }
+            if e.1.is_empty() && !preview.trim().is_empty() { e.1 = preview.trim().to_string(); }
+            if e.2.is_none() { e.2 = decode_workspace_uri_to_cwd(&uris); }
+        }
+    }
+
+    for item in sessions.iter_mut() {
+        let Some(obj) = item.as_object_mut() else { continue; };
+        let sid = obj.get("sessionId").or_else(|| obj.get("session_id")).and_then(Value::as_str).unwrap_or_default().to_string();
+        if let Some((db_title, db_preview, db_cwd)) = meta.get(&sid) {
+            let cur_title = obj.get("title").and_then(Value::as_str).unwrap_or_default().trim();
+            let is_placeholder = cur_title.is_empty() || cur_title.starts_with("Conversation ");
+            if !db_title.is_empty() {
+                obj.insert("title".to_string(), Value::String(db_title.clone()));
+            } else if is_placeholder && !db_preview.is_empty() {
+                obj.insert("title".to_string(), Value::String(db_preview.clone()));
+            }
+            if let Some(cwd) = db_cwd {
+                obj.insert("cwd".to_string(), Value::String(cwd.clone()));
+            } else if let Some(existing) = obj.get("cwd").and_then(Value::as_str) {
+                obj.insert("cwd".to_string(), Value::String(normalize_host_cwd(existing)));
+            }
+        } else if let Some(existing) = obj.get("cwd").and_then(Value::as_str) {
+            obj.insert("cwd".to_string(), Value::String(normalize_host_cwd(existing)));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enrich_session_list_titles(_home_dir: &std::path::Path, _payload: &mut Value) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::app_ws::bind_loopback_ws;
     use crate::executor::{InputActionParams, StubExecutor};
     use crate::ipc::app_ws::{ClientMessage, serve_app_ws};
     use futures_util::{SinkExt, StreamExt};

@@ -45,7 +45,8 @@ fn main() -> Result<()> {
     rt.block_on(async move {
         match cli.command {
             Command::Serve(args) => {
-                let cfg = ServeConfig::resolve(file_cfg, *args);
+                let mut cfg = ServeConfig::resolve(file_cfg, *args);
+                cfg.config_path = cli.config.clone();
                 let _pid_lock = PidLock::acquire(&cfg.pid_file)?;
                 escape_app_cgroup();
                 apply_oom_score_adj(DEFAULT_OOM_SCORE_ADJ);

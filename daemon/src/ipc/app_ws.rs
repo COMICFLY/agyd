@@ -198,6 +198,40 @@ pub enum ClientMessage {
         #[serde(default)]
         session_id: Option<String>,
     },
+    WorkspaceList {
+        request_id: String,
+        #[serde(default)]
+        work_dir: Option<String>,
+        #[serde(default)]
+        touched_paths: Vec<String>,
+    },
+    WorkspaceRead {
+        request_id: String,
+        path: String,
+        #[serde(default)]
+        work_dir: Option<String>,
+    },
+    WorkspaceDirs {
+        request_id: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    WorkspaceMkdir {
+        request_id: String,
+        parent_path: String,
+        folder_name: String,
+    },
+    TokenHeatmap {
+        request_id: String,
+        #[serde(default = "default_heatmap_range_days")]
+        range_days: u32,
+        #[serde(default)]
+        tz_offset_minutes: i32,
+    },
+}
+
+fn default_heatmap_range_days() -> u32 {
+    365
 }
 
 fn default_max_replay() -> usize {
@@ -262,6 +296,30 @@ pub enum WsClientAction {
     SetPolicyMode {
         mode: crate::policy::SessionPolicyMode,
         session_id: Option<String>,
+    },
+    WorkspaceList {
+        request_id: String,
+        work_dir: Option<String>,
+        touched_paths: Vec<String>,
+    },
+    WorkspaceRead {
+        request_id: String,
+        path: String,
+        work_dir: Option<String>,
+    },
+    WorkspaceDirs {
+        request_id: String,
+        path: Option<String>,
+    },
+    WorkspaceMkdir {
+        request_id: String,
+        parent_path: String,
+        folder_name: String,
+    },
+    TokenHeatmap {
+        request_id: String,
+        range_days: u32,
+        tz_offset_minutes: i32,
     },
 }
 
@@ -553,7 +611,7 @@ pub fn write_runtime_json_atomic(
 
 /// Shared state & event broadcaster for the loopback App WebSocket server.
 pub struct AppWsHub {
-    token: String,
+    token: std::sync::RwLock<String>,
     allowed_origins: Vec<String>,
     allow_missing_origin: bool,
     ring: Mutex<EventRingBuffer>,
@@ -574,7 +632,7 @@ impl AppWsHub {
     ) -> Self {
         let (live_tx, _) = broadcast::channel(ring_capacity.clamp(64, 4096));
         Self {
-            token,
+            token: std::sync::RwLock::new(token),
             allowed_origins,
             allow_missing_origin,
             ring: Mutex::new(EventRingBuffer::new(ring_capacity)),
@@ -590,8 +648,21 @@ impl AppWsHub {
         self.quota_query_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn token_string(&self) -> String {
+        self.token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_token(&self, new_token: String) {
+        if let Ok(mut guard) = self.token.write() {
+            *guard = new_token;
+        }
+    }
+
+    pub fn agy_version_string(&self) -> Option<String> {
+        self.agy_version.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn set_agy_version(&self, version: Option<String>) {
@@ -872,13 +943,19 @@ impl AppWsHub {
     }
 }
 
-/// Bind `127.0.0.1:0` and return the bound listener and local address.
-pub async fn bind_loopback_ws() -> Result<(TcpListener, SocketAddr)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+/// Bind a WebSocket TCP listener on `<bind_addr>:<port>` and return the bound listener and address.
+pub async fn bind_ws(bind_addr: &str, port: u16) -> Result<(TcpListener, SocketAddr)> {
+    let target = format!("{bind_addr}:{port}");
+    let listener = TcpListener::bind(&target)
         .await
-        .context("failed to bind loopback WebSocket listener on 127.0.0.1:0")?;
+        .with_context(|| format!("failed to bind WebSocket listener on {target}"))?;
     let addr = listener.local_addr()?;
     Ok((listener, addr))
+}
+
+/// Bind `127.0.0.1:0` and return the bound listener and local address.
+pub async fn bind_loopback_ws() -> Result<(TcpListener, SocketAddr)> {
+    bind_ws("127.0.0.1", 0).await
 }
 
 /// Run the authenticated loopback WebSocket accept loop.
@@ -927,7 +1004,7 @@ async fn handle_ws_client(
     hub: Arc<AppWsHub>,
     action_tx: mpsc::Sender<WsClientAction>,
 ) -> Result<()> {
-    let expected_token = hub.token.clone();
+    let expected_token = hub.token_string();
     let allowed_origins = hub.allowed_origins.clone();
     let allow_missing_origin = hub.allow_missing_origin;
 
@@ -971,10 +1048,14 @@ async fn handle_ws_client(
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let mut live_rx = hub.live_tx.subscribe();
     let mut last_sent_seq: u64 = 0;
+    // Do not stream live events until ClientHello completes its handshake and replay catch-up;
+    // otherwise a live event with a newer seq can arrive before replay_slice and cause the client's
+    // monotonic seq deduplicator to silently drop every replayed event.
+    let mut hello_completed = false;
 
     loop {
         tokio::select! {
-            live = live_rx.recv() => {
+            live = live_rx.recv(), if hello_completed => {
                 match live {
                     Ok(ev) => {
                         if ev.seq > last_sent_seq {
@@ -984,8 +1065,7 @@ async fn handle_ws_client(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(peer = %peer, skipped, "WS client lagged behind live stream");
-                        let slice = hub.replay_after(last_sent_seq, 500);
-                        send_replay_slice(&mut ws_sink, &hub, slice, &mut last_sent_seq).await?;
+                        replay_all_after(&mut ws_sink, &hub, last_sent_seq, &mut last_sent_seq).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1027,11 +1107,11 @@ async fn handle_ws_client(
                                 let hello = hub.server_hello_json();
                                 ws_sink.send(Message::Text(hello.into())).await?;
                                 if let Some(after_seq) = last_seen_seq {
-                                    let slice = hub.replay_after(after_seq, 500);
-                                    send_replay_slice(&mut ws_sink, &hub, slice, &mut last_sent_seq).await?;
+                                    replay_all_after(&mut ws_sink, &hub, after_seq, &mut last_sent_seq).await?;
                                 } else {
                                     last_sent_seq = hub.status_snapshot().latest_seq;
                                 }
+                                hello_completed = true;
                             }
                             Ok(ClientMessage::ReplayRequest { after_seq, max_events }) => {
                                 let slice = hub.replay_after(after_seq, max_events);
@@ -1180,6 +1260,21 @@ async fn handle_ws_client(
                                     .send(WsClientAction::SetPolicyMode { mode, session_id })
                                     .await;
                             }
+                            Ok(ClientMessage::WorkspaceList { request_id, work_dir, touched_paths }) => {
+                                let _ = action_tx.send(WsClientAction::WorkspaceList { request_id, work_dir, touched_paths }).await;
+                            }
+                            Ok(ClientMessage::WorkspaceRead { request_id, path, work_dir }) => {
+                                let _ = action_tx.send(WsClientAction::WorkspaceRead { request_id, path, work_dir }).await;
+                            }
+                            Ok(ClientMessage::WorkspaceDirs { request_id, path }) => {
+                                let _ = action_tx.send(WsClientAction::WorkspaceDirs { request_id, path }).await;
+                            }
+                            Ok(ClientMessage::WorkspaceMkdir { request_id, parent_path, folder_name }) => {
+                                let _ = action_tx.send(WsClientAction::WorkspaceMkdir { request_id, parent_path, folder_name }).await;
+                            }
+                            Ok(ClientMessage::TokenHeatmap { request_id, range_days, tz_offset_minutes }) => {
+                                let _ = action_tx.send(WsClientAction::TokenHeatmap { request_id, range_days, tz_offset_minutes }).await;
+                            }
                             Err(err) => {
                                 let err_json = serde_json::json!({
                                     "type": "error",
@@ -1202,6 +1297,31 @@ async fn handle_ws_client(
         }
     }
 
+    Ok(())
+}
+
+async fn replay_all_after<S>(
+    ws_sink: &mut S,
+    hub: &AppWsHub,
+    after_seq: u64,
+    last_sent_seq: &mut u64,
+) -> Result<()>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    const CHUNK_SIZE: usize = 500;
+    let mut cursor = after_seq;
+    // Bound iterations so a continuously-producing stream cannot starve the live loop forever.
+    for _ in 0..32 {
+        let slice = hub.replay_after(cursor, CHUNK_SIZE);
+        let count = slice.events.len();
+        let next_cursor = slice.events.last().map(|e| e.seq).unwrap_or(cursor);
+        send_replay_slice(ws_sink, hub, slice, last_sent_seq).await?;
+        if count < CHUNK_SIZE || next_cursor <= cursor {
+            break;
+        }
+        cursor = next_cursor;
+    }
     Ok(())
 }
 

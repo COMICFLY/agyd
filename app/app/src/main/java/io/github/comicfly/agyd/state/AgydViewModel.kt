@@ -3,6 +3,7 @@ package io.github.comicfly.agyd.state
 import android.net.Uri
 import io.github.comicfly.agyd.data.prefs.AppPreferencesRepository
 import io.github.comicfly.agyd.data.prefs.DEFAULT_WORK_DIR
+import io.github.comicfly.agyd.data.prefs.DaemonEndpointMode
 import io.github.comicfly.agyd.data.prefs.DropTargetMode
 import io.github.comicfly.agyd.data.prefs.RiskPolicyMode
 import io.github.comicfly.agyd.data.prefs.UpdateChannel
@@ -79,2233 +80,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-enum class AppDestination {
-    ONBOARDING,
-    CHAT,
-    SETTINGS,
-    UPDATES,
-    ABOUT,
-    EXTENSIONS,
-    TOKEN_HEATMAP,
-    REMOTE_WEB
-}
-
-enum class ControlMode {
-    LOCAL,
-    REMOTE
-}
-
-enum class DaemonConnectionState {
-    DISCONNECTED,
-    CONNECTING,
-    CONNECTED
-}
-
-enum class ModelActivityPhase {
-    IDLE,
-    WAITING,
-    THINKING,
-    TOOL_CALLING,
-    COMPACTING,
-    RESPONDING
-}
-
-/**
- * Paragraph-split chat items rendered inside LazyColumn (ephemeral view over daemon stream
- * and native `agy` `session/list` / `transcript_full.jsonl` — zero local DB duplication).
- */
-enum class DiffLineKind {
-    CONTEXT,
-    ADDED,
-    REMOVED,
-    HUNK
-}
-
-data class FileDiffLine(
-    val kind: DiffLineKind,
-    val text: String
-)
-
-data class QueuedFollowUpPrompt(
-    val id: String,
-    val text: String,
-    val attachments: List<StagedAttachment> = emptyList(),
-    val mode: ControlMode,
-    val sessionId: String? = null
-)
-
-enum class UserMessageDeliveryState {
-    SENT,
-    SENDING,
-    FAILED
-}
-
-data class PendingRemoteUserMessage(
-    val id: String,
-    val rawText: String,
-    val displayText: String,
-    val attachments: List<StagedAttachment> = emptyList(),
-    val createdAtMs: Long,
-    val serverUserCountBeforeSend: Int,
-    val deliveryState: UserMessageDeliveryState = UserMessageDeliveryState.SENDING,
-    val awaitingServerEcho: Boolean = false,
-    val deliveryError: String? = null
-)
-
-sealed interface ChatTimelineItem {
-    val id: String
-
-    data class UserParagraph(
-        override val id: String,
-        val text: String,
-        val deliveryState: UserMessageDeliveryState = UserMessageDeliveryState.SENT,
-        val deliveryError: String? = null,
-        val rawText: String = text,
-        val rawAttachments: List<StagedAttachment> = emptyList()
-    ) : ChatTimelineItem
-
-    data class ThinkingBlock(
-        override val id: String,
-        val text: String,
-        val isThinking: Boolean = true,
-        val startedAtMs: Long = System.currentTimeMillis(),
-        val durationMs: Long? = null,
-        val expanded: Boolean = false
-    ) : ChatTimelineItem
-
-    data class AssistantParagraph(
-        override val id: String,
-        val text: String,
-        val isStreaming: Boolean = false
-    ) : ChatTimelineItem
-
-    data class ToolCard(
-        override val id: String,
-        val callId: String,
-        val toolName: String,
-        val stage: String,
-        val title: String = toolName,
-        val kind: String? = null,
-        val inputText: String = "",
-        val outputText: String = "",
-        val locations: List<String> = emptyList(),
-        val startedAtMs: Long = System.currentTimeMillis(),
-        val finishedAtMs: Long? = null,
-        val defaultCollapsed: Boolean = toolName == "ui_tree" || toolName == "root_shell",
-        val expanded: Boolean = !defaultCollapsed,
-        val imageBase64: String? = null,
-        val origWidth: Int? = null,
-        val origHeight: Int? = null,
-        val scaledWidth: Int? = null,
-        val scaledHeight: Int? = null,
-        val overlays: List<InputOverlayEvent> = emptyList(),
-        val fileEditPath: String? = null,
-        val fileEditIsCreate: Boolean = false,
-        val fileEditAddedLines: Int = 0,
-        val fileEditRemovedLines: Int = 0,
-        val fileEditDiffLines: List<FileDiffLine> = emptyList(),
-        val fileEditDiffIsCumulative: Boolean = false,
-        val backgroundLogPath: String? = null,
-        val backgroundStepIndex: Int? = null,
-        val durationMs: Long? = null
-    ) : ChatTimelineItem
-
-    data class CompactionNotice(
-        override val id: String,
-        val phase: String,
-        val summary: String? = null,
-        val beforeTokens: Long? = null,
-        val afterTokens: Long? = null
-    ) : ChatTimelineItem
-
-    data class TodoChecklistCard(
-        override val id: String,
-        val callId: String,
-        val title: String,
-        val steps: List<TodoStepItem>
-    ) : ChatTimelineItem
-
-    data class SystemNotice(
-        override val id: String,
-        val text: String,
-        val isError: Boolean = false
-    ) : ChatTimelineItem
-}
-
-val DEFAULT_OFFICIAL_SLASH_COMMANDS: List<SlashCommandInfo> = listOf(
-    SlashCommandInfo("plan", "先拆解方案与步骤，再开始执行任务", "builtin"),
-    SlashCommandInfo("compact", "立即压缩当前会话上下文，释放窗口空间", "builtin"),
-    SlashCommandInfo("goal", "持续推进直到指定目标完整达成", "builtin"),
-    SlashCommandInfo("grill-me", "通过交互提问对齐需求与设计决策", "builtin"),
-    SlashCommandInfo("boost", "启用多视角深度规划与严格验证模式", "builtin"),
-    SlashCommandInfo("teamwork", "调用自主子代理团队协同处理大型任务", "builtin"),
-    SlashCommandInfo("learn", "沉淀本次纠偏或经验为可复用的技能与规则", "builtin"),
-    SlashCommandInfo("schedule", "创建定时或周期性后台自动化任务", "builtin"),
-    SlashCommandInfo("browser", "调用内置浏览器代理执行网页操作", "builtin"),
-    SlashCommandInfo("swarm", "启动多代理并行协作（预览版，额度消耗较高）", "builtin")
-)
-
-data class AgydUiState(
-    val destination: AppDestination = AppDestination.ONBOARDING,
-    val preferences: UserPreferences = UserPreferences(),
-    val connectionState: DaemonConnectionState = DaemonConnectionState.DISCONNECTED,
-    val daemonVersion: String? = null,
-    val agyVersion: String? = null,
-    val activeTurn: ActiveTurnStatus = ActiveTurnStatus(),
-    val modelPhase: ModelActivityPhase = ModelActivityPhase.IDLE,
-    val activeToolTitle: String? = null,
-    val contextWindow: ContextWindowUsage? = null,
-    val turnUsage: TurnUsage? = null,
-    val sessionUsage: SessionUsage? = null,
-    val sessionContextWindows: Map<String, ContextWindowUsage> = emptyMap(),
-    val sessionTurnUsages: Map<String, TurnUsage> = emptyMap(),
-    val sessionUsages: Map<String, SessionUsage> = emptyMap(),
-    val sessionConfig: SessionConfigState = SessionConfigState(),
-    val accountQuota: AccountQuotaState? = null,
-    val accountQuotaLoading: Boolean = false,
-    val accountQuotaError: String? = null,
-    val sessions: List<SessionSummary> = emptyList(),
-    val isLoadingLocalSessions: Boolean = true,
-    val loadingLocalSessionId: String? = null,
-    val awaitingNewSessionId: Boolean = false,
-    val currentSessionId: String? = null,
-    val sessionTimelines: Map<String, List<ChatTimelineItem>> = emptyMap(),
-    val timeline: List<ChatTimelineItem> = emptyList(),
-    val pendingApprovals: List<ApprovalPayload> = emptyList(),
-    val pendingAttachments: List<StagedAttachment> = emptyList(),
-    val isStagingAttachment: Boolean = false,
-    val queuedPrompts: List<QueuedFollowUpPrompt> = emptyList(),
-    val inputDraft: String = "",
-    val drawerOpen: Boolean = false,
-    val fullScreenScreenshot: ChatTimelineItem.ToolCard? = null,
-    val workspaceArtifacts: List<WorkspaceArtifactItem> = emptyList(),
-    val isLoadingArtifacts: Boolean = false,
-    val previewArtifactPath: String? = null,
-    val previewArtifactTitle: String? = null,
-    val previewArtifactContent: String? = null,
-    val previewArtifactImageBytes: ByteArray? = null,
-    val previewArtifactDiffLines: List<FileDiffLine> = emptyList(),
-    val previewArtifactAddedLines: Int = 0,
-    val previewArtifactRemovedLines: Int = 0,
-    val previewBackgroundStepIndex: Int? = null,
-    val previewIsLiveActive: Boolean = false,
-    val previewIsLiveRefreshing: Boolean = false,
-    val previewLastUpdatedAtMs: Long? = null,
-    val inspectingSubagentId: String? = null,
-    val backgroundModelProbeSessionId: String? = null,
-    val inspectingSubagentTitle: String? = null,
-    val inspectingSubagentPrompt: String? = null,
-    val inspectingSubagentRawOutput: String? = null,
-    val isLoadingSubagentOutput: Boolean = false,
-    val showScreenPrivacyDialog: Boolean = false,
-    // Official agy extensions, slash commands & @ mentions
-    val extensionsTab: io.github.comicfly.agyd.ui.screens.ExtensionsHubTab =
-        io.github.comicfly.agyd.ui.screens.ExtensionsHubTab.MCP,
-    val availableCommands: List<SlashCommandInfo> = DEFAULT_OFFICIAL_SLASH_COMMANDS,
-    val installedPlugins: List<InstalledPluginInfo> = emptyList(),
-    val mcpServers: List<ConfiguredMcpServerInfo> = emptyList(),
-    val localSkills: List<LocalSkillInfo> = emptyList(),
-    val isLoadingExtensions: Boolean = false,
-    val extensionActionMessage: String? = null,
-    val isTestingMcpConnection: Boolean = false,
-    val mcpTestResult: McpProbeResult? = null,
-    val mentionEntries: List<WorkspaceMentionEntry> = emptyList(),
-    val isLoadingMentions: Boolean = false,
-    // Interactive workspace directory browser state
-    val browsingDirPath: String = "/storage/emulated/0",
-    val browsingChildDirs: List<DirectoryEntry> = emptyList(),
-    val isLoadingBrowserDirs: Boolean = false,
-    // Onboarding & runtime status
-    val rootCheck: RootCheckResult? = null,
-    val deployResult: DaemonDeployResult? = null,
-    val agyProbe: AgyProbeResult? = null,
-    val agyDownloadProgress: String? = null,
-    val isDownloadingAgy: Boolean = false,
-    val loginAuthUrl: String? = null,
-    val loginStatusText: String? = null,
-    val diagnosticsPreview: String? = null,
-    val keepAliveStatus: String? = null,
-    val bannerMessage: String? = null,
-    // App & official agy update checker state
-    val isCheckingUpdates: Boolean = false,
-    val appUpdateInfo: AppUpdateInfo? = null,
-    val agyUpdateInfo: AgyUpdateInfo? = null,
-    val isDownloadingAppUpdate: Boolean = false,
-    val appUpdateProgress: String? = null,
-    val isUpdatingAgy: Boolean = false,
-    val agyUpdateProgress: String? = null,
-    val updateError: String? = null,
-    // Unified Remote Control (official Google Antigravity Remote Control API)
-    val controlMode: ControlMode = ControlMode.LOCAL,
-    val remoteHasCredentials: Boolean = false,
-    val remoteInstances: List<RemoteInstance> = emptyList(),
-    val remoteSelectedInstanceUuid: String? = null,
-    val remoteSessions: List<RemoteSession> = emptyList(),
-    val remoteSelectedCascadeId: String? = null,
-    val remoteTimeline: List<ChatTimelineItem> = emptyList(),
-    val remoteIsLoading: Boolean = false,
-    val remoteIsLoadingHosts: Boolean = false,
-    val remoteIsLoadingSessions: Boolean = false,
-    val remoteIsLoadingSteps: Boolean = false,
-    val remoteIsSending: Boolean = false,
-    val remoteError: String? = null,
-    val showRemoteLoginDialog: Boolean = false,
-    val remoteContextWindow: ContextWindowUsage? = null,
-    val remoteTurnUsage: TurnUsage? = null,
-    val remoteSessionUsage: SessionUsage? = null,
-    val remoteSessionConfig: SessionConfigState = SessionConfigState(),
-    val remoteSelectedModelOverride: String? = null,
-    val remoteAccountQuota: AccountQuotaState? = null,
-    val remoteAccountQuotaLoading: Boolean = false,
-    val remoteAccountQuotaError: String? = null,
-    val remotePendingAttachments: List<StagedAttachment> = emptyList(),
-    val isStagingRemoteAttachment: Boolean = false,
-    val remoteWorkspaceArtifacts: List<WorkspaceArtifactItem> = emptyList(),
-    val remoteIsLoadingArtifacts: Boolean = false,
-    val remoteApprovalMode: RiskPolicyMode = RiskPolicyMode.AUTO_INTERACTIVE,
-    val remotePendingApprovals: List<ApprovalPayload> = emptyList(),
-    val remoteBackgroundTasks: List<RemoteBackgroundTask> = emptyList(),
-    val remoteWindowStartIndex: Int = 0,
-    val remoteWindowEndIndex: Int = 0,
-    val remoteIsLoadingOlderSteps: Boolean = false,
-    val remoteOlderLoadError: String? = null,
-    val remotePollingParked: Boolean = false,
-    val remoteIsSyncing: Boolean = false,
-    val remoteLastSyncedAtMs: Long? = null,
-    val remoteConsecutiveSyncFailures: Int = 0,
-    val activeTurnStartedAtMs: Long? = null,
-    val remoteActiveTurnStartedAtMs: Long? = null,
-    val localTurnDurationsMs: Map<String, Map<Int, Long>> = emptyMap(),
-    // Token consumption heatmap state (reconciled from native local transcripts & remote RPCs)
-    val tokenHeatmapSource: TokenHeatmapSource = TokenHeatmapSource.LOCAL,
-    val tokenHeatmapRange: TokenHeatmapRange = TokenHeatmapRange.DAYS_180,
-    val tokenHeatmapSummary: TokenHeatmapSummary? = null,
-    val tokenHeatmapSelectedDate: String? = null,
-    val isLoadingTokenHeatmap: Boolean = false,
-    val tokenHeatmapProgressText: String? = null,
-    val tokenHeatmapError: String? = null
-)
-
-sealed interface AgydIntent {
-    data class Navigate(val destination: AppDestination) : AgydIntent
-    data class OpenExtensions(val tab: io.github.comicfly.agyd.ui.screens.ExtensionsHubTab) : AgydIntent
-    data object OpenTokenHeatmap : AgydIntent
-    data class RefreshTokenHeatmap(val force: Boolean = false) : AgydIntent
-    data class SetTokenHeatmapSource(val source: TokenHeatmapSource) : AgydIntent
-    data class SetTokenHeatmapRange(val range: TokenHeatmapRange) : AgydIntent
-    data class SelectTokenHeatmapDate(val dateIso: String) : AgydIntent
-    data class SetControlMode(val mode: ControlMode) : AgydIntent
-    data object RefreshRemoteInstances : AgydIntent
-    data class SelectRemoteInstance(val uuid: String) : AgydIntent
-    data class SelectRemoteSession(val cascadeId: String) : AgydIntent
-    data object LoadOlderRemoteMessages : AgydIntent
-    data class DeleteRemoteSession(val cascadeId: String) : AgydIntent
-    data object RefreshRemoteUsage : AgydIntent
-    data object ForceRefreshRemoteUsage : AgydIntent
-    data class SelectRemoteModel(val modelValue: String) : AgydIntent
-    data class SelectRemoteThoughtLevel(val levelValue: String) : AgydIntent
-    data class SetRemoteApprovalMode(val mode: RiskPolicyMode) : AgydIntent
-    data object RefreshRemoteWorkspaceArtifacts : AgydIntent
-    data class OpenRemoteArtifactPreview(
-        val path: String,
-        val name: String,
-        val sourceCardId: String? = null
-    ) : AgydIntent
-    data class SetShowRemoteLoginDialog(val show: Boolean) : AgydIntent
-    data object OnRemoteCredentialsCaptured : AgydIntent
-    data object SignOutRemote : AgydIntent
-    data class SetDrawerOpen(val open: Boolean) : AgydIntent
-    data class UpdateInputDraft(val text: String) : AgydIntent
-    data class AttachFiles(val uris: List<Uri>) : AgydIntent
-    data class RemoveAttachment(val id: String) : AgydIntent
-    data object SendPrompt : AgydIntent
-    data class SendCustomPrompt(val text: String) : AgydIntent
-    data class SendPromptForMode(
-        val mode: ControlMode,
-        val text: String,
-        val queueIfBusy: Boolean = true
-    ) : AgydIntent
-    data object RefreshRemoteNow : AgydIntent
-    data class SendQueuedPromptNow(val id: String) : AgydIntent
-    data class EditQueuedPrompt(val id: String) : AgydIntent
-    data class RemoveQueuedPrompt(val id: String) : AgydIntent
-    data object ClearQueuedPrompts : AgydIntent
-    data class RecallUserMessage(
-        val itemId: String,
-        val text: String,
-        val isLatestUserMessage: Boolean
-    ) : AgydIntent
-    data class EditAndResendUserMessage(
-        val itemId: String,
-        val originalText: String,
-        val editedText: String,
-        val isLatestUserMessage: Boolean
-    ) : AgydIntent
-    data class RetryFailedUserMessage(val itemId: String) : AgydIntent
-    data class EditFailedUserMessage(val itemId: String) : AgydIntent
-    data class DismissFailedUserMessage(val itemId: String) : AgydIntent
-    data object EmergencyStop : AgydIntent
-    data class StopTaskForMode(val mode: ControlMode) : AgydIntent
-    data class ForceKillProcessGroup(val confirm: Boolean = true) : AgydIntent
-    data class ResolveApproval(
-        val approvalId: String,
-        val approve: Boolean,
-        val selectedOptionId: String? = null,
-        val reason: String? = null
-    ) : AgydIntent
-    data class ToggleToolCard(val cardId: String) : AgydIntent
-    data class ToggleThinkingBlock(val blockId: String) : AgydIntent
-    data class OpenFullScreenImage(val card: ChatTimelineItem.ToolCard?) : AgydIntent
-    data class SelectSession(val sessionId: String) : AgydIntent
-    data object NewSession : AgydIntent
-    data class RenameSession(val sessionId: String, val newTitle: String) : AgydIntent
-    data class ToggleArchiveSession(val sessionId: String, val archived: Boolean) : AgydIntent
-    data class DeleteSession(val sessionId: String) : AgydIntent
-    data class SetSessionConfig(val configId: String, val value: String) : AgydIntent
-    data object RefreshAccountUsage : AgydIntent
-    data object ForceRefreshAccountUsage : AgydIntent
-    data object RefreshSessionUsage : AgydIntent
-    data object RefreshLocalModels : AgydIntent
-    data object RefreshWorkspaceArtifacts : AgydIntent
-    data class OpenArtifactPreview(
-        val path: String,
-        val name: String,
-        val sourceCardId: String? = null
-    ) : AgydIntent
-    data object RefreshArtifactPreview : AgydIntent
-    data class OpenBackgroundTaskOutput(
-        val title: String,
-        val logPath: String? = null,
-        val fallbackOutput: String = "",
-        val isRemote: Boolean = false,
-        val stepIndex: Int? = null
-    ) : AgydIntent
-    data object CloseArtifactPreview : AgydIntent
-    data class OpenSubagentOutput(
-        val conversationId: String?,
-        val callId: String? = null,
-        val title: String,
-        val prompt: String? = null,
-        val rawOutput: String? = null
-    ) : AgydIntent
-    data object RefreshSubagentOutput : AgydIntent
-    data object CloseSubagentOutput : AgydIntent
-    // Onboarding / Runtime
-    data object RunRootCheck : AgydIntent
-    data object DeployDaemon : AgydIntent
-    data object ProbeAgy : AgydIntent
-    data object DownloadLatestOfficialAgy : AgydIntent
-    data object StartOfficialLogin : AgydIntent
-    data class SubmitManualAuthCode(val code: String) : AgydIntent
-    data class SaveGeminiApiKeyMode(val enabled: Boolean) : AgydIntent
-    data class SaveGeminiApiKey(val apiKey: String) : AgydIntent
-    data object StartAndConnectDaemon : AgydIntent
-    data object EnsureConnected : AgydIntent
-    data object ApplyRootKeepAlive : AgydIntent
-    data object OnAppBackgrounded : AgydIntent
-    data object RequestEnableScreenControl : AgydIntent
-    data object AcceptScreenControlPrivacy : AgydIntent
-    data object DismissScreenPrivacyDialog : AgydIntent
-    data object CompleteOnboarding : AgydIntent
-    // Preferences
-    data class SetGlassOverride(val override: GlassTierOverride) : AgydIntent
-    data class SetPowerSaveDegrade(val enabled: Boolean) : AgydIntent
-    data class SetTopBarProgressiveBlur(val enabled: Boolean) : AgydIntent
-    data class SetGlassRefraction(val enabled: Boolean) : AgydIntent
-    data class SetWorkDir(val path: String) : AgydIntent
-    data class AddWorkDir(val path: String, val selectImmediately: Boolean = true) : AgydIntent
-    data class AddWorkDirFromTreeUri(val uri: Uri, val selectImmediately: Boolean = true) : AgydIntent
-    data class RemoveWorkDir(val path: String) : AgydIntent
-    data class BrowseDirectory(val path: String) : AgydIntent
-    data class CreateSubdirectoryAndBrowse(val parentPath: String, val folderName: String) : AgydIntent
-    data class ToggleWorkDirGroupCollapsed(val groupKey: String) : AgydIntent
-    data class NewSessionInWorkDir(val workDir: String) : AgydIntent
-    data object RefreshExtensions : AgydIntent
-    data class RunPluginAction(val action: String, val target: String) : AgydIntent
-    data class RunMcpAction(
-        val action: String,
-        val name: String,
-        val serverType: String = "stdio",
-        val commandOrUrl: String = "",
-        val args: List<String> = emptyList(),
-        val headers: Map<String, String> = emptyMap()
-    ) : AgydIntent
-    data class TestMcpConnection(
-        val serverType: String = "http",
-        val commandOrUrl: String,
-        val args: List<String> = emptyList(),
-        val headers: Map<String, String> = emptyMap()
-    ) : AgydIntent
-    data object ClearMcpTestResult : AgydIntent
-    data object SyncBuiltinAgydMcp : AgydIntent
-    data object RefreshMentionFiles : AgydIntent
-    data class SetDropTargetMode(val mode: DropTargetMode) : AgydIntent
-    data class SetExtraPath(val path: String) : AgydIntent
-    data class SetProxy(val http: String, val https: String, val all: String) : AgydIntent
-    data class SetRiskPolicyMode(val mode: RiskPolicyMode) : AgydIntent
-    data class SetReadOnlyAutoAllow(val enabled: Boolean) : AgydIntent
-    data class SetCustomBlacklist(val packages: Set<String>) : AgydIntent
-    data class SetWireLog(val enabled: Boolean) : AgydIntent
-    data class SetBackgroundKeepAliveEnabled(val enabled: Boolean) : AgydIntent
-    data class SetLiveNotificationEnabled(val enabled: Boolean) : AgydIntent
-    data object ExportDiagnostics : AgydIntent
-    data object CheckAllUpdates : AgydIntent
-    data class SetUpdateChannel(val channel: UpdateChannel) : AgydIntent
-    data class SetAgyUpdateChannel(val channel: UpdateChannel) : AgydIntent
-    data class SetAutoCheckUpdatesOnLaunch(val enabled: Boolean) : AgydIntent
-    data class DownloadAndInstallAppUpdate(val forceRedownload: Boolean = false) : AgydIntent
-    data class UpdateOfficialAgy(val forceRedownload: Boolean = false) : AgydIntent
-    data object ClearAppUpdateCache : AgydIntent
-    data object ClearAgyUpdateCache : AgydIntent
-    data class OpenExternalUrl(val url: String) : AgydIntent
-    data object DismissBanner : AgydIntent
-}
-
-sealed interface AgydEffect {
-    data class OpenCustomTab(val url: String) : AgydEffect
-    data class ToggleKeepAliveService(val enabled: Boolean) : AgydEffect
-    data class ShareDiagnostics(val jsonPayload: String) : AgydEffect
-    data class InstallApkFile(val filePath: String) : AgydEffect
-}
-
-/**
- * Pure MVI reducer function — kept completely free of Android framework dependencies
- * so state transitions can be thoroughly unit-tested on the JVM.
- */
-object AgydReducer {
-
-    private data class ResolvedLocalTarget(
-        val sessionId: String?,
-        val isCurrentView: Boolean,
-        val didBindNewSession: Boolean = false
-    )
-
-    /**
-     * Single source of truth for routing every local daemon event to its exact owning session.
-     *
-     * Invariants:
-     * 1. An event carrying an explicit `sessionId` NEVER writes into a different open session's
-     *    timeline, and NEVER hijacks an empty `NewSession` (`currentSessionId == null`) unless
-     *    `awaitingNewSessionId == true` AND the incoming `sessionId` is genuinely brand-new.
-     * 2. An event with `sessionId == null` routes to `activeTurn.sessionId` (if a turn is active)
-     *    or `loadingLocalSessionId` (if replaying) rather than blindly dumping into whatever
-     *    session the user just switched to.
-     */
-    private fun resolveLocalTarget(
-        state: AgydUiState,
-        eventSessionId: String?,
-        allowBindNewSession: Boolean = false
-    ): ResolvedLocalTarget {
-        val explicitSid = eventSessionId?.trim()?.takeIf { it.isNotEmpty() }
-        if (explicitSid != null) {
-            val isBackgroundHelper = (explicitSid == state.inspectingSubagentId ||
-                explicitSid == state.backgroundModelProbeSessionId) &&
-                explicitSid != state.currentSessionId
-            if (isBackgroundHelper) {
-                return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = false)
-            }
-            if (explicitSid == state.currentSessionId) {
-                return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = true)
-            }
-            val isBrandNewSession = explicitSid !in state.sessionTimelines &&
-                state.sessions.none { it.sessionId == explicitSid }
-            val hasPendingDraft = state.awaitingNewSessionId || state.timeline.isNotEmpty()
-            if (allowBindNewSession &&
-                state.currentSessionId == null &&
-                hasPendingDraft &&
-                isBrandNewSession
-            ) {
-                return ResolvedLocalTarget(
-                    sessionId = explicitSid,
-                    isCurrentView = true,
-                    didBindNewSession = true
-                )
-            }
-            return ResolvedLocalTarget(sessionId = explicitSid, isCurrentView = false)
-        }
-
-        // Event omitted sessionId: prefer the session actually running or loading, NOT an unrelated tab.
-        val fallbackSid = when {
-            state.activeTurn.isActive && !state.activeTurn.sessionId.isNullOrBlank() -> state.activeTurn.sessionId
-            !state.loadingLocalSessionId.isNullOrBlank() -> state.loadingLocalSessionId
-            state.currentSessionId == null && (state.awaitingNewSessionId || state.timeline.isNotEmpty()) -> null
-            else -> state.currentSessionId
-        }
-        val isCurrent = if (fallbackSid == null) {
-            state.currentSessionId == null &&
-                (state.awaitingNewSessionId || state.timeline.isNotEmpty() || (state.sessions.isEmpty() && state.sessionTimelines.isEmpty()))
-        } else {
-            fallbackSid == state.currentSessionId
-        }
-        return ResolvedLocalTarget(sessionId = fallbackSid, isCurrentView = isCurrent)
-    }
-
-    fun reduceDaemonEvent(state: AgydUiState, event: DaemonEvent): AgydUiState = when (event) {
-        is DaemonEvent.Connected -> state.copy(
-            connectionState = DaemonConnectionState.CONNECTED,
-            daemonVersion = event.hello.daemonVersion,
-            agyVersion = event.hello.agyVersion ?: state.agyVersion,
-            activeTurn = event.hello.activeTurn,
-            modelPhase = if (event.hello.activeTurn.isActive) ModelActivityPhase.WAITING else ModelActivityPhase.IDLE,
-            activeToolTitle = if (event.hello.activeTurn.isActive) event.hello.activeTurn.activeTool else null,
-            pendingApprovals = event.hello.pendingApprovals,
-            isLoadingLocalSessions = state.sessions.isEmpty(),
-            bannerMessage = null
-        )
-
-        is DaemonEvent.Disconnected -> state.copy(
-            connectionState = DaemonConnectionState.DISCONNECTED,
-            activeTurn = ActiveTurnStatus(),
-            modelPhase = ModelActivityPhase.IDLE,
-            activeToolTitle = null,
-            activeTurnStartedAtMs = null,
-            backgroundModelProbeSessionId = null,
-            isLoadingLocalSessions = false,
-            loadingLocalSessionId = null,
-            awaitingNewSessionId = false,
-            bannerMessage = event.reason?.takeIf { it.isNotBlank() }?.let { "连接断开：$it" } ?: "守护连接已断开"
-        )
-
-        is DaemonEvent.TurnStatusUpdated -> {
-            val eventSid = event.activeTurn.sessionId?.takeIf { it.isNotBlank() }
-            val resolved = resolveLocalTarget(
-                state = state,
-                eventSessionId = eventSid,
-                allowBindNewSession = true
-            )
-            val isCurrent = resolved.isCurrentView
-
-            if (!isCurrent) {
-                val bgSid = resolved.sessionId
-                val bgTimeline = bgSid?.let { state.sessionTimelines[it] }
-                val updatedBgTimelines = if (bgSid != null && bgTimeline != null && !event.activeTurn.isActive) {
-                    state.sessionTimelines + (bgSid to finalizeActiveTimelineItems(bgTimeline, finalizeTools = true))
-                } else {
-                    state.sessionTimelines
-                }
-                state.copy(
-                    activeTurn = event.activeTurn,
-                    modelPhase = if (!event.activeTurn.isActive) ModelActivityPhase.IDLE else state.modelPhase,
-                    activeToolTitle = if (!event.activeTurn.isActive) null else state.activeToolTitle,
-                    sessionTimelines = updatedBgTimelines
-                )
-            } else {
-                val finalizedTimeline = if (!event.activeTurn.isActive) {
-                    finalizeActiveTimelineItems(state.timeline, finalizeTools = true)
-                } else {
-                    state.timeline
-                }
-                val nextSid = resolved.sessionId ?: state.currentSessionId
-                val updatedSessions = if (!nextSid.isNullOrBlank()) {
-                    upsertSessionSummary(
-                        sessions = state.sessions,
-                        sessionId = nextSid,
-                        preferredTitle = null,
-                        timeline = finalizedTimeline,
-                        workDir = state.preferences.workDir
-                    )
-                } else {
-                    state.sessions
-                }
-                val updatedTimelines = if (!nextSid.isNullOrBlank()) {
-                    state.sessionTimelines + (nextSid to finalizedTimeline)
-                } else {
-                    state.sessionTimelines
-                }
-                val nextPhase = when {
-                    !event.activeTurn.isActive -> ModelActivityPhase.IDLE
-                    !event.activeTurn.activeTool.isNullOrBlank() -> ModelActivityPhase.TOOL_CALLING
-                    state.modelPhase != ModelActivityPhase.IDLE -> state.modelPhase
-                    else -> ModelActivityPhase.WAITING
-                }
-                val now = System.currentTimeMillis()
-                val wasActive = state.activeTurn.isActive
-                val isNowActive = event.activeTurn.isActive
-                val nextStartedAtMs = when {
-                    isNowActive && !wasActive -> state.activeTurnStartedAtMs ?: now
-                    isNowActive -> state.activeTurnStartedAtMs ?: now
-                    else -> null
-                }
-                var nextLocalDurations = state.localTurnDurationsMs
-                var updatedTurnUsage = state.turnUsage
-                var updatedSessionUsage = state.sessionUsage
-                if (wasActive && !isNowActive && state.activeTurnStartedAtMs != null) {
-                    val elapsed = (now - state.activeTurnStartedAtMs).coerceAtLeast(100L)
-                    val sidKey = nextSid ?: "_default"
-                    val turnIdx = finalizedTimeline.count { it is ChatTimelineItem.UserParagraph }.coerceAtLeast(1)
-                    val perSess = (nextLocalDurations[sidKey].orEmpty()) + (turnIdx to elapsed)
-                    nextLocalDurations = nextLocalDurations + (sidKey to perSess)
-                    updatedTurnUsage = (updatedTurnUsage ?: TurnUsage(turnIndex = turnIdx.toLong()))
-                        .copy(durationMs = elapsed)
-                    updatedSessionUsage = attachLocalDurations(updatedSessionUsage, perSess)
-                }
-                state.copy(
-                    activeTurn = event.activeTurn,
-                    activeTurnStartedAtMs = nextStartedAtMs,
-                    localTurnDurationsMs = nextLocalDurations,
-                    turnUsage = updatedTurnUsage,
-                    sessionUsage = updatedSessionUsage,
-                    modelPhase = nextPhase,
-                    activeToolTitle = if (!event.activeTurn.isActive) null else event.activeTurn.activeTool ?: state.activeToolTitle,
-                    currentSessionId = nextSid,
-                    awaitingNewSessionId = if (resolved.didBindNewSession || !nextSid.isNullOrBlank()) false else state.awaitingNewSessionId,
-                    sessions = updatedSessions,
-                    sessionTimelines = updatedTimelines,
-                    timeline = finalizedTimeline
-                )
-            }
-        }
-
-        is DaemonEvent.ApprovalRequested -> {
-            val updated = (state.pendingApprovals.filterNot { it.approvalId == event.approval.approvalId } + event.approval)
-            state.copy(pendingApprovals = updated)
-        }
-
-        is DaemonEvent.ApprovalResolved -> state.copy(
-            pendingApprovals = state.pendingApprovals.filterNot { it.approvalId == event.approvalId }
-        )
-
-        is DaemonEvent.ToolProgress -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val updatedTimeline = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
-            val existingIdx = updatedTimeline.indexOfFirst {
-                it is ChatTimelineItem.ToolCard && it.callId == event.callId
-            }
-            if (existingIdx >= 0) {
-                val old = updatedTimeline[existingIdx] as ChatTimelineItem.ToolCard
-                updatedTimeline[existingIdx] = old.copy(stage = event.stage)
-            } else {
-                updatedTimeline.add(
-                    ChatTimelineItem.ToolCard(
-                        id = "tool-${event.callId}-${event.seq}",
-                        callId = event.callId,
-                        toolName = event.toolName,
-                        stage = event.stage
-                    )
-                )
-            }
-
-            // Attach subsequent tap/swipe normalized overlay onto the most recent screen_capture thumbnail
-            val overlay = event.overlay
-            if (overlay != null && (overlay.action == "tap" || overlay.action == "long_press" || overlay.action == "swipe")) {
-                val lastShotIdx = updatedTimeline.indexOfLast {
-                    it is ChatTimelineItem.ToolCard && it.toolName == "screen_capture"
-                }
-                if (lastShotIdx >= 0) {
-                    val shot = updatedTimeline[lastShotIdx] as ChatTimelineItem.ToolCard
-                    updatedTimeline[lastShotIdx] = shot.copy(overlays = shot.overlays + overlay)
-                }
-            }
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to updatedTimeline)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                timeline = if (isCurrent) updatedTimeline else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.ToolOutput -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val updatedTimeline = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
-            val idx = updatedTimeline.indexOfLast {
-                it is ChatTimelineItem.ToolCard && it.callId == event.callId
-            }
-            val card = ChatTimelineItem.ToolCard(
-                id = if (idx >= 0) updatedTimeline[idx].id else "tool-${event.callId}-${event.seq}",
-                callId = event.callId,
-                toolName = event.toolName,
-                stage = "completed",
-                outputText = event.content,
-                imageBase64 = event.imageBase64,
-                origWidth = event.origWidth,
-                origHeight = event.origHeight,
-                scaledWidth = event.scaledWidth,
-                scaledHeight = event.scaledHeight
-            )
-            if (idx >= 0) updatedTimeline[idx] = card else updatedTimeline.add(card)
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to updatedTimeline)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                timeline = if (isCurrent) updatedTimeline else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.UsageUpdated -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val prevCtx = if (isCurrent) state.contextWindow else state.sessionContextWindows[targetSid]
-            val incCtx = event.contextWindow
-            val mergedCtx = when {
-                incCtx == null -> prevCtx
-                prevCtx == null -> incCtx
-                else -> {
-                    val nextUsedTokens = incCtx.usedTokens ?: prevCtx.usedTokens
-                    val prevCachedSafe = prevCtx.cachedTokens?.takeIf { c ->
-                        nextUsedTokens == null || c <= nextUsedTokens
-                    }
-                    incCtx.copy(
-                        usedTokens = nextUsedTokens,
-                        maxTokens = incCtx.maxTokens ?: prevCtx.maxTokens,
-                        fillRatio = incCtx.fillRatio ?: prevCtx.fillRatio,
-                        cachedTokens = incCtx.cachedTokens ?: prevCachedSafe,
-                        totalTokens = incCtx.totalTokens ?: prevCtx.totalTokens,
-                        tokenGroups = incCtx.tokenGroups.ifEmpty { prevCtx.tokenGroups },
-                        breakdownTotalTokens = incCtx.breakdownTotalTokens ?: prevCtx.breakdownTotalTokens
-                    )
-                }
-            }
-            val prevTurnDur = (if (isCurrent) state.turnUsage else state.sessionTurnUsages[targetSid])?.durationMs
-            val durMapForSid = targetSid?.let { state.localTurnDurationsMs[it] }.orEmpty()
-            val rawTurn = event.turnUsage ?: if (isCurrent) state.turnUsage else state.sessionTurnUsages[targetSid]
-            val mergedTurn = rawTurn?.let { tu ->
-                val resolvedDur = tu.durationMs
-                    ?: tu.turnIndex?.toInt()?.let { durMapForSid[it] }
-                    ?: prevTurnDur
-                if (resolvedDur != tu.durationMs) tu.copy(durationMs = resolvedDur) else tu
-            }
-            val rawSession = event.sessionUsage ?: if (isCurrent) state.sessionUsage else state.sessionUsages[targetSid]
-            val mergedSession = attachLocalDurations(rawSession, durMapForSid)
-
-            val prevUsed = prevCtx?.usedTokens
-            val nextUsed = mergedCtx?.usedTokens
-            val detectedAutoCompaction = isCurrent &&
-                event.source != "transcript_reconciled" &&
-                prevUsed != null &&
-                nextUsed != null &&
-                prevUsed >= 12_000L &&
-                nextUsed < (prevUsed * 0.70).toLong() &&
-                (prevUsed - nextUsed) >= 4_000L &&
-                state.timeline.isNotEmpty()
-            val updatedTimeline = if (detectedAutoCompaction) {
-                val alreadyNoted = state.timeline.lastOrNull() is ChatTimelineItem.CompactionNotice
-                if (alreadyNoted) {
-                    state.timeline
-                } else {
-                    state.timeline + ChatTimelineItem.CompactionNotice(
-                        id = "compact-auto-${event.seq}-${UUID.randomUUID()}",
-                        phase = "completed",
-                        summary = "上下文窗口已自动压缩以释放空间",
-                        beforeTokens = prevUsed,
-                        afterTokens = nextUsed
-                    )
-                }
-            } else {
-                state.timeline
-            }
-
-            val nextCtxMap = if (!targetSid.isNullOrBlank() && mergedCtx != null) {
-                state.sessionContextWindows + (targetSid to mergedCtx)
-            } else {
-                state.sessionContextWindows
-            }
-            val nextTurnMap = if (!targetSid.isNullOrBlank() && mergedTurn != null) {
-                state.sessionTurnUsages + (targetSid to mergedTurn)
-            } else {
-                state.sessionTurnUsages
-            }
-            val nextSessionMap = if (!targetSid.isNullOrBlank() && mergedSession != null) {
-                state.sessionUsages + (targetSid to mergedSession)
-            } else {
-                state.sessionUsages
-            }
-            val nextTimelines = if (isCurrent && !targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to updatedTimeline)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                contextWindow = if (isCurrent) mergedCtx else state.contextWindow,
-                turnUsage = if (isCurrent) mergedTurn else state.turnUsage,
-                sessionUsage = if (isCurrent) mergedSession else state.sessionUsage,
-                sessionContextWindows = nextCtxMap,
-                sessionTurnUsages = nextTurnMap,
-                sessionUsages = nextSessionMap,
-                timeline = updatedTimeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.SessionConfigUpdated -> {
-            val cur = state.sessionConfig
-            val inc = event.config
-            val isBackgroundProbe = state.backgroundModelProbeSessionId != null &&
-                state.currentSessionId == null &&
-                (event.sessionId == null || event.sessionId == state.backgroundModelProbeSessionId)
-            val mergedModels = if (inc.availableModels.isNotEmpty()) inc.availableModels else cur.availableModels
-            val mergedThoughtLevels = if (inc.availableThoughtLevels.isNotEmpty()) inc.availableThoughtLevels else cur.availableThoughtLevels
-            val nextModelVal = if (isBackgroundProbe) {
-                cur.currentModelValue?.takeIf { it.isNotBlank() } ?: inc.currentModelValue
-            } else {
-                inc.currentModelValue ?: cur.currentModelValue
-            }
-            val nextModelName = if (isBackgroundProbe) {
-                mergedModels.firstOrNull { it.value == nextModelVal }?.name
-                    ?: cur.currentModelName?.takeIf { it.isNotBlank() }
-                    ?: inc.currentModelName
-                    ?: nextModelVal
-            } else {
-                inc.currentModelName
-                    ?: mergedModels.firstOrNull { it.value == nextModelVal }?.name
-                    ?: cur.currentModelName
-                    ?: nextModelVal
-            }
-            val nextThoughtLevel = if (isBackgroundProbe) {
-                cur.currentThoughtLevel?.takeIf { it.isNotBlank() } ?: inc.currentThoughtLevel
-            } else {
-                inc.currentThoughtLevel ?: cur.currentThoughtLevel
-            }
-            state.copy(
-                sessionConfig = SessionConfigState(
-                    currentModelValue = nextModelVal,
-                    currentModelName = nextModelName,
-                    availableModels = mergedModels,
-                    currentThoughtLevel = nextThoughtLevel,
-                    availableThoughtLevels = mergedThoughtLevels
-                )
-            )
-        }
-
-        is DaemonEvent.ThoughtDelta -> {
-            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val baseList = (if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()).toMutableList()
-            val last = baseList.lastOrNull()
-            if (last is ChatTimelineItem.ThinkingBlock && last.isThinking) {
-                baseList[baseList.lastIndex] = last.copy(text = last.text + event.delta)
-            } else {
-                baseList.add(
-                    ChatTimelineItem.ThinkingBlock(
-                        id = "think-${event.seq}-${UUID.randomUUID()}",
-                        text = event.delta,
-                        isThinking = true,
-                        startedAtMs = System.currentTimeMillis(),
-                        expanded = false
-                    )
-                )
-            }
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to baseList)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                currentSessionId = if (resolved.didBindNewSession) targetSid else state.currentSessionId,
-                awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
-                modelPhase = if (isCurrent && state.activeTurn.isActive) ModelActivityPhase.THINKING else state.modelPhase,
-                timeline = if (isCurrent) baseList else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.AcpToolCall -> {
-            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val baseList = finalizeActiveTimelineItems(
-                if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
-            ).toMutableList()
-
-            val now = System.currentTimeMillis()
-            val normalizedStatus = event.status.lowercase()
-            val isTerminal = normalizedStatus in setOf("completed", "done", "succeeded", "failed", "error", "cancelled", "denied")
-            val existingIdx = baseList.indexOfLast {
-                it is ChatTimelineItem.ToolCard && it.callId == event.callId
-            }
-
-            if (existingIdx >= 0) {
-                val old = baseList[existingIdx] as ChatTimelineItem.ToolCard
-                val incomingTitleIsGeneric = event.title.isBlank() ||
-                    event.title.equals("other", ignoreCase = true) ||
-                    event.title.equals("tool", ignoreCase = true) ||
-                    (event.title.equals("Subagent", ignoreCase = true) && old.title.isNotBlank() && !old.title.equals("other", ignoreCase = true))
-                val mergedTitle = if (!incomingTitleIsGeneric) event.title else old.title
-                val mergedStage = event.status.takeIf { it.isNotBlank() } ?: old.stage
-                val incomingKindIsGeneric = event.kind.isNullOrBlank() || event.kind.equals("other", ignoreCase = true)
-                val mergedKind = when {
-                    !incomingKindIsGeneric -> event.kind
-                    old.kind != null && !old.kind.equals("other", ignoreCase = true) -> old.kind
-                    else -> event.kind ?: old.kind
-                }
-                val mergedInput = event.inputSummary?.takeIf { it.isNotBlank() } ?: old.inputText
-                val mergedOutput = event.outputSummary?.takeIf { it.isNotBlank() } ?: old.outputText
-                val mergedLocations = if (event.locations.isNotEmpty()) event.locations else old.locations
-                val editMeta = extractLocalFileEditMeta(
-                    toolName = mergedTitle.ifBlank { old.toolName },
-                    kind = mergedKind,
-                    locations = mergedLocations,
-                    inputText = mergedInput,
-                    outputText = mergedOutput
-                )
-                val endAt = if (isTerminal) (old.finishedAtMs ?: now) else old.finishedAtMs
-                val durMs = if (endAt != null && endAt > old.startedAtMs) endAt - old.startedAtMs else old.durationMs
-                baseList[existingIdx] = old.copy(
-                    title = mergedTitle,
-                    toolName = mergedTitle.ifBlank { old.toolName },
-                    kind = mergedKind,
-                    stage = mergedStage,
-                    inputText = mergedInput,
-                    outputText = mergedOutput,
-                    locations = mergedLocations,
-                    finishedAtMs = endAt,
-                    durationMs = durMs,
-                    fileEditPath = editMeta?.path ?: old.fileEditPath,
-                    fileEditIsCreate = editMeta?.isCreate ?: old.fileEditIsCreate,
-                    fileEditAddedLines = editMeta?.addedLines?.takeIf { it > 0 } ?: old.fileEditAddedLines,
-                    fileEditRemovedLines = editMeta?.removedLines?.takeIf { it > 0 } ?: old.fileEditRemovedLines,
-                    fileEditDiffLines = editMeta?.diffLines?.takeIf { it.isNotEmpty() } ?: old.fileEditDiffLines
-                )
-            } else {
-                val label = event.title.ifBlank { event.kind ?: "工具调用" }
-                val inText = event.inputSummary.orEmpty()
-                val outText = event.outputSummary.orEmpty()
-                val editMeta = extractLocalFileEditMeta(
-                    toolName = label,
-                    kind = event.kind,
-                    locations = event.locations,
-                    inputText = inText,
-                    outputText = outText
-                )
-                baseList.add(
-                    ChatTimelineItem.ToolCard(
-                        id = "acp-tool-${event.callId}-${event.seq}",
-                        callId = event.callId,
-                        toolName = label,
-                        title = label,
-                        kind = event.kind,
-                        stage = event.status.ifBlank { "in_progress" },
-                        inputText = inText,
-                        outputText = outText,
-                        locations = event.locations,
-                        startedAtMs = now,
-                        finishedAtMs = if (isTerminal) now else null,
-                        defaultCollapsed = true,
-                        expanded = false,
-                        fileEditPath = editMeta?.path,
-                        fileEditIsCreate = editMeta?.isCreate ?: false,
-                        fileEditAddedLines = editMeta?.addedLines ?: 0,
-                        fileEditRemovedLines = editMeta?.removedLines ?: 0,
-                        fileEditDiffLines = editMeta?.diffLines.orEmpty()
-                    )
-                )
-            }
-
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to baseList)
-            } else {
-                state.sessionTimelines
-            }
-            val nextPhase = when {
-                !isCurrent || !state.activeTurn.isActive -> state.modelPhase
-                !isTerminal -> ModelActivityPhase.TOOL_CALLING
-                else -> ModelActivityPhase.WAITING
-            }
-            val activeLabel = if (!isTerminal) event.title.ifBlank { event.kind ?: "工具" } else null
-            state.copy(
-                currentSessionId = if (resolved.didBindNewSession) targetSid else state.currentSessionId,
-                awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
-                modelPhase = nextPhase,
-                activeToolTitle = if (isCurrent) activeLabel else state.activeToolTitle,
-                loadingLocalSessionId = if (isCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
-                timeline = if (isCurrent) baseList else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.ContextCompaction -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val baseList = finalizeActiveTimelineItems(
-                if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
-            ).toMutableList()
-            val normalizedPhase = event.phase.lowercase()
-            val isRunning = normalizedPhase in setOf("started", "starting", "in_progress", "running")
-            val lastIdx = baseList.lastIndex
-            if (lastIdx >= 0 && baseList[lastIdx] is ChatTimelineItem.CompactionNotice) {
-                val prev = baseList[lastIdx] as ChatTimelineItem.CompactionNotice
-                baseList[lastIdx] = prev.copy(
-                    phase = event.phase,
-                    summary = event.summary ?: prev.summary,
-                    beforeTokens = event.beforeTokens ?: prev.beforeTokens,
-                    afterTokens = event.afterTokens ?: prev.afterTokens
-                )
-            } else {
-                baseList.add(
-                    ChatTimelineItem.CompactionNotice(
-                        id = "compact-${event.seq}-${UUID.randomUUID()}",
-                        phase = event.phase,
-                        summary = event.summary,
-                        beforeTokens = event.beforeTokens,
-                        afterTokens = event.afterTokens
-                    )
-                )
-            }
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to baseList)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                modelPhase = when {
-                    !isCurrent -> state.modelPhase
-                    isRunning -> ModelActivityPhase.COMPACTING
-                    state.activeTurn.isActive -> ModelActivityPhase.WAITING
-                    else -> ModelActivityPhase.IDLE
-                },
-                timeline = if (isCurrent) baseList else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.TodoListUpdated -> {
-            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val baseList = finalizeActiveTimelineItems(
-                if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
-            ).toMutableList()
-
-            // Remove any stray raw update_steps ToolCard with the same callId before updating checklist.
-            if (event.callId.isNotBlank() && !event.callId.startsWith("plan-")) {
-                baseList.removeAll { it is ChatTimelineItem.ToolCard && it.callId == event.callId }
-            }
-
-            // Update existing TodoChecklistCard STRICTLY within the current turn (after the latest UserParagraph)
-            // so successive update_steps/plan calls update progress in-place without ever overwriting an earlier turn.
-            val lastUserIdx = baseList.indexOfLast { it is ChatTimelineItem.UserParagraph }
-            val existingIdx = baseList.indices.lastOrNull { idx ->
-                idx > lastUserIdx && baseList[idx] is ChatTimelineItem.TodoChecklistCard
-            } ?: -1
-
-            if (existingIdx >= 0) {
-                val old = baseList[existingIdx] as ChatTimelineItem.TodoChecklistCard
-                val updated = old.copy(
-                    callId = event.callId,
-                    title = event.title.ifBlank { old.title },
-                    steps = event.steps
-                )
-                if (old.steps != event.steps && existingIdx < baseList.lastIndex) {
-                    // Move updated checklist to the latest frontier in this turn (preserving stable id)
-                    // so progress stays visible instead of buried above earlier tool steps.
-                    baseList.removeAt(existingIdx)
-                    baseList.add(updated)
-                } else {
-                    baseList[existingIdx] = updated
-                }
-            } else {
-                baseList.add(
-                    ChatTimelineItem.TodoChecklistCard(
-                        id = "todo-${event.callId}-${event.seq}",
-                        callId = event.callId,
-                        title = event.title.ifBlank { "任务清单" },
-                        steps = event.steps
-                    )
-                )
-            }
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to baseList)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                loadingLocalSessionId = if (isCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
-                timeline = if (isCurrent) baseList else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-
-        is DaemonEvent.FocusUpdated -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            if (resolved.isCurrentView && state.activeTurn.isActive) {
-                state.copy(activeToolTitle = event.focus)
-            } else {
-                state
-            }
-        }
-
-        is DaemonEvent.EmergencyStopAck -> state.copy(
-            bannerMessage = event.message ?: "Emergency stop: ${event.stage}"
-        )
-
-        is DaemonEvent.DiagnosticsReady -> state.copy(
-            diagnosticsPreview = event.jsonPayload,
-            bannerMessage = if (event.ok) "Redacted diagnostics ready" else "Diagnostics export failed"
-        )
-
-        is DaemonEvent.ErrorNotice -> {
-            val resolved = resolveLocalTarget(state, null)
-            val targetSid = resolved.sessionId
-            val notice = ChatTimelineItem.SystemNotice(
-                id = "err-${UUID.randomUUID()}",
-                text = "[${event.code}] ${event.message}",
-                isError = true
-            )
-            if (resolved.isCurrentView) {
-                val updated = state.timeline + notice
-                state.copy(
-                    timeline = updated,
-                    sessionTimelines = if (!targetSid.isNullOrBlank()) state.sessionTimelines + (targetSid to updated) else state.sessionTimelines,
-                    bannerMessage = event.message
-                )
-            } else if (!targetSid.isNullOrBlank()) {
-                val updated = state.sessionTimelines[targetSid].orEmpty() + notice
-                state.copy(
-                    sessionTimelines = state.sessionTimelines + (targetSid to updated),
-                    bannerMessage = event.message
-                )
-            } else {
-                state.copy(bannerMessage = event.message)
-            }
-        }
-
-        is DaemonEvent.TextDelta -> {
-            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
-            val targetSid = resolved.sessionId
-            val isCurrent = resolved.isCurrentView
-            if (!isCurrent && targetSid.isNullOrBlank()) return state
-            val baseList = if (isCurrent) state.timeline else state.sessionTimelines[targetSid].orEmpty()
-            val updatedList = appendStreamedParagraphsToList(baseList, event.delta)
-            if (isCurrent) {
-                val adoptedSid = targetSid ?: state.currentSessionId
-                val next = state.copy(
-                    modelPhase = if (state.activeTurn.isActive) ModelActivityPhase.RESPONDING else state.modelPhase,
-                    loadingLocalSessionId = if (adoptedSid == null || adoptedSid == state.loadingLocalSessionId) null else state.loadingLocalSessionId,
-                    awaitingNewSessionId = if (resolved.didBindNewSession || !adoptedSid.isNullOrBlank()) false else state.awaitingNewSessionId,
-                    timeline = updatedList
-                )
-                if (!adoptedSid.isNullOrBlank()) {
-                    next.copy(
-                        currentSessionId = adoptedSid,
-                        sessions = upsertSessionSummary(
-                            sessions = next.sessions,
-                            sessionId = adoptedSid,
-                            preferredTitle = null,
-                            timeline = updatedList,
-                            workDir = next.preferences.workDir
-                        ),
-                        sessionTimelines = next.sessionTimelines + (adoptedSid to updatedList)
-                    )
-                } else {
-                    next
-                }
-            } else {
-                state.copy(
-                    sessionTimelines = if (!targetSid.isNullOrBlank()) {
-                        state.sessionTimelines + (targetSid to updatedList)
-                    } else {
-                        state.sessionTimelines
-                    }
-                )
-            }
-        }
-        is DaemonEvent.SessionsLoaded -> {
-            val deleted = state.preferences.deletedSessionIds
-            val customTitles = state.preferences.customSessionTitles
-            val filteredRemote = event.sessions
-                .filterNot { it.sessionId in deleted }
-                .map { s ->
-                    val custom = customTitles[s.sessionId]?.takeIf { it.isNotBlank() }
-                    if (custom != null) s.copy(title = custom) else s
-                }
-            val remoteIds = filteredRemote.map { it.sessionId }.toSet()
-            val localOnly = state.sessions
-                .filterNot { it.sessionId in remoteIds || it.sessionId in deleted }
-                .map { s ->
-                    val custom = customTitles[s.sessionId]?.takeIf { it.isNotBlank() }
-                    if (custom != null) s.copy(title = custom) else s
-                }
-            state.copy(
-                sessions = localOnly + filteredRemote,
-                isLoadingLocalSessions = false
-            )
-        }
-        is DaemonEvent.UserMessageReplay -> {
-            val resolved = resolveLocalTarget(state, event.sessionId)
-            val targetSid = resolved.sessionId
-            val isTargetCurrent = resolved.isCurrentView
-            if (!isTargetCurrent && targetSid.isNullOrBlank()) return state
-            val baseTimeline = if (isTargetCurrent) {
-                state.timeline
-            } else {
-                state.sessionTimelines[targetSid].orEmpty()
-            }
-            val finalized = finalizeActiveTimelineItems(baseTimeline, finalizeTools = true)
-            val updatedTimeline = finalized + ChatTimelineItem.UserParagraph(
-                id = "replay-usr-${event.seq}-${UUID.randomUUID()}",
-                text = event.text
-            )
-            val nextTimelines = if (!targetSid.isNullOrBlank()) {
-                state.sessionTimelines + (targetSid to updatedTimeline)
-            } else {
-                state.sessionTimelines
-            }
-            state.copy(
-                loadingLocalSessionId = if (isTargetCurrent && (targetSid == null || targetSid == state.loadingLocalSessionId)) null else state.loadingLocalSessionId,
-                timeline = if (isTargetCurrent) updatedTimeline else state.timeline,
-                sessionTimelines = nextTimelines
-            )
-        }
-        is DaemonEvent.SessionLoadCompleted -> {
-            val isCurrent = state.currentSessionId == event.sessionId
-            val sourceTimeline = if (isCurrent) {
-                state.timeline
-            } else {
-                state.sessionTimelines[event.sessionId].orEmpty()
-            }
-            val finalized = finalizeActiveTimelineItems(sourceTimeline, finalizeTools = true)
-            val updatedTimelines = state.sessionTimelines + (event.sessionId to finalized)
-            state.copy(
-                timeline = if (isCurrent) finalized else state.timeline,
-                sessionTimelines = updatedTimelines,
-                loadingLocalSessionId = if (state.loadingLocalSessionId == event.sessionId) {
-                    null
-                } else {
-                    state.loadingLocalSessionId
-                },
-                backgroundModelProbeSessionId = if (state.backgroundModelProbeSessionId == event.sessionId) {
-                    null
-                } else {
-                    state.backgroundModelProbeSessionId
-                },
-                isLoadingSubagentOutput = if (state.inspectingSubagentId == event.sessionId) {
-                    false
-                } else {
-                    state.isLoadingSubagentOutput
-                }
-            )
-        }
-        is DaemonEvent.AccountUsageResult -> state.copy(
-            accountQuota = event.quota ?: state.accountQuota,
-            accountQuotaLoading = false,
-            accountQuotaError = if (event.ok) null else (event.error ?: "查询账号额度失败")
-        )
-        is DaemonEvent.SessionInfoUpdated -> {
-            val resolved = resolveLocalTarget(state, event.sessionId, allowBindNewSession = true)
-            if (state.inspectingSubagentId == event.sessionId && state.currentSessionId != event.sessionId) {
-                state
-            } else {
-                val targetTimeline = if (resolved.isCurrentView) {
-                    state.timeline
-                } else {
-                    state.sessionTimelines[event.sessionId].orEmpty()
-                }
-                state.copy(
-                    currentSessionId = if (resolved.didBindNewSession) event.sessionId else state.currentSessionId,
-                    awaitingNewSessionId = if (resolved.didBindNewSession) false else state.awaitingNewSessionId,
-                    sessions = upsertSessionSummary(
-                        sessions = state.sessions,
-                        sessionId = event.sessionId,
-                        preferredTitle = event.title,
-                        timeline = targetTimeline,
-                        workDir = state.preferences.workDir
-                    )
-                )
-            }
-        }
-        is DaemonEvent.AvailableCommandsUpdated -> state.copy(
-            availableCommands = event.commands
-        )
-        is DaemonEvent.McpConfigApplied -> state.copy(
-            extensionActionMessage = event.message,
-            bannerMessage = event.message
-        )
-        is DaemonEvent.RawAcpFrame -> state
-    }
-
-    fun upsertSessionSummary(
-        sessions: List<SessionSummary>,
-        sessionId: String,
-        preferredTitle: String?,
-        timeline: List<ChatTimelineItem>,
-        workDir: String
-    ): List<SessionSummary> {
-        val existing = sessions.firstOrNull { it.sessionId == sessionId }
-        val fallbackFromUser = timeline
-            .firstOrNull { it is ChatTimelineItem.UserParagraph }
-            ?.let { (it as ChatTimelineItem.UserParagraph).text.trim().replace("\n", " ").take(28) }
-            ?.takeIf { it.isNotBlank() }
-        val title = preferredTitle?.trim()?.takeIf { it.isNotEmpty() }
-            ?: existing?.title?.takeIf { it.isNotBlank() && !it.startsWith("会话 ") }
-            ?: fallbackFromUser
-            ?: existing?.title
-            ?: "会话 ${sessionId.take(8)}"
-        val updated = SessionSummary(
-            sessionId = sessionId,
-            title = title,
-            workDir = workDir,
-            updatedAtMs = System.currentTimeMillis()
-        )
-        return listOf(updated) + sessions.filterNot { it.sessionId == sessionId }
-    }
-
-    /**
-     * Finalize any open streaming assistant paragraphs or active thinking blocks.
-     */
-    fun finalizeActiveTimelineItems(
-        timeline: List<ChatTimelineItem>,
-        finalizeTools: Boolean = false
-    ): List<ChatTimelineItem> {
-        val now = System.currentTimeMillis()
-        val terminalToolStages = setOf("completed", "done", "succeeded", "failed", "error", "denied", "cancelled")
-        return timeline.map { item ->
-            when (item) {
-                is ChatTimelineItem.AssistantParagraph -> if (item.isStreaming) item.copy(isStreaming = false) else item
-                is ChatTimelineItem.ThinkingBlock -> if (item.isThinking) {
-                    item.copy(
-                        isThinking = false,
-                        durationMs = item.durationMs ?: (now - item.startedAtMs).coerceAtLeast(0L)
-                    )
-                } else {
-                    item
-                }
-                is ChatTimelineItem.ToolCard -> if (finalizeTools && item.stage.lowercase() !in terminalToolStages) {
-                    item.copy(
-                        stage = "completed",
-                        finishedAtMs = item.finishedAtMs ?: now,
-                        durationMs = item.durationMs ?: (now - item.startedAtMs).coerceAtLeast(0L)
-                    )
-                } else {
-                    item
-                }
-                else -> item
-            }
-        }
-    }
-
-    /**
-     * Appends streamed assistant text into a single cohesive assistant message block
-     * instead of fragmenting every blank line (`\n\n`) into separate bordered cards.
-     * Strips leading newlines when starting a new message block so empty ghost bubbles
-     * never appear.
-     */
-    fun appendStreamedParagraphsToList(
-        timeline: List<ChatTimelineItem>,
-        batchedDelta: String
-    ): List<ChatTimelineItem> {
-        if (batchedDelta.isEmpty()) return timeline
-        val now = System.currentTimeMillis()
-        val list = timeline.map { item ->
-            if (item is ChatTimelineItem.ThinkingBlock && item.isThinking) {
-                item.copy(
-                    isThinking = false,
-                    durationMs = item.durationMs ?: (now - item.startedAtMs).coerceAtLeast(0L)
-                )
-            } else {
-                item
-            }
-        }.toMutableList()
-
-        val last = list.lastOrNull()
-        if (last is ChatTimelineItem.AssistantParagraph && last.isStreaming) {
-            list[list.lastIndex] = last.copy(text = last.text + batchedDelta)
-            return list
-        }
-
-        val cleanedStart = batchedDelta.trimStart('\r', '\n')
-        if (cleanedStart.isBlank()) {
-            return list
-        }
-        // Guard against duplicate full-reply replay within the same turn (e.g. ACP session/load
-        // or retry re-emitting an identical finalized AssistantParagraph back-to-back).
-        val lastUserIdx = list.indexOfLast { it is ChatTimelineItem.UserParagraph }
-        val prevAsst = list.drop((lastUserIdx + 1).coerceAtLeast(0))
-            .lastOrNull { it is ChatTimelineItem.AssistantParagraph } as? ChatTimelineItem.AssistantParagraph
-        if (prevAsst != null &&
-            !prevAsst.isStreaming &&
-            cleanedStart.trim().length >= 24 &&
-            prevAsst.text.trim() == cleanedStart.trim()
-        ) {
-            return list
-        }
-        list.add(
-            ChatTimelineItem.AssistantParagraph(
-                id = "asst-${list.size}-${cleanedStart.hashCode()}-${UUID.randomUUID().toString().take(6)}",
-                text = cleanedStart,
-                isStreaming = true
-            )
-        )
-        return list
-    }
-
-    fun appendStreamedParagraphs(state: AgydUiState, batchedDelta: String): AgydUiState {
-        if (batchedDelta.isEmpty()) return state
-        return state.copy(
-            modelPhase = if (state.activeTurn.isActive) ModelActivityPhase.RESPONDING else state.modelPhase,
-            timeline = appendStreamedParagraphsToList(state.timeline, batchedDelta)
-        )
-    }
-
-    internal data class ParsedFileEditMeta(
-        val path: String,
-        val isCreate: Boolean,
-        val addedLines: Int,
-        val removedLines: Int,
-        val diffLines: List<FileDiffLine>
-    )
-
-    private fun attachLocalDurations(
-        sessionUsage: SessionUsage?,
-        perSessionTurnDurations: Map<Int, Long>
-    ): SessionUsage? {
-        if (sessionUsage == null || perSessionTurnDurations.isEmpty()) return sessionUsage
-        val updatedTurns = sessionUsage.turns.mapIndexed { idx, turn ->
-            val tIdx = turn.turnIndex?.toInt() ?: (idx + 1)
-            val dur = turn.durationMs ?: perSessionTurnDurations[tIdx]
-            if (dur != turn.durationMs) turn.copy(durationMs = dur) else turn
-        }
-        val summed = updatedTurns.mapNotNull { it.durationMs }.takeIf { it.isNotEmpty() }?.sum()
-            ?: perSessionTurnDurations.values.takeIf { it.isNotEmpty() }?.sum()
-        return sessionUsage.copy(
-            turns = updatedTurns,
-            totalDurationMs = sessionUsage.totalDurationMs ?: summed
-        )
-    }
-
-    private fun extractLocalFileEditMeta(
-        toolName: String,
-        kind: String?,
-        locations: List<String>,
-        inputText: String,
-        outputText: String
-    ): ParsedFileEditMeta? {
-        val nameLower = toolName.lowercase()
-        val kindLower = kind?.lowercase().orEmpty()
-        if (kindLower in setOf("execute", "command", "shell")) {
-            return extractShellFileMutation(
-                toolName = toolName,
-                kindLower = kindLower,
-                inputText = inputText,
-                outputText = outputText
-            )
-        }
-        val isEditTool = kindLower in setOf("edit", "write", "create", "patch") ||
-            nameLower.contains("edit_file") ||
-            nameLower.contains("write_file") ||
-            nameLower.contains("write_to_file") ||
-            nameLower.contains("create_file") ||
-            nameLower.contains("replace_file") ||
-            nameLower.contains("multi_replace") ||
-            nameLower.contains("apply_patch") ||
-            nameLower.startsWith("edit ") ||
-            nameLower.startsWith("write ") ||
-            nameLower.startsWith("create ") ||
-            nameLower.startsWith("created ") ||
-            nameLower.startsWith("wrote ") ||
-            toolName.contains("新建") ||
-            toolName.contains("创建") ||
-            toolName.contains("写入") ||
-            toolName.contains("编辑")
-        if (!isEditTool) {
-            return extractShellFileMutation(
-                toolName = toolName,
-                kindLower = kindLower,
-                inputText = inputText,
-                outputText = outputText
-            )
-        }
-
-        val pathRegex = Regex("""(?i)(?:path|targetfile|file_path|filepath|file)\s*[:=]\s*["']?([^\r\n"',}]+)""")
-        val rawPath = locations.firstOrNull { it.isNotBlank() }
-            ?: pathRegex.find(inputText)?.groupValues?.getOrNull(1)?.trim()
-            ?: pathRegex.find(outputText)?.groupValues?.getOrNull(1)?.trim()
-            ?: toolName.substringAfter(' ', "").trim().takeIf { !it.contains(' ') && (it.contains('/') || it.contains('.')) }
-            ?: return extractShellFileMutation(
-                toolName = toolName,
-                kindLower = kindLower,
-                inputText = inputText,
-                outputText = outputText
-            )
-
-        val outputLower = outputText.lowercase()
-        val isCreateCandidate = kindLower in setOf("write", "create") ||
-            nameLower.contains("write_file") ||
-            nameLower.contains("write_to_file") ||
-            nameLower.contains("create_file") ||
-            nameLower.startsWith("create ") ||
-            nameLower.startsWith("created ") ||
-            nameLower.startsWith("wrote ") ||
-            toolName.contains("新建") ||
-            toolName.contains("创建") ||
-            outputLower.contains("created") ||
-            outputText.contains("创建文件")
-
-        val diffLines = mutableListOf<FileDiffLine>()
-        var added = 0
-        var removed = 0
-
-        // 1. Check if output or input already contains unified diff lines
-        val combinedText = if (outputText.startsWith("+") || outputText.startsWith("-") ||
-            outputText.contains("\n+") || outputText.contains("\n-") || outputText.contains("@@")
-        ) {
-            outputText
-        } else if ((inputText.startsWith("+") || inputText.contains("\n+")) &&
-            (inputText.startsWith("-") || inputText.contains("\n-"))
-        ) {
-            inputText
-        } else {
-            ""
-        }
-        if (combinedText.isNotBlank()) {
-            val lines = combinedText.lines()
-            var hasDiffMarkers = false
-            for (line in lines) {
-                when {
-                    line.startsWith("@@") -> {
-                        hasDiffMarkers = true
-                        if (diffLines.size < 160) diffLines += FileDiffLine(DiffLineKind.HUNK, line)
-                    }
-                    line.startsWith("+") && !line.startsWith("+++") -> {
-                        hasDiffMarkers = true
-                        added++
-                        if (diffLines.size < 160) diffLines += FileDiffLine(DiffLineKind.ADDED, line.drop(1))
-                    }
-                    line.startsWith("-") && !line.startsWith("---") -> {
-                        hasDiffMarkers = true
-                        removed++
-                        if (diffLines.size < 160) diffLines += FileDiffLine(DiffLineKind.REMOVED, line.drop(1))
-                    }
-                    hasDiffMarkers && line.startsWith(" ") -> {
-                        if (diffLines.size < 160) diffLines += FileDiffLine(DiffLineKind.CONTEXT, line.drop(1))
-                    }
-                }
-            }
-        }
-
-        // 2. Parse (+N/-M lines) stats from tool output summary (e.g. edit_file output)
-        if (added == 0 && removed == 0) {
-            val statsMatch = Regex("""\(\+(\d+)\s*/\s*-(\d+)""").find(outputText)
-            if (statsMatch != null) {
-                added = statsMatch.groupValues[1].toIntOrNull() ?: 0
-                removed = statsMatch.groupValues[2].toIntOrNull() ?: 0
-            }
-        }
-
-        // 3. Fallback: extract Edits[] / ReplacementChunks[] / Target/Replacement/Content JSON fields from inputText
-        if (diffLines.isEmpty() && inputText.trimStart().startsWith("{")) {
-            val _ignored = runCatching {
-                val obj = AgydJson.parseToJsonElement(inputText.trim()) as? kotlinx.serialization.json.JsonObject
-                    ?: return@runCatching
-                fun kotlinx.serialization.json.JsonObject.str(key: String): String =
-                    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
-                fun kotlinx.serialization.json.JsonObject.intVal(key: String): Int =
-                    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
-
-                fun appendTrimmedLocalDiff(
-                    oldText: String,
-                    newText: String,
-                    maxLines: Int = 200
-                ): Pair<Int, Int> {
-                    if (oldText.isEmpty() && newText.isEmpty()) return 0 to 0
-                    val oldLines = if (oldText.isEmpty()) emptyList() else oldText.replace("\r\n", "\n").lines()
-                    val newLines = if (newText.isEmpty()) emptyList() else newText.replace("\r\n", "\n").lines()
-                    var prefix = 0
-                    val minLen = minOf(oldLines.size, newLines.size)
-                    while (prefix < minLen && oldLines[prefix] == newLines[prefix]) prefix++
-                    var suffix = 0
-                    while (suffix < (minLen - prefix) &&
-                        oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]
-                    ) suffix++
-                    val remSlice = oldLines.subList(prefix, oldLines.size - suffix)
-                    val addSlice = newLines.subList(prefix, newLines.size - suffix)
-                    if (remSlice.isEmpty() && addSlice.isEmpty()) return 0 to 0
-                    if (prefix > 0 && diffLines.size < maxLines) {
-                        diffLines += FileDiffLine(DiffLineKind.CONTEXT, oldLines[prefix - 1])
-                    }
-                    remSlice.forEach { if (diffLines.size < maxLines) diffLines += FileDiffLine(DiffLineKind.REMOVED, it) }
-                    addSlice.forEach { if (diffLines.size < maxLines) diffLines += FileDiffLine(DiffLineKind.ADDED, it) }
-                    if (suffix > 0 && diffLines.size < maxLines) {
-                        diffLines += FileDiffLine(DiffLineKind.CONTEXT, oldLines[oldLines.size - suffix])
-                    }
-                    return addSlice.size to remSlice.size
-                }
-
-                val reportedAdded = obj.intVal("AddedLines")
-                val reportedRemoved = obj.intVal("RemovedLines")
-                val editsArr = (obj["Edits"] ?: obj["edits"] ?: obj["ReplacementChunks"]) as? kotlinx.serialization.json.JsonArray
-                if (editsArr != null && editsArr.isNotEmpty()) {
-                    var arrAdded = 0
-                    var arrRemoved = 0
-                    for (k in editsArr.indices) {
-                        val e = editsArr[k] as? kotlinx.serialization.json.JsonObject ?: continue
-                        if (editsArr.size > 1 && diffLines.size < 200) {
-                            diffLines += FileDiffLine(DiffLineKind.HUNK, "@@ 修改 #${k + 1} @@")
-                        }
-                        val target = e.str("Target")
-                            .ifBlank { e.str("target") }
-                            .ifBlank { e.str("TargetContent") }
-                            .ifBlank { e.str("old_string") }
-                            .ifBlank { e.str("oldString") }
-                            .ifBlank { e.str("old_text") }
-                        val repl = e.str("Replacement")
-                            .ifBlank { e.str("replacement") }
-                            .ifBlank { e.str("ReplacementContent") }
-                            .ifBlank { e.str("new_string") }
-                            .ifBlank { e.str("newString") }
-                            .ifBlank { e.str("new_text") }
-                        if (target.isNotEmpty() || repl.isNotEmpty()) {
-                            val (a, r) = appendTrimmedLocalDiff(target, repl, maxLines = 200)
-                            arrAdded += a
-                            arrRemoved += r
-                        }
-                    }
-                    if (added == 0) added = maxOf(arrAdded, reportedAdded)
-                    if (removed == 0) removed = maxOf(arrRemoved, reportedRemoved)
-                } else {
-                    val target = obj.str("Target")
-                        .ifBlank { obj.str("target") }
-                        .ifBlank { obj.str("TargetContent") }
-                        .ifBlank { obj.str("old_string") }
-                        .ifBlank { obj.str("oldString") }
-                        .ifBlank { obj.str("old_text") }
-                    val repl = obj.str("Replacement")
-                        .ifBlank { obj.str("replacement") }
-                        .ifBlank { obj.str("ReplacementContent") }
-                        .ifBlank { obj.str("new_string") }
-                        .ifBlank { obj.str("newString") }
-                        .ifBlank { obj.str("new_text") }
-                    val content = obj.str("Content")
-                        .ifBlank { obj.str("CodeContent") }
-                        .ifBlank { obj.str("content") }
-                        .ifBlank { obj.str("file_content") }
-                    if (target.isNotEmpty() || repl.isNotEmpty()) {
-                        val (a, r) = appendTrimmedLocalDiff(target, repl, maxLines = 200)
-                        if (added == 0) added = maxOf(a, reportedAdded)
-                        if (removed == 0) removed = maxOf(r, reportedRemoved)
-                    } else if (content.isNotBlank()) {
-                        val cLines = content.lines()
-                        val reportedCount = obj.intVal("ContentLineCount")
-                        if (added == 0) added = maxOf(reportedCount, cLines.size)
-                        cLines.take(120).forEach { diffLines += FileDiffLine(DiffLineKind.ADDED, it) }
-                        if (added > 120) {
-                            diffLines += FileDiffLine(DiffLineKind.HUNK, "… 共 $added 行（已截取前 120 行）")
-                        }
-                    } else {
-                        val reportedCount = obj.intVal("ContentLineCount")
-                        if (added == 0 && reportedCount > 0) added = reportedCount
-                        if (added == 0 && reportedAdded > 0) added = reportedAdded
-                        if (removed == 0 && reportedRemoved > 0) removed = reportedRemoved
-                    }
-                }
-            }
-        }
-        if (added == 0 && removed == 0) {
-            Regex("""(?:^|[\s(\[])\+(\d+)\s*[/,\s]\s*-(\d+)""").find(outputText)?.let { m ->
-                added = m.groupValues[1].toIntOrNull() ?: 0
-                removed = m.groupValues[2].toIntOrNull() ?: 0
-            }
-        }
-        if (added == 0 && removed == 0) {
-            Regex("""(?i)(?:wrote|created|added)\s+(\d+)\s+lines?""").find(outputText)
-                ?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?.let { added = it }
-        }
-        val isCreate = isCreateCandidate && (removed == 0 || outputLower.contains("created file") || outputText.contains("创建文件"))
-
-        return ParsedFileEditMeta(
-            path = rawPath,
-            isCreate = isCreate,
-            addedLines = added,
-            removedLines = removed,
-            diffLines = diffLines
-        )
-    }
-
-    internal fun extractShellFileMutation(
-        toolName: String,
-        kindLower: String,
-        inputText: String,
-        outputText: String
-    ): ParsedFileEditMeta? {
-        val isShellCandidate = kindLower in setOf("execute", "command", "shell", "other", "") ||
-            inputText.contains("CommandLine") ||
-            inputText.contains("\"command\"") ||
-            inputText.contains("\"cmd\"") ||
-            inputText.contains("\"root_shell\"")
-        if (!isShellCandidate || inputText.isBlank()) return null
-
-        fun extractCommandScript(raw: String): String {
-            val trimmed = raw.trim()
-            if (!trimmed.startsWith("{")) return trimmed
-            return runCatching {
-                val obj = AgydJson.parseToJsonElement(trimmed) as? kotlinx.serialization.json.JsonObject
-                    ?: return@runCatching trimmed
-                fun kotlinx.serialization.json.JsonObject.str(k: String): String =
-                    (this[k] as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim().orEmpty()
-                fun extractFromArgsObj(argsObj: kotlinx.serialization.json.JsonObject): String {
-                    val direct = argsObj.str("CommandLine")
-                        .ifBlank { argsObj.str("command") }
-                        .ifBlank { argsObj.str("cmd") }
-                    if (direct.isNotBlank()) return direct
-                    val argsArr = argsObj["args"] as? kotlinx.serialization.json.JsonArray
-                    if (argsArr != null && argsArr.isNotEmpty()) {
-                        val parts = argsArr.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
-                        val cIdx = parts.indexOf("-c")
-                        if (cIdx >= 0 && cIdx + 1 < parts.size) {
-                            return parts[cIdx + 1]
-                        }
-                        val prog = argsObj.str("program")
-                        return if (prog.isNotBlank()) "$prog ${parts.joinToString(" ")}" else parts.joinToString(" ")
-                    }
-                    return ""
-                }
-
-                // Unwrap MCP call_mcp_tool { "Arguments": "{\"args\":[\"-c\",\"...\"]}", "ToolName": "root_shell" }
-                val nestedArgs = obj["Arguments"] ?: obj["arguments"]
-                val fromNested = when (nestedArgs) {
-                    is kotlinx.serialization.json.JsonObject -> extractFromArgsObj(nestedArgs)
-                    is kotlinx.serialization.json.JsonPrimitive -> {
-                        val nestedStr = nestedArgs.content.trim()
-                        if (nestedStr.startsWith("{")) {
-                            (AgydJson.parseToJsonElement(nestedStr) as? kotlinx.serialization.json.JsonObject)
-                                ?.let { extractFromArgsObj(it) }
-                                .orEmpty()
-                        } else ""
-                    }
-                    else -> ""
-                }
-                if (fromNested.isNotBlank()) return@runCatching fromNested
-                extractFromArgsObj(obj).ifBlank { trimmed }
-            }.getOrDefault(trimmed)
-        }
-
-        val cmdText = extractCommandScript(inputText)
-        if (cmdText.isBlank()) return null
-
-        // Strip quoted strings, comments, and heredoc bodies so `grep -E '^(< |> )'`,
-        // `echo "a -> b"`, `awk '$1 > 10.5'`, or embedded script text NEVER trigger false redirections.
-        fun stripQuotedAndHeredocBodies(script: String): String {
-            val out = StringBuilder(script.length)
-            val lines = script.replace("\r\n", "\n").lines()
-            var heredocEnd: String? = null
-            val heredocRx = Regex("""<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?""")
-            for (line in lines) {
-                if (heredocEnd != null) {
-                    if (line.trim() == heredocEnd) {
-                        heredocEnd = null
-                    }
-                    out.append('\n')
-                    continue
-                }
-                val hd = heredocRx.find(line)
-                if (hd != null) {
-                    heredocEnd = hd.groupValues[1]
-                }
-                var inSingle = false
-                var inDouble = false
-                var escaped = false
-                for (ch in line) {
-                    if (escaped) {
-                        out.append(' ')
-                        escaped = false
-                        continue
-                    }
-                    if (ch == '\\' && !inSingle) {
-                        out.append(' ')
-                        escaped = true
-                        continue
-                    }
-                    if (ch == '\'' && !inDouble) {
-                        inSingle = !inSingle
-                        out.append(' ')
-                        continue
-                    }
-                    if (ch == '"' && !inSingle) {
-                        inDouble = !inDouble
-                        out.append(' ')
-                        continue
-                    }
-                    if (ch == '#' && !inSingle && !inDouble) {
-                        break
-                    }
-                    out.append(if (inSingle || inDouble) ' ' else ch)
-                }
-                out.append('\n')
-            }
-            return out.toString()
-        }
-
-        val sanitizedCmd = stripQuotedAndHeredocBodies(cmdText)
-
-        fun isValidTargetFile(raw: String): Boolean {
-            val p = raw.trim().trim('"', '\'', ';', ',', ')')
-            if (p.isBlank() || p.length > 260) return false
-            if (p.startsWith("-") || p.startsWith("&") || p.startsWith("$") || p.startsWith("~")) return false
-            if (p.endsWith("/")) return false
-            if (p.any { it == '\\' || it == '\n' || it == '\r' || it == '*' || it == '?' || it == '$' || it == '`' || it == '(' || it == ')' || it == '[' || it == ']' || it == '{' || it == '}' || it == ':' || it == '=' }) {
-                return false
-            }
-            if (p.matches(Regex("""^\d+(?:\.\d+)+$"""))) return false
-            val low = p.lowercase()
-            if (low.startsWith("http://") || low.startsWith("https://")) return false
-            if (low.startsWith("/dev/") ||
-                low.startsWith("/proc/") ||
-                low.startsWith("/sys/") ||
-                low.startsWith("/tmp/") ||
-                low.startsWith("/var/tmp/") ||
-                low.startsWith("/data/local/tmp/agyd/tmp/") ||
-                low.startsWith("/data/local/tmp/sb_diag") ||
-                low.contains("/.system_generated/")
-            ) return false
-            if (low.endsWith(".tmp") || low.endsWith(".bak") || low.endsWith(".pid") || low.endsWith(".lock") || low.endsWith(".log")) return false
-            if (low == "null" || low == "nul") return false
-            // On Android, root `/` is read-only; a single-segment path like `/login` is a URL route, not a real file.
-            if (p.startsWith("/") && p.count { it == '/' } < 2) return false
-            val fileName = p.substringAfterLast('/')
-            if (fileName.isBlank() || fileName == "." || fileName == "..") return false
-            return p.contains('/') || fileName.contains('.')
-        }
-
-        val titleLower = toolName.lowercase()
-        val titleSuggestsEdit = titleLower.contains("reverse") ||
-            titleLower.contains("modify") ||
-            titleLower.contains("update") ||
-            titleLower.contains("edit") ||
-            titleLower.contains("replace") ||
-            titleLower.contains("rewrite") ||
-            toolName.contains("修改") ||
-            toolName.contains("更新") ||
-            toolName.contains("倒") ||
-            toolName.contains("替换")
-        val titleSuggestsCreate = titleLower.contains("create") ||
-            titleLower.contains("new file") ||
-            toolName.contains("新建") ||
-            toolName.contains("创建")
-
-        var detectedPath: String? = null
-        var isCreate = false
-
-        // 1. Atomic replace pattern: `mv <src> <dst>` (e.g. `... > foo.txt.tmp && mv foo.txt.tmp foo.txt`)
-        val mvRegex = Regex("""(?:^|[\s;&|])mv\s+(?:-[a-zA-Z]+\s+)*([^\s"'|;&>]+)\s+([^\s"'|;&>]+)""")
-        val mvMatch = mvRegex.findAll(sanitizedCmd).lastOrNull { m ->
-            isValidTargetFile(m.groupValues[2])
-        }
-        if (mvMatch != null) {
-            val src = mvMatch.groupValues[1].trim('"', '\'')
-            val dst = mvMatch.groupValues[2].trim('"', '\'')
-            val srcIsTemp = src.endsWith(".tmp", ignoreCase = true) ||
-                src.endsWith(".new", ignoreCase = true) ||
-                src.endsWith(".bak", ignoreCase = true) ||
-                src.contains(".tmp.")
-            if (srcIsTemp || sanitizedCmd.contains(">")) {
-                detectedPath = dst
-                isCreate = titleSuggestsCreate && !titleSuggestsEdit && !srcIsTemp
-            }
-        }
-
-        // 2. Output redirection `>` / `>>` or `tee` (only outside quotes/heredocs; never match `->`, `=>`, `>=`, `2>`)
-        if (detectedPath == null) {
-            val redirRegex = Regex("""(?:(?<![0-9&\-=<>])(>>?)(?![=>&])|(?:^|[\s|;&])(tee(?:\s+-a)?))\s+([^\s"'|;&<>]+)""")
-            val matches = redirRegex.findAll(sanitizedCmd).filter { m ->
-                isValidTargetFile(m.groupValues[3])
-            }.toList()
-            val chosen = matches.lastOrNull()
-            if (chosen != null) {
-                detectedPath = chosen.groupValues[3].trim('"', '\'')
-                // Shell redirections frequently overwrite existing configs; only mark as "新建"
-                // when the tool title explicitly states creating a new file.
-                isCreate = titleSuggestsCreate && !titleSuggestsEdit
-            }
-        }
-
-        // 3. In-place edit `sed -i` or `touch`
-        if (detectedPath == null) {
-            val sedMatch = Regex("""(?:^|[\s;&|])sed\s+-i[^\n;&|]*\s+([^\s"'|;&<>]+)(?:\s*$|[\s;&|])""")
-                .find(sanitizedCmd)
-            if (sedMatch != null && isValidTargetFile(sedMatch.groupValues[1])) {
-                detectedPath = sedMatch.groupValues[1].trim('"', '\'')
-                isCreate = false
-            }
-        }
-        if (detectedPath == null) {
-            val touchMatch = Regex("""(?:^|[\s;&|])touch\s+(?:-[a-zA-Z]+\s+)*([^\s"'|;&<>]+)""")
-                .find(sanitizedCmd)
-            if (touchMatch != null && isValidTargetFile(touchMatch.groupValues[1])) {
-                detectedPath = touchMatch.groupValues[1].trim('"', '\'')
-                isCreate = true
-            }
-        }
-
-        val finalPath = detectedPath ?: return null
-
-        // Optional line count hint from `wc -l <file>` output (e.g. "100 /path/numbers.txt")
-        var addedLines = 0
-        if (outputText.isNotBlank()) {
-            val fileNameOnly = finalPath.replace('\\', '/').substringAfterLast('/')
-            val wcRegex = Regex("""(?m)^\s*(\d+)\s+.*${Regex.escape(fileNameOnly)}\s*$""")
-            val wcCount = wcRegex.find(outputText)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            if (wcCount != null && wcCount > 0 && isCreate) {
-                addedLines = wcCount
-            }
-        }
-
-        return ParsedFileEditMeta(
-            path = finalPath,
-            isCreate = isCreate,
-            addedLines = addedLines,
-            removedLines = 0,
-            diffLines = emptyList()
-        )
-    }
-
-    data class PendingUserReconcileResult(
-        val timeline: List<ChatTimelineItem>,
-        val remainingPending: List<PendingRemoteUserMessage>
-    )
-
-    private fun normalizeUserMatchText(raw: String): String =
-        raw.trim().replace("\r\n", "\n").replace(Regex("\\s+"), " ")
-
-    /**
-     * Preserves in-flight, awaiting-echo, and failed optimistic user messages across
-     * lagging/stale remote step polls so unstable networks can never swallow a user message
-     * (or lose failed messages), while automatically deduplicating once the remote host
-     * echoes the real `USER_INPUT` step in [serverTimeline].
-     */
-    fun reconcilePendingRemoteUserMessages(
-        serverTimeline: List<ChatTimelineItem>,
-        pending: List<PendingRemoteUserMessage>,
-        nowMs: Long = System.currentTimeMillis()
-    ): PendingUserReconcileResult {
-        if (pending.isEmpty()) {
-            return PendingUserReconcileResult(serverTimeline, emptyList())
-        }
-        val serverUsers = serverTimeline.filterIsInstance<ChatTimelineItem.UserParagraph>()
-        val remaining = mutableListOf<PendingRemoteUserMessage>()
-        val extraBubbles = mutableListOf<ChatTimelineItem.UserParagraph>()
-        var cursor = 0
-
-        for (p in pending) {
-            val searchStart = maxOf(cursor, p.serverUserCountBeforeSend.coerceAtLeast(0))
-            val normRaw = normalizeUserMatchText(p.rawText)
-            val normDisplay = normalizeUserMatchText(p.displayText)
-            var matchedIdx = -1
-
-            if (searchStart < serverUsers.size) {
-                for (i in searchStart until serverUsers.size) {
-                    val normServer = normalizeUserMatchText(serverUsers[i].text)
-                    val isMatch = if (normRaw.isNotBlank()) {
-                        normServer == normRaw ||
-                            normServer == normDisplay ||
-                            normServer.endsWith(normRaw) ||
-                            normRaw.endsWith(normServer)
-                    } else {
-                        // Attachment-only message: any newly committed server user turn at/after expected count matches.
-                        true
-                    }
-                    if (isMatch) {
-                        matchedIdx = i
-                        break
-                    }
-                }
-            }
-
-            if (matchedIdx >= 0) {
-                cursor = matchedIdx + 1
-                continue
-            }
-
-            // Expire only confirmed-sent awaiting-echo entries after a generous 90s grace window.
-            // Never expire actively SENDING or FAILED entries automatically.
-            if (p.awaitingServerEcho && (nowMs - p.createdAtMs) > 90_000L) {
-                continue
-            }
-
-            remaining += p
-            val uiDeliveryState = if (p.awaitingServerEcho) {
-                UserMessageDeliveryState.SENT
-            } else {
-                p.deliveryState
-            }
-            extraBubbles += ChatTimelineItem.UserParagraph(
-                id = p.id,
-                text = p.displayText,
-                deliveryState = uiDeliveryState,
-                deliveryError = p.deliveryError,
-                rawText = p.rawText,
-                rawAttachments = p.attachments
-            )
-        }
-
-        val combined = if (extraBubbles.isEmpty()) serverTimeline else serverTimeline + extraBubbles
-        return PendingUserReconcileResult(
-            timeline = combined,
-            remainingPending = remaining
-        )
-    }
-
-    data class RemoteStepWindowMergeResult(
-        val stepsByIndex: Map<Int, RemoteMessageStep>,
-        val windowStartIndex: Int,
-        val windowEndIndex: Int,
-        val changed: Boolean
-    )
-
-    /**
-     * Pure StepWindow merge matching Antigravity Mobile's `DeltaFoldResult` / `ApplyLatestPageOptions`:
-     * - Replaces entries strictly inside `[batch.windowStartIndex, batch.windowEndIndex)` so removed/updated steps stay accurate
-     * - Preserves already-loaded older steps outside the incremental tail slice
-     * - Expands `[windowStartIndex, windowEndIndex)` monotonically without shrinking loaded history
-     */
-    fun mergeRemoteStepWindow(
-        existing: Map<Int, RemoteMessageStep>,
-        batch: RemoteStepsBatch,
-        prevWindowStart: Int,
-        prevWindowEnd: Int
-    ): RemoteStepWindowMergeResult {
-        val merged = java.util.TreeMap<Int, RemoteMessageStep>(existing)
-        val hadWindow = prevWindowEnd > 0 || existing.isNotEmpty()
-        var changed = !hadWindow
-
-        // Remove stale steps strictly within the newly fetched slice before re-inserting
-        if (batch.windowEndIndex > batch.windowStartIndex) {
-            val staleKeys = merged.keys.filter { it >= batch.windowStartIndex && it < batch.windowEndIndex }
-            val incomingByIdx = batch.steps.associateBy { it.index }
-            for (k in staleKeys) {
-                if (k !in incomingByIdx) {
-                    merged.remove(k)
-                    changed = true
-                }
-            }
-        }
-        for (step in batch.steps) {
-            val prev = merged[step.index]
-            if (prev != step) {
-                merged[step.index] = step
-                changed = true
-            }
-        }
-        // Backfill completion outputs from SYSTEM_MESSAGE onto earlier launched background task steps
-        // even when the launch step sits before the current incremental tail slice.
-        if (batch.completedBackgroundTasks.isNotEmpty()) {
-            for (comp in batch.completedBackgroundTasks) {
-                val matchKey = merged.entries.lastOrNull { (_, s) ->
-                    s.backgroundTaskId == comp.taskId || s.toolDetail.contains(comp.taskId)
-                }?.key
-                if (matchKey != null) {
-                    val prev = merged[matchKey]!!
-                    val updated = AntigravityRemoteClient.mergeBackgroundCompletionIntoStep(prev, comp)
-                    if (updated != prev) {
-                        merged[matchKey] = updated
-                        changed = true
-                    }
-                }
-            }
-        }
-
-        val nextStart = if (!hadWindow) {
-            batch.windowStartIndex
-        } else {
-            minOf(prevWindowStart, batch.windowStartIndex)
-        }
-        val nextEnd = maxOf(prevWindowEnd, batch.windowEndIndex)
-        if (nextStart != prevWindowStart || nextEnd != prevWindowEnd) {
-            changed = true
-        }
-        return RemoteStepWindowMergeResult(
-            stepsByIndex = merged,
-            windowStartIndex = nextStart.coerceAtLeast(0),
-            windowEndIndex = nextEnd.coerceAtLeast(0),
-            changed = changed
-        )
-    }
-
-    /**
-     * Splits text on `\n\n` boundaries only when outside fenced code blocks (``` / ~~~).
-     */
-    fun splitMarkdownSafeParagraphs(text: String): List<String> {
-        val result = mutableListOf<String>()
-        val current = StringBuilder()
-        var activeFence: String? = null
-        val lines = text.split("\n")
-        var i = 0
-        while (i < lines.size) {
-            val line = lines[i]
-            val trimmed = line.trimStart()
-            if (activeFence == null) {
-                if (trimmed.startsWith("```")) {
-                    activeFence = "```"
-                } else if (trimmed.startsWith("~~~")) {
-                    activeFence = "~~~"
-                }
-            } else if (trimmed.startsWith(activeFence)) {
-                activeFence = null
-            }
-
-            if (activeFence == null && line.isEmpty() && i > 0 && current.isNotEmpty()) {
-                result.add(current.toString())
-                current.clear()
-                i++
-                continue
-            }
-
-            if (current.isNotEmpty()) {
-                current.append('\n')
-            }
-            current.append(line)
-            i++
-        }
-        if (current.isNotEmpty() || result.isEmpty()) {
-            result.add(current.toString())
-        }
-        return result
-    }
-
-    fun toggleToolCard(state: AgydUiState, cardId: String): AgydUiState {
-        val updated = state.timeline.map { item ->
-            if (item is ChatTimelineItem.ToolCard && item.id == cardId) {
-                item.copy(expanded = !item.expanded)
-            } else {
-                item
-            }
-        }
-        val updatedRemote = state.remoteTimeline.map { item ->
-            if (item is ChatTimelineItem.ToolCard && item.id == cardId) {
-                item.copy(expanded = !item.expanded)
-            } else {
-                item
-            }
-        }
-        return state.copy(timeline = updated, remoteTimeline = updatedRemote)
-    }
-
-    fun toggleThinkingBlock(state: AgydUiState, blockId: String): AgydUiState {
-        val updated = state.timeline.map { item ->
-            if (item is ChatTimelineItem.ThinkingBlock && item.id == blockId) {
-                item.copy(expanded = !item.expanded)
-            } else {
-                item
-            }
-        }
-        val updatedRemote = state.remoteTimeline.map { item ->
-            if (item is ChatTimelineItem.ThinkingBlock && item.id == blockId) {
-                item.copy(expanded = !item.expanded)
-            } else {
-                item
-            }
-        }
-        return state.copy(timeline = updated, remoteTimeline = updatedRemote)
-    }
-}
 
 class AgydViewModel(
     private val preferencesRepository: AppPreferencesRepository,
@@ -2323,6 +97,7 @@ class AgydViewModel(
     private var initialRouteResolved = false
     private var bootstrapStarted = false
     private var keepAliveAppliedOnce = false
+    private var localPromptDispatchInFlight = false
     private var reconnectJob: kotlinx.coroutines.Job? = null
     private var remotePollJob: kotlinx.coroutines.Job? = null
     private var remoteSessionsJob: kotlinx.coroutines.Job? = null
@@ -2384,6 +159,7 @@ class AgydViewModel(
     private val appliedPreferredConfigSessions = mutableSetOf<String>()
     private var modelProbeAttemptedThisConnection = false
     private var activePolicyMode: RiskPolicyMode = RiskPolicyMode.ASK
+    private var activeDaemonEndpointMode: DaemonEndpointMode = DaemonEndpointMode.ON_DEVICE
     private val sessionPolicyModes = mutableMapOf<String, RiskPolicyMode>()
     private var suppressAutoQueueDrain = false
     private var pendingImmediateLocalPrompt: QueuedFollowUpPrompt? = null
@@ -2443,7 +219,7 @@ class AgydViewModel(
             preferencesRepository.preferencesFlow.collect { prefs ->
                 val isFirstEmission = !initialRouteResolved
                 initialRouteResolved = true
-                val effectivePrefs = prefs.copy(riskPolicyMode = activePolicyMode)
+                val effectivePrefs = prefs.copy(riskPolicyMode = activePolicyMode, daemonEndpointMode = activeDaemonEndpointMode)
                 _state.update { cur ->
                     val dest = if (isFirstEmission && effectivePrefs.onboardingCompleted && cur.destination == AppDestination.ONBOARDING) {
                         AppDestination.CHAT
@@ -2521,6 +297,12 @@ class AgydViewModel(
                             _effects.tryEmit(AgydEffect.ShareDiagnostics(event.jsonPayload))
                         }
                     }
+                    is DaemonEvent.WorkspaceMkdirResult -> {
+                        _state.update { AgydReducer.reduceDaemonEvent(it, event) }
+                        if (event.ok && !event.path.isNullOrBlank()) {
+                            dispatch(AgydIntent.BrowseDirectory(event.path))
+                        }
+                    }
                     is DaemonEvent.Connected -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
@@ -2557,6 +339,7 @@ class AgydViewModel(
                         }
                     }
                     is DaemonEvent.Disconnected -> {
+                        localPromptDispatchInFlight = false
                         appliedPreferredConfigSessions.clear()
                         inFlightLocalLoadSessionIds.clear()
                         modelProbeAttemptedThisConnection = false
@@ -2595,6 +378,9 @@ class AgydViewModel(
                         }
                     }
                     else -> {
+                        if (event is DaemonEvent.TurnStatusUpdated || event is DaemonEvent.ErrorNotice) {
+                            localPromptDispatchInFlight = false
+                        }
                         if (event is DaemonEvent.SessionLoadCompleted) {
                             inFlightLocalLoadSessionIds.remove(event.sessionId)
                         }
@@ -2843,6 +629,172 @@ class AgydViewModel(
                     remotePollJob?.cancel()
                     remotePollJob = null
                 }
+            }
+            is AgydIntent.SetDaemonEndpointMode -> scope.launch {
+                val cur = _state.value
+                val targetMode = intent.mode
+                val modeChanged = cur.preferences.daemonEndpointMode != targetMode
+                if (cur.controlMode != ControlMode.LOCAL) {
+                    _state.update { it.copy(controlMode = ControlMode.LOCAL, remoteError = null) }
+                    if (!hasAnyActiveRemoteWork(_state.value)) {
+                        remotePollJob?.cancel()
+                        remotePollJob = null
+                    }
+                }
+                if (modeChanged) {
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    streamBatcher.flushNow()
+                    wsClient.disconnect()
+                    wsClient.resetSequenceState()
+                    localPromptDispatchInFlight = false
+                    appliedPreferredConfigSessions.clear()
+                    inFlightLocalLoadSessionIds.clear()
+                    modelProbeAttemptedThisConnection = false
+                    activeDaemonEndpointMode = targetMode
+                    preferencesRepository.setDaemonEndpointMode(targetMode)
+                    _state.update { st ->
+                        st.copy(
+                            preferences = st.preferences.copy(daemonEndpointMode = targetMode),
+                            contextWindow = null,
+                            turnUsage = null,
+                            sessionUsage = null,
+                            workspaceArtifacts = emptyList(),
+                            mentionEntries = emptyList(),
+                            browsingChildDirs = emptyList(),
+                            isLoadingArtifacts = false,
+                            isLoadingMentions = false,
+                            isLoadingBrowserDirs = false,
+                            connectionState = DaemonConnectionState.DISCONNECTED,
+                            sessions = emptyList(),
+                            sessionTimelines = emptyMap(),
+                            timeline = emptyList(),
+                            currentSessionId = null,
+                            awaitingNewSessionId = false,
+                            loadingLocalSessionId = null,
+                            isLoadingLocalSessions = false,
+                            activeTurn = ActiveTurnStatus(),
+                            modelPhase = ModelActivityPhase.IDLE,
+                            activeToolTitle = null,
+                            pendingApprovals = emptyList(),
+                            bannerMessage = null
+                        )
+                    }
+                    dispatch(AgydIntent.StartAndConnectDaemon)
+                } else if (_state.value.connectionState == DaemonConnectionState.DISCONNECTED) {
+                    dispatch(AgydIntent.StartAndConnectDaemon)
+                }
+            }
+            is AgydIntent.SaveRemoteDaemonConfig -> scope.launch {
+                preferencesRepository.setRemoteDaemonConfig(
+                    url = intent.url,
+                    token = intent.token,
+                    workDir = intent.workDir
+                )
+                _state.update { st ->
+                    st.copy(
+                        preferences = st.preferences.copy(
+                            remoteDaemonUrl = intent.url.trim(),
+                            remoteDaemonToken = intent.token.trim(),
+                            remoteDaemonWorkDir = intent.workDir.trim()
+                        ),
+                        remoteDaemonTestStatus = null
+                    )
+                }
+                if (_state.value.preferences.isRemotePcDaemon) {
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    wsClient.disconnect()
+                    wsClient.resetSequenceState()
+                    _state.update { it.copy(connectionState = DaemonConnectionState.DISCONNECTED, bannerMessage = null) }
+                    dispatch(AgydIntent.StartAndConnectDaemon)
+                }
+            }
+            is AgydIntent.ApplyRemotePairingUri -> scope.launch {
+                val parsed = parseRemotePairingUri(intent.rawUri)
+                if (parsed == null) {
+                    _state.update {
+                        it.copy(
+                            remoteDaemonTestStatus = "配对二维码格式无效（需要 agyd://pair?url=...&token=...）",
+                            bannerMessage = "配对二维码格式无效"
+                        )
+                    }
+                    return@launch
+                }
+                val (pairUrl, pairToken, pairWorkDir) = parsed
+                preferencesRepository.setRemoteDaemonConfig(
+                    url = pairUrl,
+                    token = pairToken,
+                    workDir = pairWorkDir
+                )
+                if (intent.autoSwitchToRemotePc) {
+                    activeDaemonEndpointMode = DaemonEndpointMode.REMOTE_PC
+                    preferencesRepository.setDaemonEndpointMode(DaemonEndpointMode.REMOTE_PC)
+                }
+                reconnectJob?.cancel()
+                reconnectJob = null
+                streamBatcher.flushNow()
+                wsClient.disconnect()
+                wsClient.resetSequenceState()
+                localPromptDispatchInFlight = false
+                appliedPreferredConfigSessions.clear()
+                inFlightLocalLoadSessionIds.clear()
+                modelProbeAttemptedThisConnection = false
+                _state.update { st ->
+                    st.copy(
+                        controlMode = if (intent.autoSwitchToRemotePc) ControlMode.LOCAL else st.controlMode,
+                        destination = if (intent.autoSwitchToRemotePc) AppDestination.CHAT else st.destination,
+                        preferences = st.preferences.copy(
+                            daemonEndpointMode = if (intent.autoSwitchToRemotePc) DaemonEndpointMode.REMOTE_PC else st.preferences.daemonEndpointMode,
+                            remoteDaemonUrl = pairUrl,
+                            remoteDaemonToken = pairToken,
+                            remoteDaemonWorkDir = pairWorkDir
+                        ),
+                        connectionState = DaemonConnectionState.DISCONNECTED,
+                        sessions = emptyList(),
+                        sessionTimelines = emptyMap(),
+                        timeline = emptyList(),
+                        currentSessionId = null,
+                        awaitingNewSessionId = false,
+                        loadingLocalSessionId = null,
+                        isLoadingLocalSessions = false,
+                        activeTurn = ActiveTurnStatus(),
+                        modelPhase = ModelActivityPhase.IDLE,
+                        activeToolTitle = null,
+                        pendingApprovals = emptyList(),
+                        remoteDaemonTestStatus = "扫码配对成功，正在连接...",
+                        bannerMessage = null
+                    )
+                }
+                dispatch(AgydIntent.StartAndConnectDaemon)
+            }
+            is AgydIntent.TestRemoteDaemonConnection -> scope.launch {
+                _state.update {
+                    it.copy(isTestingRemoteDaemon = true, remoteDaemonTestStatus = "正在测试连接...")
+                }
+                val res = wsClient.probeRemoteDaemonStatus(
+                    rawUrl = intent.url,
+                    bearerToken = intent.token,
+                    timeoutMs = 5_000L
+                )
+                res.fold(
+                    onSuccess = { hello ->
+                        _state.update {
+                            it.copy(
+                                isTestingRemoteDaemon = false,
+                                remoteDaemonTestStatus = "连接成功 · agyd v${hello.daemonVersion} (协议 v${hello.daemonProtocolVersion})"
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _state.update {
+                            it.copy(
+                                isTestingRemoteDaemon = false,
+                                remoteDaemonTestStatus = "连接失败：${err.message ?: "未知错误"}"
+                            )
+                        }
+                    }
+                )
             }
             AgydIntent.RefreshRemoteInstances -> refreshRemoteInstances()
             is AgydIntent.SelectRemoteInstance -> {
@@ -3125,7 +1077,7 @@ class AgydViewModel(
             is AgydIntent.SelectSession -> scope.launch {
                 streamBatcher.flushNow()
                 var needsLoad = false
-                var targetWorkDir = _state.value.preferences.workDir
+                var targetWorkDir = _state.value.preferences.effectiveLocalWorkDir
                 val targetMode = sessionPolicyModes[intent.sessionId] ?: RiskPolicyMode.ASK
                 activePolicyMode = targetMode
                 _state.update { cur ->
@@ -3142,7 +1094,7 @@ class AgydViewModel(
                         .firstOrNull { it.sessionId == intent.sessionId }
                         ?.workDir
                         ?.takeIf { it.isNotBlank() }
-                        ?: cur.preferences.workDir
+                        ?: cur.preferences.effectiveLocalWorkDir
                     val isTargetTurnActive = cur.activeTurn.isActive &&
                         cur.activeTurn.sessionId == intent.sessionId
                     cur.copy(
@@ -3179,9 +1131,8 @@ class AgydViewModel(
                             if (it.loadingLocalSessionId == intent.sessionId) it.copy(loadingLocalSessionId = null) else it
                         }
                     }
-                } else {
-                    wsClient.requestSessionUsage(intent.sessionId)
                 }
+                wsClient.requestSessionUsage(intent.sessionId)
             }
             AgydIntent.NewSession -> {
                 if (_state.value.controlMode == ControlMode.REMOTE) {
@@ -3363,8 +1314,20 @@ class AgydViewModel(
                 val touchedPaths = cur.timeline
                     .filterIsInstance<ChatTimelineItem.ToolCard>()
                     .flatMap { it.locations }
+                val sessionWd = cur.currentSessionId?.let { sid ->
+                    cur.sessions.firstOrNull { it.sessionId == sid }?.workDir?.takeIf { it.isNotBlank() }
+                }
+                if (cur.preferences.isRemotePcDaemon) {
+                    val remoteWd = sessionWd ?: cur.preferences.remoteDaemonWorkDir.takeIf { it.isNotBlank() }
+                    val sent = wsClient.requestWorkspaceList(remoteWd, touchedPaths)
+                    if (sent == null) {
+                        _state.update { it.copy(isLoadingArtifacts = false) }
+                    }
+                    return@launch
+                }
+                val localWd = sessionWd ?: cur.preferences.workDir
                 val items = runCatching {
-                    runtimeManager.listWorkspaceArtifacts(cur.preferences.workDir, touchedPaths)
+                    runtimeManager.listWorkspaceArtifacts(localWd, touchedPaths)
                 }.getOrDefault(emptyList())
                 _state.update { latest ->
                     if (latest.currentSessionId != targetSessionId) latest
@@ -3612,8 +1575,9 @@ class AgydViewModel(
                 if (rawText.isEmpty() && attachments.isEmpty()) return
 
                 // Local `agy acp --stdio` runs one prompt per turn; enqueue follow-up prompts
-                // while a turn is active and auto-dispatch them as soon as the turn finishes.
-                if (cur.activeTurn.isActive) {
+                // while a turn is active (or a prompt dispatch is in flight awaiting TurnStatusUpdated)
+                // and auto-dispatch them as soon as the turn finishes.
+                if (cur.activeTurn.isActive || localPromptDispatchInFlight) {
                     val queued = QueuedFollowUpPrompt(
                         id = "q-${UUID.randomUUID()}",
                         text = rawText,
@@ -3653,7 +1617,7 @@ class AgydViewModel(
                 val cur = _state.value
                 if (cur.controlMode == ControlMode.REMOTE) {
                     sendRemotePrompt(overrideText = cleaned, overrideAttachments = emptyList(), forceImmediate = true)
-                } else if (cur.activeTurn.isActive) {
+                } else if (cur.activeTurn.isActive || localPromptDispatchInFlight) {
                     val queued = QueuedFollowUpPrompt(
                         id = "q-${UUID.randomUUID()}",
                         text = cleaned,
@@ -3682,7 +1646,7 @@ class AgydViewModel(
                         overrideAttachments = emptyList(),
                         forceImmediate = !intent.queueIfBusy
                     )
-                } else if (cur.activeTurn.isActive && intent.queueIfBusy) {
+                } else if ((cur.activeTurn.isActive || localPromptDispatchInFlight) && intent.queueIfBusy) {
                     val queued = QueuedFollowUpPrompt(
                         id = "q-${UUID.randomUUID()}",
                         text = cleaned,
@@ -3960,6 +1924,42 @@ class AgydViewModel(
 
             AgydIntent.StartAndConnectDaemon -> scope.launch {
                 if (_state.value.connectionState == DaemonConnectionState.CONNECTED) return@launch
+                val prefs = _state.value.preferences
+                if (prefs.isRemotePcDaemon) {
+                    if (prefs.remoteDaemonUrl.isBlank() || prefs.remoteDaemonToken.isBlank()) {
+                        _state.update {
+                            it.copy(
+                                connectionState = DaemonConnectionState.DISCONNECTED,
+                                isLoadingLocalSessions = false,
+                                loadingLocalSessionId = null,
+                                bannerMessage = "请先在「设置 → 远程 PC 节点」填写 WebSocket 地址与 Token"
+                            )
+                        }
+                        return@launch
+                    }
+                    _state.update {
+                        it.copy(
+                            connectionState = DaemonConnectionState.CONNECTING,
+                            isLoadingLocalSessions = it.sessions.isEmpty(),
+                            bannerMessage = null
+                        )
+                    }
+                    wsClient.connectRemote(
+                        rawUrl = prefs.remoteDaemonUrl,
+                        bearerToken = prefs.remoteDaemonToken
+                    ).onFailure { err ->
+                        _state.update {
+                            it.copy(
+                                connectionState = DaemonConnectionState.DISCONNECTED,
+                                isLoadingLocalSessions = false,
+                                loadingLocalSessionId = null,
+                                bannerMessage = "远程 PC 连接失败：${err.message}"
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
                 _state.update {
                     it.copy(
                         connectionState = DaemonConnectionState.CONNECTING,
@@ -4097,8 +2097,17 @@ class AgydViewModel(
             is AgydIntent.SetTopBarProgressiveBlur -> scope.launch { preferencesRepository.setTopBarProgressiveBlur(intent.enabled) }
             is AgydIntent.SetGlassRefraction -> scope.launch { preferencesRepository.setGlassRefractionEnabled(intent.enabled) }
             is AgydIntent.SetWorkDir -> scope.launch {
+                val curPrefs = _state.value.preferences
                 val normalized = normalizeWorkDirPath(intent.path)
-                val check = runtimeManager.ensureWorkDirExists(normalized, _state.value.preferences.tmpDir)
+                if (curPrefs.isRemotePcDaemon) {
+                    preferencesRepository.setRemoteDaemonConfig(curPrefs.remoteDaemonUrl, curPrefs.remoteDaemonToken, normalized)
+                    preferencesRepository.addWorkDir(normalized, selectAfterAdd = false)
+                    _state.update { it.copy(preferences = it.preferences.copy(remoteDaemonWorkDir = normalized)) }
+                    dispatch(AgydIntent.RefreshMentionFiles)
+                    dispatch(AgydIntent.RefreshWorkspaceArtifacts)
+                    return@launch
+                }
+                val check = runtimeManager.ensureWorkDirExists(normalized, curPrefs.tmpDir)
                 check.onSuccess { validPath ->
                     preferencesRepository.setWorkDir(validPath)
                     dispatch(AgydIntent.RefreshMentionFiles)
@@ -4107,8 +2116,19 @@ class AgydViewModel(
                 }
             }
             is AgydIntent.AddWorkDir -> scope.launch {
+                val curPrefs = _state.value.preferences
                 val normalized = normalizeWorkDirPath(intent.path)
-                val check = runtimeManager.ensureWorkDirExists(normalized, _state.value.preferences.tmpDir)
+                if (curPrefs.isRemotePcDaemon) {
+                    preferencesRepository.addWorkDir(normalized, selectAfterAdd = false)
+                    if (intent.selectImmediately) {
+                        preferencesRepository.setRemoteDaemonConfig(curPrefs.remoteDaemonUrl, curPrefs.remoteDaemonToken, normalized)
+                        _state.update { it.copy(preferences = it.preferences.copy(remoteDaemonWorkDir = normalized)) }
+                        dispatch(AgydIntent.RefreshMentionFiles)
+                        dispatch(AgydIntent.RefreshWorkspaceArtifacts)
+                    }
+                    return@launch
+                }
+                val check = runtimeManager.ensureWorkDirExists(normalized, curPrefs.tmpDir)
                 check.onSuccess { validPath ->
                     preferencesRepository.addWorkDir(validPath, selectAfterAdd = intent.selectImmediately)
                     if (intent.selectImmediately) {
@@ -4130,42 +2150,53 @@ class AgydViewModel(
                 preferencesRepository.removeWorkDir(intent.path)
             }
             is AgydIntent.BrowseDirectory -> scope.launch {
+                if (_state.value.preferences.isRemotePcDaemon) {
+                    val target = intent.path.trim()
+                    _state.update { it.copy(browsingDirPath = target, isLoadingBrowserDirs = true) }
+                    if (wsClient.requestWorkspaceDirs(target.ifBlank { null }) == null) {
+                        _state.update { it.copy(isLoadingBrowserDirs = false, bannerMessage = "远程 PC 未连接，无法浏览目录") }
+                    }
+                    return@launch
+                }
                 val target = intent.path.trim().let { if (it.length > 1) it.trimEnd('/') else it }.ifBlank { "/" }
                 _state.update { it.copy(browsingDirPath = target, isLoadingBrowserDirs = true) }
                 val children = runCatching { runtimeManager.listChildDirectories(target) }.getOrDefault(emptyList())
-                _state.update {
-                    it.copy(
-                        browsingDirPath = target,
-                        browsingChildDirs = children,
-                        isLoadingBrowserDirs = false
-                    )
-                }
+                _state.update { it.copy(browsingDirPath = target, browsingChildDirs = children, isLoadingBrowserDirs = false) }
             }
             is AgydIntent.CreateSubdirectoryAndBrowse -> scope.launch {
-                val res = runtimeManager.createSubdirectory(
-                    parentPath = intent.parentPath,
-                    folderName = intent.folderName,
-                    tmpDir = _state.value.preferences.tmpDir
-                )
-                res.onSuccess { newDir ->
-                    dispatch(AgydIntent.BrowseDirectory(newDir))
-                }.onFailure { err ->
-                    _state.update { it.copy(bannerMessage = err.message ?: "新建文件夹失败") }
+                if (_state.value.preferences.isRemotePcDaemon) {
+                    if (wsClient.requestWorkspaceMkdir(intent.parentPath, intent.folderName) == null) {
+                        _state.update { it.copy(bannerMessage = "远程 PC 未连接，无法新建文件夹") }
+                    }
+                    return@launch
                 }
+                val res = runtimeManager.createSubdirectory(intent.parentPath, intent.folderName, _state.value.preferences.tmpDir)
+                res.onSuccess { dispatch(AgydIntent.BrowseDirectory(it)) }
+                    .onFailure { err -> _state.update { it.copy(bannerMessage = err.message ?: "新建文件夹失败") } }
             }
             is AgydIntent.ToggleWorkDirGroupCollapsed -> scope.launch {
                 preferencesRepository.toggleWorkDirGroupCollapsed(intent.groupKey)
             }
             is AgydIntent.NewSessionInWorkDir -> scope.launch {
+                val curPrefs = _state.value.preferences
+                if (curPrefs.isRemotePcDaemon) {
+                    val raw = intent.workDir.trim().ifBlank { curPrefs.remoteDaemonWorkDir }
+                    if (raw.isNotBlank()) {
+                        val norm = normalizeWorkDirPath(raw)
+                        preferencesRepository.setRemoteDaemonConfig(curPrefs.remoteDaemonUrl, curPrefs.remoteDaemonToken, norm)
+                        _state.update { it.copy(preferences = it.preferences.copy(remoteDaemonWorkDir = norm)) }
+                    }
+                    dispatch(AgydIntent.NewSession)
+                    dispatch(AgydIntent.RefreshMentionFiles)
+                    return@launch
+                }
                 val targetDir = normalizeWorkDirPath(intent.workDir.ifBlank { DEFAULT_WORK_DIR })
-                val check = runtimeManager.ensureWorkDirExists(targetDir, _state.value.preferences.tmpDir)
+                val check = runtimeManager.ensureWorkDirExists(targetDir, curPrefs.tmpDir)
                 check.onSuccess { validPath ->
                     preferencesRepository.setWorkDir(validPath)
                     dispatch(AgydIntent.NewSession)
                     dispatch(AgydIntent.RefreshMentionFiles)
-                }.onFailure { err ->
-                    _state.update { it.copy(bannerMessage = err.message ?: "切换工作目录失败") }
-                }
+                }.onFailure { err -> _state.update { it.copy(bannerMessage = err.message ?: "切换工作目录失败") } }
             }
             AgydIntent.RefreshExtensions -> scope.launch {
                 val prefs = _state.value.preferences
@@ -4239,10 +2270,21 @@ class AgydViewModel(
                 }
             }
             AgydIntent.RefreshMentionFiles -> scope.launch {
-                val workDir = _state.value.preferences.workDir
+                val cur = _state.value
+                val sessionWd = cur.currentSessionId?.let { sid ->
+                    cur.sessions.firstOrNull { it.sessionId == sid }?.workDir?.takeIf { it.isNotBlank() }
+                }
+                if (cur.preferences.isRemotePcDaemon) {
+                    val remoteWd = sessionWd ?: cur.preferences.remoteDaemonWorkDir.takeIf { it.isNotBlank() }
+                    _state.update { it.copy(isLoadingMentions = true) }
+                    if (wsClient.requestWorkspaceList(remoteWd) == null) {
+                        _state.update { it.copy(isLoadingMentions = false) }
+                    }
+                    return@launch
+                }
+                val localWd = sessionWd ?: cur.preferences.workDir
                 _state.update { it.copy(isLoadingMentions = true) }
-                val entries = runCatching { runtimeManager.listMentionableWorkspaceFiles(workDir) }
-                    .getOrDefault(emptyList())
+                val entries = runCatching { runtimeManager.listMentionableWorkspaceFiles(localWd) }.getOrDefault(emptyList())
                 _state.update { it.copy(mentionEntries = entries, isLoadingMentions = false) }
             }
             is AgydIntent.SetDropTargetMode -> scope.launch { preferencesRepository.setDropTargetMode(intent.mode) }
@@ -4679,6 +2721,18 @@ class AgydViewModel(
             prewarmRemoteInBackground()
         }
         scope.launch {
+            if (prefs.isRemotePcDaemon) {
+                if (prefs.onboardingCompleted &&
+                    prefs.remoteDaemonUrl.isNotBlank() &&
+                    prefs.remoteDaemonToken.isNotBlank() &&
+                    _state.value.connectionState == DaemonConnectionState.DISCONNECTED
+                ) {
+                    dispatch(AgydIntent.StartAndConnectDaemon)
+                } else {
+                    _state.update { it.copy(isLoadingLocalSessions = false) }
+                }
+                return@launch
+            }
             val root = runtimeManager.checkRootAndMountMaster()
             _state.update { it.copy(rootCheck = root) }
             if (!root.hasRoot) {
@@ -4753,11 +2807,30 @@ class AgydViewModel(
                 val cur = _state.value
                 if (cur.connectionState == DaemonConnectionState.CONNECTED) return@launch
                 if (!cur.preferences.onboardingCompleted) return@launch
-                val probe = wsClient.probeRunningDaemonStatus(timeoutMs = 1_500L)
-                if (probe.isSuccess) {
-                    _state.update { it.copy(connectionState = DaemonConnectionState.CONNECTING) }
-                    wsClient.connect()
-                    return@launch
+                if (cur.preferences.isRemotePcDaemon) {
+                    if (cur.preferences.remoteDaemonUrl.isBlank() || cur.preferences.remoteDaemonToken.isBlank()) {
+                        return@launch
+                    }
+                    val probe = wsClient.probeRemoteDaemonStatus(
+                        rawUrl = cur.preferences.remoteDaemonUrl,
+                        bearerToken = cur.preferences.remoteDaemonToken,
+                        timeoutMs = 3_000L
+                    )
+                    if (probe.isSuccess) {
+                        _state.update { it.copy(connectionState = DaemonConnectionState.CONNECTING) }
+                        wsClient.connectRemote(
+                            rawUrl = cur.preferences.remoteDaemonUrl,
+                            bearerToken = cur.preferences.remoteDaemonToken
+                        )
+                        return@launch
+                    }
+                } else {
+                    val probe = wsClient.probeRunningDaemonStatus(timeoutMs = 1_500L)
+                    if (probe.isSuccess) {
+                        _state.update { it.copy(connectionState = DaemonConnectionState.CONNECTING) }
+                        wsClient.connect()
+                        return@launch
+                    }
                 }
             }
         }
@@ -5794,13 +3867,33 @@ class AgydViewModel(
     ) {
         scope.launch {
             val curState = _state.value
-            val cleanedPath = AntigravityRemoteClient.decodeFileUriToPath(path).trim()
-            val resolvedPath = if (cleanedPath.startsWith("/") || (cleanedPath.length >= 2 && cleanedPath[1] == ':')) {
-                cleanedPath
+            val sessionWd = curState.currentSessionId?.let { sid ->
+                curState.sessions.firstOrNull { it.sessionId == sid }?.workDir?.takeIf { it.isNotBlank() }
+            }
+            val fallbackWd = if (curState.preferences.isRemotePcDaemon) {
+                curState.preferences.remoteDaemonWorkDir
             } else {
-                // Prefer matching an absolute path already seen in the current session's tool cards,
-                // then active session's workDir, then global preferences.workDir.
-                val fromToolCard = curState.timeline
+                curState.preferences.workDir
+            }
+            val effectiveWd = (sessionWd ?: fallbackWd).trim()
+            val cleanedPath = AntigravityRemoteClient.decodeFileUriToPath(path).trim()
+            val isAbsPath = cleanedPath.startsWith("/") ||
+                io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(cleanedPath)
+            val resolvedPath = if (isAbsPath) {
+                if (io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(cleanedPath)) {
+                    io.github.comicfly.agyd.data.prefs.normalizeWorkDirPath(cleanedPath)
+                } else cleanedPath
+            } else {
+                val normRel = cleanedPath.replace('\\', '/').trimStart('/')
+                // 1. Prefer an exact match from currently loaded workspace artifacts.
+                val fromArtifact = curState.workspaceArtifacts.firstOrNull { item ->
+                    val itemNorm = item.path.replace('\\', '/')
+                    item.name.replace('\\', '/').equals(normRel, ignoreCase = true) ||
+                        itemNorm.endsWith("/$normRel", ignoreCase = true) ||
+                        itemNorm.substringAfterLast('/').equals(normRel, ignoreCase = true)
+                }?.path
+                // 2. Otherwise match an absolute path seen in the current session's tool cards (Unix or Windows).
+                val fromToolCard = fromArtifact ?: curState.timeline
                     .filterIsInstance<ChatTimelineItem.ToolCard>()
                     .asReversed()
                     .firstNotNullOfOrNull { card ->
@@ -5808,20 +3901,28 @@ class AgydViewModel(
                             card.fileEditPath?.let { add(it) }
                             addAll(card.locations)
                         }
-                        cands.map { AntigravityRemoteClient.decodeFileUriToPath(it) }
+                        cands.map { AntigravityRemoteClient.decodeFileUriToPath(it).trim() }
                             .firstOrNull { cand ->
-                                cand.startsWith("/") &&
-                                    (cand.endsWith("/$cleanedPath") || cand.substringAfterLast('/') == cleanedPath)
+                                val candAbs = cand.startsWith("/") ||
+                                    io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(cand)
+                                if (!candAbs) return@firstOrNull false
+                                val candNorm = cand.replace('\\', '/')
+                                candNorm.endsWith("/$normRel", ignoreCase = true) ||
+                                    candNorm.substringAfterLast('/').equals(normRel, ignoreCase = true)
                             }
                     }
                 if (fromToolCard != null) {
-                    fromToolCard
+                    if (io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(fromToolCard)) {
+                        io.github.comicfly.agyd.data.prefs.normalizeWorkDirPath(fromToolCard)
+                    } else fromToolCard
                 } else {
-                    val sessionWd = curState.currentSessionId?.let { sid ->
-                        curState.sessions.firstOrNull { it.sessionId == sid }?.workDir?.takeIf { it.isNotBlank() }
-                    }
-                    val wd = (sessionWd ?: curState.preferences.workDir).trimEnd('/')
-                    if (wd.isNotBlank()) "$wd/$cleanedPath" else cleanedPath
+                    val wd = effectiveWd.trimEnd('/', '\\')
+                    if (wd.isNotBlank()) {
+                        val isWin = io.github.comicfly.agyd.data.prefs.isWindowsDrivePath(wd) || wd.contains('\\')
+                        val sep = if (isWin) "\\" else "/"
+                        val relJoined = if (isWin) normRel.replace('/', '\\') else normRel
+                        "$wd$sep$relJoined"
+                    } else cleanedPath
                 }
             }
             previewBackgroundJob?.cancel()
@@ -5850,6 +3951,16 @@ class AgydViewModel(
                     previewIsLiveRefreshing = false,
                     previewLastUpdatedAtMs = null
                 )
+            }
+            if (curState.preferences.isRemotePcDaemon) {
+                val sent = wsClient.requestWorkspaceRead(
+                    path = resolvedPath,
+                    workDir = effectiveWd.takeIf { it.isNotBlank() }
+                )
+                if (sent == null) {
+                    _state.update { it.copy(previewArtifactContent = "读取失败：远程 PC 节点未连接") }
+                }
+                return@launch
             }
             if (isImage) {
                 val bytes = runCatching {
@@ -6754,11 +4865,14 @@ class AgydViewModel(
         val sent = wsClient.sendPromptText(
             sessionId = targetSessionId,
             text = promptToSend,
-            workDir = cur.preferences.workDir,
+            workDir = cur.preferences.effectiveLocalWorkDir,
             model = desiredModel,
             thoughtLevel = desiredThought
         )
-        if (!sent) {
+        if (sent) {
+            localPromptDispatchInFlight = true
+        } else {
+            localPromptDispatchInFlight = false
             fun markFailed(list: List<ChatTimelineItem>): List<ChatTimelineItem> = list.map { item ->
                 if (item is ChatTimelineItem.UserParagraph && item.id == localBubbleId) {
                     item.copy(
@@ -7772,9 +5886,11 @@ class AgydViewModel(
 
             val prefs = _state.value.preferences
             val today = LocalDate.now()
-            val localDaysRef = AtomicReference<Map<String, DailyTokenBucket>>(emptyMap())
+            val localBySessionRef = AtomicReference<Map<String, Map<String, DailyTokenBucket>>>(emptyMap())
             val localScannedRef = AtomicInteger(0)
-            val remoteDaysRef = AtomicReference<Map<String, DailyTokenBucket>>(emptyMap())
+            val remotePcBySessionRef = AtomicReference<Map<String, Map<String, DailyTokenBucket>>>(emptyMap())
+            val remotePcScannedRef = AtomicInteger(0)
+            val remoteBySessionRef = AtomicReference<Map<String, Map<String, DailyTokenBucket>>>(emptyMap())
             val remoteScannedRef = AtomicInteger(0)
             val lastUiEmitMs = AtomicLong(0L)
 
@@ -7787,7 +5903,6 @@ class AgydViewModel(
                 if (tokenHeatmapRequestSeq.get() != reqSeq) return
                 val now = System.currentTimeMillis()
                 if (!finalizing && !forceEmit && (now - lastUiEmitMs.get()) < 450L) {
-                    // Only refresh lightweight progress text without rebuilding summary & canvas
                     if (progressText != null) {
                         _state.update { cur ->
                             if (tokenHeatmapRequestSeq.get() != reqSeq ||
@@ -7799,18 +5914,24 @@ class AgydViewModel(
                     return
                 }
                 lastUiEmitMs.set(now)
-                val combinedMaps = buildList {
+                val combinedSessionMaps = buildList {
                     if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) {
-                        localDaysRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
+                        localBySessionRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                    if (source == TokenHeatmapSource.REMOTE_PC || source == TokenHeatmapSource.ALL) {
+                        remotePcBySessionRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
                     }
                     if (source == TokenHeatmapSource.REMOTE || source == TokenHeatmapSource.ALL) {
-                        remoteDaysRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
+                        remoteBySessionRef.get().takeIf { it.isNotEmpty() }?.let { add(it) }
                     }
                 }
-                val totalScanned =
-                    (if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) localScannedRef.get() else 0) +
-                        (if (source == TokenHeatmapSource.REMOTE || source == TokenHeatmapSource.ALL) remoteScannedRef.get() else 0)
-                val merged = TokenHeatmapAggregator.mergeDailyBucketMaps(combinedMaps)
+                val (merged, dedupedSessionCount) = TokenHeatmapAggregator.mergeSessionBucketMapsDeduplicated(combinedSessionMaps)
+                val totalScanned = when (source) {
+                    TokenHeatmapSource.LOCAL -> localScannedRef.get().coerceAtLeast(dedupedSessionCount)
+                    TokenHeatmapSource.REMOTE_PC -> remotePcScannedRef.get().coerceAtLeast(dedupedSessionCount)
+                    TokenHeatmapSource.REMOTE -> remoteScannedRef.get().coerceAtLeast(dedupedSessionCount)
+                    TokenHeatmapSource.ALL -> dedupedSessionCount
+                }
                 val failedWithNoData = finalizing && errorText != null && merged.isEmpty()
                 val summary = if (failedWithNoData) {
                     null
@@ -7844,6 +5965,7 @@ class AgydViewModel(
             }
 
             val errors = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val hasRemotePcConfig = prefs.remoteDaemonUrl.isNotBlank() && prefs.remoteDaemonToken.isNotBlank()
             try {
                 coroutineScope {
                     val localDeferred = if (source == TokenHeatmapSource.LOCAL || source == TokenHeatmapSource.ALL) {
@@ -7853,17 +5975,43 @@ class AgydViewModel(
                                 rangeDays = range.days,
                                 forceRescan = force
                             ).onSuccess { scan ->
-                                localDaysRef.set(scan.daysByIso)
+                                localBySessionRef.set(scan.bySession)
                                 localScannedRef.set(scan.scannedSessions)
                                 if (source == TokenHeatmapSource.ALL) {
                                     emitSummary(
                                         finalizing = false,
-                                        progressText = "本地已就绪，同步远程中…",
+                                        progressText = "本机已就绪，同步远程中…",
                                         forceEmit = true
                                     )
                                 }
                             }.onFailure { err ->
-                                errors += (err.message ?: "无法读取本地会话记录")
+                                errors += (err.message ?: "无法读取本机会话记录")
+                            }
+                        }
+                    } else null
+
+                    val remotePcDeferred = if (source == TokenHeatmapSource.REMOTE_PC || (source == TokenHeatmapSource.ALL && hasRemotePcConfig)) {
+                        async(Dispatchers.IO) {
+                            if (!hasRemotePcConfig) {
+                                errors += "尚未配对远程 PC"
+                            } else {
+                                wsClient.fetchRemotePcTokenHeatmap(
+                                    rawUrl = prefs.remoteDaemonUrl,
+                                    bearerToken = prefs.remoteDaemonToken,
+                                    rangeDays = range.days
+                                ).onSuccess { (bySession, count) ->
+                                    remotePcBySessionRef.set(bySession)
+                                    remotePcScannedRef.set(count)
+                                    if (source == TokenHeatmapSource.ALL) {
+                                        emitSummary(
+                                            finalizing = false,
+                                            progressText = "远程 PC 已就绪，去重合并中…",
+                                            forceEmit = true
+                                        )
+                                    }
+                                }.onFailure { err ->
+                                    errors += (err.message ?: "无法读取远程 PC 用量")
+                                }
                             }
                         }
                     } else null
@@ -7873,14 +6021,14 @@ class AgydViewModel(
                             loadRemoteTokenHeatmap(
                                 rangeDays = range.days,
                                 force = force,
-                                onProgress = { partialDays, scannedSoFar, doneCount, totalCount, isSeed ->
+                                onProgress = { partialBySession, scannedSoFar, doneCount, totalCount, isSeed ->
                                     if (tokenHeatmapRequestSeq.get() != reqSeq) return@loadRemoteTokenHeatmap
-                                    remoteDaysRef.set(partialDays)
+                                    remoteBySessionRef.set(partialBySession)
                                     remoteScannedRef.set(scannedSoFar)
                                     val label = if (totalCount > 0) {
-                                        "同步远程 $doneCount/$totalCount"
+                                        "同步官方远程 $doneCount/$totalCount"
                                     } else {
-                                        "正在同步远程…"
+                                        "正在同步官方远程…"
                                     }
                                     emitSummary(
                                         finalizing = false,
@@ -7888,20 +6036,23 @@ class AgydViewModel(
                                         forceEmit = isSeed
                                     )
                                 }
-                            ).onSuccess { (daysMap, count) ->
-                                remoteDaysRef.set(daysMap)
+                            ).onSuccess { (bySession, count) ->
+                                remoteBySessionRef.set(bySession)
                                 remoteScannedRef.set(count)
                             }.onFailure { err ->
-                                errors += (err.message ?: "无法读取远程主机用量")
+                                errors += (err.message ?: "无法读取官方远程主机用量")
                             }
                         }
                     } else null
 
                     localDeferred?.await()
+                    remotePcDeferred?.await()
                     remoteDeferred?.await()
                 }
 
-                val hasAnyData = localDaysRef.get().isNotEmpty() || remoteDaysRef.get().isNotEmpty()
+                val hasAnyData = localBySessionRef.get().isNotEmpty() ||
+                    remotePcBySessionRef.get().isNotEmpty() ||
+                    remoteBySessionRef.get().isNotEmpty()
                 val effectiveError = if (!hasAnyData && errors.isNotEmpty()) {
                     errors.distinct().joinToString("；")
                 } else null
@@ -7926,14 +6077,14 @@ class AgydViewModel(
     private suspend fun loadRemoteTokenHeatmap(
         rangeDays: Int,
         force: Boolean,
-        onProgress: (Map<String, DailyTokenBucket>, Int, Int, Int, Boolean) -> Unit
-    ): Result<Pair<Map<String, DailyTokenBucket>, Int>> {
+        onProgress: (Map<String, Map<String, DailyTokenBucket>>, Int, Int, Int, Boolean) -> Unit
+    ): Result<Pair<Map<String, Map<String, DailyTokenBucket>>, Int>> {
         hydrateRemoteHeatmapDiskCacheIfNeeded()
         val discoveryRes = ensureRemoteDiscoverySingleFlight(force = force)
         val (targetUuid, sessions) = discoveryRes.getOrElse { return Result.failure(it) }
 
         if (sessions.isEmpty()) {
-            return Result.success(emptyMap<String, DailyTokenBucket>() to 0)
+            return Result.success(emptyMap<String, Map<String, DailyTokenBucket>>() to 0)
         }
 
         val cutoffMs = System.currentTimeMillis() - ((rangeDays.coerceAtLeast(7) + 2L) * 86_400_000L)
@@ -7956,7 +6107,7 @@ class AgydViewModel(
             .toList()
 
         if (candidates.isEmpty()) {
-            return Result.success(emptyMap<String, DailyTokenBucket>() to 0)
+            return Result.success(emptyMap<String, Map<String, DailyTokenBucket>>() to 0)
         }
 
         val totalCount = candidates.size
@@ -7982,8 +6133,7 @@ class AgydViewModel(
         }
 
         if (completedCount.get() > 0 || pendingFetch.isNotEmpty()) {
-            val seedMerged = TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values)
-            onProgress(seedMerged, succeededCount.get(), completedCount.get(), totalCount, true)
+            onProgress(bucketBySession.toMap(), succeededCount.get(), completedCount.get(), totalCount, true)
         }
 
         // 2. Fetch remaining uncached/modified sessions concurrently (6 workers, bounded 25s timeout)
@@ -8024,8 +6174,7 @@ class AgydViewModel(
                             val now = System.currentTimeMillis()
                             val prev = lastProgressMergeMs.get()
                             if ((now - prev) >= 450L && lastProgressMergeMs.compareAndSet(prev, now)) {
-                                val liveMerged = TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values)
-                                onProgress(liveMerged, succeededCount.get(), doneNow, totalCount, false)
+                                onProgress(bucketBySession.toMap(), succeededCount.get(), doneNow, totalCount, false)
                             }
                         }
                     }
@@ -8041,8 +6190,18 @@ class AgydViewModel(
             return Result.failure(IllegalStateException(firstErrorRef.get()!!))
         }
 
-        return Result.success(
-            TokenHeatmapAggregator.mergeDailyBucketMaps(bucketBySession.values) to succeededCount.get()
-        )
+        return Result.success(bucketBySession.toMap() to succeededCount.get())
     }
+}
+
+
+private fun parseRemotePairingUri(raw: String): Triple<String, String, String>? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("agyd://pair", ignoreCase = true)) return null
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+    val url = uri.getQueryParameter("url")?.trim().orEmpty()
+    val token = uri.getQueryParameter("token")?.trim().orEmpty()
+    val cwd = uri.getQueryParameter("cwd")?.trim().orEmpty()
+    if (url.isEmpty() || token.isEmpty()) return null
+    return Triple(url, token, cwd)
 }

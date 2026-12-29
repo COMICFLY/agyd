@@ -21,15 +21,41 @@ private val Context.agydDataStore: DataStore<Preferences> by preferencesDataStor
 
 const val DEFAULT_WORK_DIR = "/data/local/tmp/agyd/workspace"
 
+fun isWindowsDrivePath(raw: String): Boolean {
+    val t = raw.trim()
+    return t.length >= 2 && t[0].isLetter() && t[1] == ':'
+}
+
 fun normalizeWorkDirPath(raw: String): String {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return DEFAULT_WORK_DIR
-    return if (trimmed.length > 1) trimmed.trimEnd('/') else trimmed
+    if (isWindowsDrivePath(trimmed)) {
+        val drive = trimmed[0].uppercaseChar()
+        val rest = trimmed.substring(2).replace('/', 92.toChar()).trimEnd(92.toChar())
+        return if (rest.isEmpty()) "$drive:\\" else "$drive:$rest"
+    }
+    val cleaned = trimmed.replace(92.toChar(), '/')
+    return if (cleaned.length > 1) cleaned.trimEnd('/') else cleaned
+}
+
+fun workDirDisplayName(raw: String, isRemotePc: Boolean = false): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return if (isRemotePc) "PC 默认工作区" else "默认工作区"
+    val norm = normalizeWorkDirPath(trimmed)
+    if (!isRemotePc && norm == normalizeWorkDirPath(DEFAULT_WORK_DIR)) return "默认工作区"
+    if (isWindowsDrivePath(norm) && norm.length <= 3) return norm
+    val leaf = norm.replace(92.toChar(), '/').trimEnd('/').substringAfterLast('/')
+    return leaf.ifBlank { norm }
 }
 
 enum class DropTargetMode {
     SHELL_2000,
     TERMUX_AUTO
+}
+
+enum class DaemonEndpointMode {
+    ON_DEVICE,
+    REMOTE_PC
 }
 
 enum class UpdateChannel {
@@ -91,8 +117,22 @@ data class UserPreferences(
     val archivedSessionIds: Set<String> = emptySet(),
     val deletedSessionIds: Set<String> = emptySet(),
     val customSessionTitles: Map<String, String> = emptyMap(),
-    val onboardingCompleted: Boolean = false
-)
+    val onboardingCompleted: Boolean = false,
+    val daemonEndpointMode: DaemonEndpointMode = DaemonEndpointMode.ON_DEVICE,
+    val remoteDaemonUrl: String = "",
+    val remoteDaemonToken: String = "",
+    val remoteDaemonWorkDir: String = ""
+) {
+    val isRemotePcDaemon: Boolean
+        get() = daemonEndpointMode == DaemonEndpointMode.REMOTE_PC
+
+    val effectiveLocalWorkDir: String
+        get() = if (isRemotePcDaemon) {
+            remoteDaemonWorkDir.trim()
+        } else {
+            workDir
+        }
+}
 
 class AppPreferencesRepository(private val context: Context) {
 
@@ -134,6 +174,10 @@ class AppPreferencesRepository(private val context: Context) {
         val DELETED_SESSIONS = stringSetPreferencesKey("deleted_session_ids")
         val CUSTOM_SESSION_TITLES = stringPreferencesKey("custom_session_titles_json")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val DAEMON_ENDPOINT_MODE = stringPreferencesKey("daemon_endpoint_mode")
+        val REMOTE_DAEMON_URL = stringPreferencesKey("remote_daemon_url")
+        val REMOTE_DAEMON_TOKEN = stringPreferencesKey("remote_daemon_token")
+        val REMOTE_DAEMON_WORK_DIR = stringPreferencesKey("remote_daemon_work_dir")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.agydDataStore.data.map { p ->
@@ -202,7 +246,13 @@ class AppPreferencesRepository(private val context: Context) {
             customSessionTitles = p[Keys.CUSTOM_SESSION_TITLES]
                 ?.let { raw -> runCatching { Json.decodeFromString<Map<String, String>>(raw) }.getOrNull() }
                 ?: emptyMap(),
-            onboardingCompleted = p[Keys.ONBOARDING_COMPLETED] ?: false
+            onboardingCompleted = p[Keys.ONBOARDING_COMPLETED] ?: false,
+            daemonEndpointMode = p[Keys.DAEMON_ENDPOINT_MODE]
+                ?.let { runCatching { DaemonEndpointMode.valueOf(it) }.getOrNull() }
+                ?: DaemonEndpointMode.ON_DEVICE,
+            remoteDaemonUrl = p[Keys.REMOTE_DAEMON_URL] ?: "",
+            remoteDaemonToken = p[Keys.REMOTE_DAEMON_TOKEN] ?: "",
+            remoteDaemonWorkDir = p[Keys.REMOTE_DAEMON_WORK_DIR] ?: ""
         )
     }
 
@@ -439,5 +489,17 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setOnboardingCompleted(completed: Boolean) {
         context.agydDataStore.edit { it[Keys.ONBOARDING_COMPLETED] = completed }
+    }
+
+    suspend fun setDaemonEndpointMode(mode: DaemonEndpointMode) {
+        context.agydDataStore.edit { it[Keys.DAEMON_ENDPOINT_MODE] = mode.name }
+    }
+
+    suspend fun setRemoteDaemonConfig(url: String, token: String, workDir: String) {
+        context.agydDataStore.edit {
+            it[Keys.REMOTE_DAEMON_URL] = url.trim()
+            it[Keys.REMOTE_DAEMON_TOKEN] = token.trim()
+            it[Keys.REMOTE_DAEMON_WORK_DIR] = workDir.trim()
+        }
     }
 }

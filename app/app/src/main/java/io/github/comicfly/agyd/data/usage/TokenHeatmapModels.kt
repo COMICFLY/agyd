@@ -19,8 +19,9 @@ import java.util.Locale
 import kotlin.math.ln
 
 enum class TokenHeatmapSource(val label: String) {
-    LOCAL("本地"),
-    REMOTE("远程"),
+    LOCAL("本机"),
+    REMOTE_PC("远程 PC"),
+    REMOTE("官方远程"),
     ALL("全部")
 }
 
@@ -305,6 +306,47 @@ object TokenHeatmapAggregator {
     /**
      * Produces the full [TokenHeatmapSummary] over `[today - (rangeDays - 1), today]` inclusive.
      */
+    /**
+     * Merges per-session daily bucket maps across multiple sources (本机 / 远程 PC / 官方远程)
+     * with strict cross-source deduplication keyed by `(sessionId, dateIso)`.
+     * When the same session appears in multiple sources on the same day, the richer/higher-token
+     * bucket wins instead of double-counting.
+     *
+     * @return Pair of `(mergedDaysByIso, distinctSessionCount)`.
+     */
+    fun mergeSessionBucketMapsDeduplicated(
+        sources: List<Map<String, Map<String, DailyTokenBucket>>>
+    ): Pair<Map<String, DailyTokenBucket>, Int> {
+        val dedupedBySession = linkedMapOf<String, LinkedHashMap<String, DailyTokenBucket>>()
+        for (sourceMap in sources) {
+            for ((rawSid, dayMap) in sourceMap) {
+                val sid = rawSid.trim()
+                if (sid.isEmpty()) continue
+                val sessionDays = dedupedBySession.getOrPut(sid) { linkedMapOf() }
+                for ((dateIso, bucket) in dayMap) {
+                    val normalizedBucket = if (sid in bucket.sessionIds) { 
+                        bucket
+                    } else {
+                        bucket.copy(sessionIds = bucket.sessionIds + sid)
+                    }
+                    val existing = sessionDays[dateIso]
+                    if (existing == null || isRicherBucket(normalizedBucket, existing)) {
+                        sessionDays[dateIso] = normalizedBucket
+                    }
+                }
+            }
+        }
+        val merged = mergeDailyBucketMaps(dedupedBySession.values)
+        return merged to dedupedBySession.size
+    }
+
+    private fun isRicherBucket(candidate: DailyTokenBucket, current: DailyTokenBucket): Boolean {
+        if (candidate.totalTokens != current.totalTokens) return candidate.totalTokens > current.totalTokens
+        if (candidate.stepCount != current.stepCount) return candidate.stepCount > current.stepCount
+        if (candidate.turnCount != current.turnCount) return candidate.turnCount > current.turnCount
+        return candidate.byModel.size > current.byModel.size
+    }
+
     fun buildSummary(
         mergedDays: Map<String, DailyTokenBucket>,
         rangeDays: Int,

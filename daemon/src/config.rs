@@ -139,6 +139,30 @@ pub struct ServeArgs {
         value_delimiter = ','
     )]
     pub allowed_origins: Option<Vec<String>>,
+
+    /// WebSocket bind address (defaults to `127.0.0.1` for loopback / reverse-proxy hosting).
+    #[arg(long, env = "AGYD_WS_BIND")]
+    pub ws_bind: Option<String>,
+
+    /// Fixed WebSocket port (defaults to `0` for OS-assigned ephemeral loopback port).
+    #[arg(long, env = "AGYD_WS_PORT")]
+    pub ws_port: Option<u16>,
+
+    /// Optional explicit Bearer token for remote/reverse-proxy WebSocket hosting (random 256-bit if omitted).
+    #[arg(long, env = "AGYD_WS_TOKEN")]
+    pub ws_token: Option<String>,
+
+    /// Optional local WebUI management port (Windows default 9180; 0 disables WebUI).
+    #[arg(long, env = "AGYD_WEBUI_PORT")]
+    pub webui_port: Option<u16>,
+
+    /// Optional external/public WebSocket URL advertised in pairing QR codes.
+    #[arg(long, env = "AGYD_PUBLIC_WS_URL")]
+    pub public_ws_url: Option<String>,
+
+    /// Disable Windows system tray icon even when WebUI is enabled.
+    #[arg(long, env = "AGYD_NO_TRAY")]
+    pub no_tray: bool,
 }
 
 #[derive(Debug, Args)]
@@ -229,6 +253,12 @@ pub struct FileConfig {
     pub app_gid: Option<u32>,
     pub allowed_origins: Option<Vec<String>>,
     pub allow_missing_origin: Option<bool>,
+    pub ws_bind: Option<String>,
+    pub ws_port: Option<u16>,
+    pub ws_token: Option<String>,
+    pub webui_port: Option<u16>,
+    pub public_ws_url: Option<String>,
+    pub no_tray: Option<bool>,
 }
 
 /// Fully resolved configuration for `agyd serve`.
@@ -259,6 +289,13 @@ pub struct ServeConfig {
     pub app_gid: Option<u32>,
     pub allowed_origins: Vec<String>,
     pub allow_missing_origin: bool,
+    pub ws_bind: String,
+    pub ws_port: u16,
+    pub ws_token: Option<String>,
+    pub webui_port: u16,
+    pub public_ws_url: Option<String>,
+    pub no_tray: bool,
+    pub config_path: Option<PathBuf>,
 }
 
 impl FileConfig {
@@ -301,19 +338,19 @@ impl ServeConfig {
             agy_bin: args
                 .agy_bin
                 .or(file.agy_bin)
-                .unwrap_or_else(|| PathBuf::from("/data/adb/agyd/bin/agy")),
+                .unwrap_or_else(default_agy_bin_path),
             work_dir: args
                 .work_dir
                 .or(file.work_dir)
-                .unwrap_or_else(|| PathBuf::from("/data/local/tmp/agyd/workspace")),
+                .unwrap_or_else(default_work_dir_path),
             tmp_dir: args
                 .tmp_dir
                 .or(file.tmp_dir)
-                .unwrap_or_else(|| PathBuf::from("/data/local/tmp/agyd/tmp")),
+                .unwrap_or_else(default_tmp_dir_path),
             home_dir: args
                 .home_dir
                 .or(file.home_dir)
-                .unwrap_or_else(|| PathBuf::from("/data/local/tmp/agyd/home")),
+                .unwrap_or_else(default_home_dir_path),
             extra_path: args.extra_path.or(file.extra_path),
             http_proxy: args.http_proxy.or(file.http_proxy),
             https_proxy: args.https_proxy.or(file.https_proxy),
@@ -331,7 +368,7 @@ impl ServeConfig {
             pid_file: args
                 .pid_file
                 .or(file.pid_file)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_PID_FILE_PATH)),
+                .unwrap_or_else(default_pid_file_path),
             daemonize: args.daemonize || file.daemonize.unwrap_or(false),
             enable_wire_log: args.enable_wire_log || file.enable_wire_log.unwrap_or(false),
             ring_capacity: args
@@ -355,6 +392,29 @@ impl ServeConfig {
             app_gid: args.app_gid.or(file.app_gid),
             allowed_origins,
             allow_missing_origin: file.allow_missing_origin.unwrap_or(true),
+            ws_bind: args
+                .ws_bind
+                .or(file.ws_bind)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "127.0.0.1".to_string()),
+            ws_port: args.ws_port.or(file.ws_port).unwrap_or(0),
+            ws_token: args
+                .ws_token
+                .or(file.ws_token)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            webui_port: args
+                .webui_port
+                .or(file.webui_port)
+                .unwrap_or_else(default_webui_port),
+            public_ws_url: args
+                .public_ws_url
+                .or(file.public_ws_url)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            no_tray: args.no_tray || file.no_tray.unwrap_or(false),
+            config_path: None,
         }
     }
 
@@ -368,5 +428,105 @@ impl ServeConfig {
 }
 
 pub fn default_runtime_json_path(app_package: &str) -> PathBuf {
-    PathBuf::from(format!("/data/user/0/{app_package}/files/runtime.json"))
+    #[cfg(windows)]
+    {
+        let _ = app_package;
+        default_windows_state_dir().join("runtime.json")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/data/user/0/{app_package}/files/runtime.json"))
+    }
+}
+
+#[cfg(windows)]
+fn default_windows_state_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("agyd");
+        }
+    }
+    std::env::temp_dir().join("agyd")
+}
+
+fn default_agy_bin_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app_data.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed).join("agy").join("bin").join("agy.exe");
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from("agy.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/data/adb/agyd/bin/agy")
+    }
+}
+
+fn default_work_dir_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/data/local/tmp/agyd/workspace")
+    }
+}
+
+fn default_tmp_dir_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        default_windows_state_dir().join("tmp")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/data/local/tmp/agyd/tmp")
+    }
+}
+
+fn default_home_dir_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        default_windows_state_dir().join("home")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/data/local/tmp/agyd/home")
+    }
+}
+
+fn default_pid_file_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        default_windows_state_dir().join("agyd.pid")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_PID_FILE_PATH)
+    }
+}
+
+fn default_webui_port() -> u16 {
+    #[cfg(all(windows, not(test)))]
+    {
+        9180
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        0
+    }
 }

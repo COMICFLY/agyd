@@ -20,9 +20,9 @@ import io.github.comicfly.agyd.data.protocol.SlashCommandInfo
 import io.github.comicfly.agyd.data.protocol.TodoStepItem
 import io.github.comicfly.agyd.data.protocol.TurnUsage
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -59,10 +59,18 @@ class DaemonWsClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 ) {
-    private val _events = MutableSharedFlow<DaemonEvent>(extraBufferCapacity = 2048)
-    val events: SharedFlow<DaemonEvent> = _events.asSharedFlow()
+    private class UnlimitedEventBus {
+        private val channel = Channel<DaemonEvent>(Channel.UNLIMITED)
+        val flow: Flow<DaemonEvent> = channel.receiveAsFlow()
+        fun tryEmit(event: DaemonEvent): Boolean = channel.trySend(event).isSuccess
+    }
 
+    private val _events = UnlimitedEventBus()
+    val events: Flow<DaemonEvent> = _events.flow
+
+    @Volatile
     private var webSocket: WebSocket? = null
+    private val socketGeneration = AtomicLong(0L)
     private val lastSeenSeq = AtomicLong(0L)
     private val highestDeliveredSeq = AtomicLong(0L)
     @Volatile
@@ -83,13 +91,40 @@ class DaemonWsClient(
      */
     suspend fun probeRunningDaemonStatus(timeoutMs: Long = 3_000L): Result<ServerHello> {
         val rt = readRuntimeJson().getOrElse { return Result.failure(it) }
+        return probeEndpointStatus(
+            url = "ws://127.0.0.1:${rt.port}/",
+            bearerToken = rt.token,
+            timeoutMs = timeoutMs
+        )
+    }
+
+    suspend fun probeRemoteDaemonStatus(
+        rawUrl: String,
+        bearerToken: String,
+        timeoutMs: Long = 5_000L
+    ): Result<ServerHello> {
+        val url = normalizeRemoteWsUrl(rawUrl).getOrElse { return Result.failure(it) }
+        val token = bearerToken.trim()
+        if (token.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请先填写远程 PC 的 Bearer Token"))
+        }
+        return probeEndpointStatus(url = url, bearerToken = token, timeoutMs = timeoutMs)
+    }
+
+    private suspend fun probeEndpointStatus(
+        url: String,
+        bearerToken: String,
+        timeoutMs: Long
+    ): Result<ServerHello> {
         val deferred = CompletableDeferred<Result<ServerHello>>()
 
-        val req = Request.Builder()
-            .url("ws://127.0.0.1:${rt.port}/")
-            .header("Authorization", "Bearer ${rt.token}")
-            .header("Origin", "app://agyd")
-            .build()
+        val req = runCatching {
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $bearerToken")
+                .header("Origin", "app://agyd")
+                .build()
+        }.getOrElse { return Result.failure(it) }
 
         val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -113,7 +148,8 @@ class DaemonWsClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!deferred.isCompleted) {
-                    deferred.complete(Result.failure(t))
+                    val codeHint = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                    deferred.complete(Result.failure(IllegalStateException("${t.message ?: "连接失败"}$codeHint", t)))
                 }
             }
         })
@@ -121,8 +157,33 @@ class DaemonWsClient(
         return withTimeoutOrNull(timeoutMs) { deferred.await() }
             ?: run {
                 ws.cancel()
-                Result.failure(IllegalStateException("Timed out probing daemon status"))
+                Result.failure(IllegalStateException("探测守护进程状态超时"))
             }
+    }
+
+    fun normalizeRemoteWsUrl(raw: String): Result<String> = runCatching {
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty()) { "请先填写远程 PC 的 WebSocket 地址" }
+        val wsUrl = when {
+            trimmed.startsWith("wss://", ignoreCase = true) ||
+                trimmed.startsWith("ws://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            else -> "wss://$trimmed"
+        }
+        // Validate URL syntax eagerly via OkHttp Request.Builder
+        Request.Builder().url(wsUrl).build()
+        wsUrl
+    }
+
+    fun resetSequenceState() {
+        lastSeenSeq.set(0L)
+        highestDeliveredSeq.set(0L)
+        lastDaemonPid = -1
+        lastHello = null
+        synchronized(specialToolCallKindsById) {
+            specialToolCallKindsById.clear()
+        }
     }
 
     fun connect(): Result<Unit> {
@@ -134,16 +195,35 @@ class DaemonWsClient(
                 )
             )
         }
+        return openWebSocket(url = "ws://127.0.0.1:${rt.port}/", bearerToken = rt.token)
+    }
 
+    fun connectRemote(rawUrl: String, bearerToken: String): Result<Unit> {
+        val url = normalizeRemoteWsUrl(rawUrl).getOrElse { return Result.failure(it) }
+        val token = bearerToken.trim()
+        if (token.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请先填写远程 PC 的 Bearer Token"))
+        }
+        return openWebSocket(url = url, bearerToken = token)
+    }
+
+    private fun openWebSocket(url: String, bearerToken: String): Result<Unit> {
         disconnect()
-        val req = Request.Builder()
-            .url("ws://127.0.0.1:${rt.port}/")
-            .header("Authorization", "Bearer ${rt.token}")
-            .header("Origin", "app://agyd")
-            .build()
+        val gen = socketGeneration.incrementAndGet()
+        val req = runCatching {
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $bearerToken")
+                .header("Origin", "app://agyd")
+                .build()
+        }.getOrElse { return Result.failure(it) }
 
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (socketGeneration.get() != gen) {
+                    webSocket.close(1000, "stale_socket")
+                    return
+                }
                 val seq = lastSeenSeq.get()
                 val hello = buildJsonObject {
                     put("type", "client_hello")
@@ -156,21 +236,26 @@ class DaemonWsClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (socketGeneration.get() != gen) return
                 handleServerMessage(text)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (socketGeneration.get() != gen) return
                 _events.tryEmit(DaemonEvent.Disconnected(reason.ifBlank { "closed($code)" }))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _events.tryEmit(DaemonEvent.Disconnected(t.message ?: "connection failed"))
+                if (socketGeneration.get() != gen) return
+                val codeHint = response?.code?.let { " (HTTP $it)" }.orEmpty()
+                _events.tryEmit(DaemonEvent.Disconnected((t.message ?: "connection failed") + codeHint))
             }
         })
         return Result.success(Unit)
     }
 
     fun disconnect() {
+        socketGeneration.incrementAndGet()
         webSocket?.close(1000, "client_disconnect")
         webSocket = null
         synchronized(specialToolCallKindsById) {
@@ -302,6 +387,51 @@ class DaemonWsClient(
         return if (webSocket?.send(payload) == true) reqId else null
     }
 
+    fun requestWorkspaceList(workDir: String? = null, touchedPaths: List<String> = emptyList()): String? {
+        val reqId = "wslist-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "workspace_list")
+            put("request_id", reqId)
+            if (!workDir.isNullOrBlank()) put("work_dir", workDir)
+            if (touchedPaths.isNotEmpty()) {
+                put("touched_paths", kotlinx.serialization.json.JsonArray(touchedPaths.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+            }
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestWorkspaceRead(path: String, workDir: String? = null): String? {
+        val reqId = "wsread-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "workspace_read")
+            put("request_id", reqId)
+            put("path", path)
+            if (!workDir.isNullOrBlank()) put("work_dir", workDir)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestWorkspaceDirs(path: String? = null): String? {
+        val reqId = "wsdirs-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "workspace_dirs")
+            put("request_id", reqId)
+            if (!path.isNullOrBlank()) put("path", path)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
+    fun requestWorkspaceMkdir(parentPath: String, folderName: String): String? {
+        val reqId = "wsmkdir-${UUID.randomUUID()}"
+        val payload = buildJsonObject {
+            put("type", "workspace_mkdir")
+            put("request_id", reqId)
+            put("parent_path", parentPath)
+            put("folder_name", folderName)
+        }.toString()
+        return if (webSocket?.send(payload) == true) reqId else null
+    }
+
     private fun handleServerMessage(raw: String) {
         val obj = runCatching { AgydJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
@@ -336,7 +466,10 @@ class DaemonWsClient(
                 if (hello.pid > 0) {
                     lastDaemonPid = hello.pid
                 }
-                if (hello.latestSeq > lastSeenSeq.get()) {
+                // Only initialize lastSeenSeq from server_hello on a fresh connection (when no prior
+                // watermark exists). During reconnect catch-up, keep lastSeenSeq at the last actually
+                // delivered seq so a mid-replay drop can cleanly resume without skipping events.
+                if (lastSeenSeq.get() == 0L && hello.latestSeq > 0L) {
                     lastSeenSeq.set(hello.latestSeq)
                 }
                 _events.tryEmit(DaemonEvent.Connected(hello))
@@ -437,6 +570,75 @@ class DaemonWsClient(
                             ?: payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull
                         if (!sid.isNullOrBlank()) {
                             _events.tryEmit(DaemonEvent.SessionLoadCompleted(sid))
+                        }
+                    }
+                    "workspace_list" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (ok && payloadObj != null) {
+                            val wd = payloadObj["work_dir"]?.jsonPrimitive?.contentOrNull
+                            val arr = payloadObj["artifacts"] as? JsonArray
+                            val items = arr?.mapNotNull { elem ->
+                                val itemObj = elem as? JsonObject ?: return@mapNotNull null
+                                val name = itemObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                val path = itemObj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                WorkspaceArtifactItem(
+                                    name = name,
+                                    path = path,
+                                    sizeBytes = itemObj["size_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                                    modifiedSec = itemObj["modified_sec"]?.jsonPrimitive?.longOrNull ?: 0L,
+                                    isDirectory = itemObj["is_directory"]?.jsonPrimitive?.booleanOrNull ?: false
+                                )
+                            }.orEmpty()
+                            _events.tryEmit(DaemonEvent.WorkspaceArtifactsLoaded(reqId, true, wd, items))
+                        } else {
+                            val err = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "工作区文件列表获取失败"
+                            _events.tryEmit(DaemonEvent.WorkspaceArtifactsLoaded(reqId, false, null, emptyList(), err))
+                        }
+                    }
+                    "workspace_read" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (ok && payloadObj != null) {
+                            _events.tryEmit(
+                                DaemonEvent.WorkspaceArtifactRead(
+                                    requestId = reqId,
+                                    ok = true,
+                                    path = payloadObj["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                    isImage = payloadObj["is_image"]?.jsonPrimitive?.booleanOrNull ?: false,
+                                    content = payloadObj["content"]?.jsonPrimitive?.contentOrNull,
+                                    imageBase64 = payloadObj["image_base64"]?.jsonPrimitive?.contentOrNull
+                                )
+                            )
+                        } else {
+                            val err = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "文件读取失败"
+                            _events.tryEmit(DaemonEvent.WorkspaceArtifactRead(reqId, false, error = err))
+                        }
+                    }
+                    "workspace_dirs" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (ok && payloadObj != null) {
+                            val curPath = payloadObj["current_path"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            val parentPath = payloadObj["parent_path"]?.jsonPrimitive?.contentOrNull
+                            val arr = payloadObj["entries"] as? JsonArray
+                            val entries = arr?.mapNotNull { elem ->
+                                val itemObj = elem as? JsonObject ?: return@mapNotNull null
+                                val name = itemObj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                val path = itemObj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                                DirectoryEntry(name = name, path = path)
+                            }.orEmpty()
+                            _events.tryEmit(DaemonEvent.WorkspaceDirsLoaded(reqId, true, curPath, parentPath, entries))
+                        } else {
+                            val err = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "目录列表获取失败"
+                            _events.tryEmit(DaemonEvent.WorkspaceDirsLoaded(reqId, false, error = err))
+                        }
+                    }
+                    "workspace_mkdir" -> {
+                        val payloadObj = obj["payload"] as? JsonObject
+                        if (ok && payloadObj != null) {
+                            val createdPath = payloadObj["path"]?.jsonPrimitive?.contentOrNull
+                            _events.tryEmit(DaemonEvent.WorkspaceMkdirResult(reqId, true, path = createdPath))
+                        } else {
+                            val err = payloadObj?.get("error")?.jsonPrimitive?.contentOrNull ?: "新建文件夹失败"
+                            _events.tryEmit(DaemonEvent.WorkspaceMkdirResult(reqId, false, error = err))
                         }
                     }
                     "account_usage" -> {
@@ -1423,5 +1625,142 @@ class DaemonWsClient(
         val trimmed = iso.trim()
         val year = trimmed.take(4).toIntOrNull() ?: return false
         return year >= 2000
+    }
+
+    /**
+     * One-shot WebSocket RPC to fetch per-session daily token heatmap buckets from the paired
+     * Remote PC daemon (`token_heatmap`). Works regardless of whether the main WS connection is
+     * currently in ON_DEVICE or REMOTE_PC mode.
+     */
+    suspend fun fetchRemotePcTokenHeatmap(
+        rawUrl: String,
+        bearerToken: String,
+        rangeDays: Int,
+        tzOffsetMinutes: Int = java.time.ZonedDateTime.now().offset.totalSeconds / 60,
+        timeoutMs: Long = 20_000L
+    ): Result<Pair<Map<String, Map<String, io.github.comicfly.agyd.data.usage.DailyTokenBucket>>, Int>> {
+        val url = normalizeRemoteWsUrl(rawUrl).getOrElse { return Result.failure(it) }
+        val token = bearerToken.trim()
+        if (token.isEmpty()) {
+            return Result.failure(IllegalArgumentException("尚未配置远程 PC 的 Bearer Token"))
+        }
+        val reqId = "req-hm-${UUID.randomUUID().toString().take(8)}"
+        val deferred = CompletableDeferred<Result<Pair<Map<String, Map<String, io.github.comicfly.agyd.data.usage.DailyTokenBucket>>, Int>>>()
+
+        val req = runCatching {
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .header("Origin", "app://agyd")
+                .build()
+        }.getOrElse { return Result.failure(it) }
+
+        val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val hello = buildJsonObject {
+                    put("type", "client_hello")
+                    put("daemon_protocol_version", EXPECTED_DAEMON_PROTOCOL_VERSION)
+                    put("client_name", "agyd-android-heatmap")
+                    put("client_version", io.github.comicfly.agyd.BuildConfig.VERSION_NAME)
+                    put("resume_from_seq", 0)
+                    put("max_replay", 0)
+                }
+                webSocket.send(hello.toString())
+                val cmd = buildJsonObject {
+                    put("type", "token_heatmap")
+                    put("request_id", reqId)
+                    put("range_days", rangeDays.coerceIn(7, 730))
+                    put("tz_offset_minutes", tzOffsetMinutes)
+                }
+                webSocket.send(cmd.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (deferred.isCompleted) return
+                val obj = runCatching { AgydJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return
+                if ((type == "rpc_result" || type == "command_result") && obj["request_id"]?.jsonPrimitive?.contentOrNull == reqId) {
+                    val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull == true
+                    val payload = obj["payload"] as? JsonObject
+                    if (!ok || payload == null) {
+                        val err = payload?.get("error")?.jsonPrimitive?.contentOrNull ?: "读取远程 PC 热力图失败"
+                        deferred.complete(Result.failure(IllegalStateException(err)))
+                        webSocket.close(1000, "done")
+                        return
+                    }
+                    val scanned = payload["scanned_sessions"]?.jsonPrimitive?.intOrNull ?: 0
+                    val sessionsArr = payload["sessions"] as? JsonArray
+                    val bySession = linkedMapOf<String, Map<String, io.github.comicfly.agyd.data.usage.DailyTokenBucket>>()
+                    sessionsArr?.forEach { sElem ->
+                        val sObj = sElem as? JsonObject ?: return@forEach
+                        val sid = sObj["session_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        if (sid.isEmpty()) return@forEach
+                        val daysArr = sObj["days"] as? JsonArray ?: return@forEach
+                        val dayMap = linkedMapOf<String, io.github.comicfly.agyd.data.usage.DailyTokenBucket>()
+                        daysArr.forEach { dElem ->
+                            val dObj = dElem as? JsonObject ?: return@forEach
+                            val dateIso = dObj["date_iso"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            val epochDay = dObj["epoch_day"]?.jsonPrimitive?.longOrNull ?: return@forEach
+                            if (dateIso.isEmpty()) return@forEach
+                            val modelsMap = linkedMapOf<String, io.github.comicfly.agyd.data.usage.DailyModelBreakdown>()
+                            (dObj["by_model"] as? JsonArray)?.forEach { mElem ->
+                                val mObj = mElem as? JsonObject ?: return@forEach
+                                val model = mObj["model"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (model.isEmpty()) return@forEach
+                                modelsMap[model] = io.github.comicfly.agyd.data.usage.DailyModelBreakdown(
+                                    model = model,
+                                    uncachedInputTokens = mObj["uncached_input_tokens"]?.jsonPrimitive?.longOrNull,
+                                    cacheReadTokens = mObj["cache_read_tokens"]?.jsonPrimitive?.longOrNull,
+                                    cacheWriteTokens = mObj["cache_write_tokens"]?.jsonPrimitive?.longOrNull,
+                                    outputTokens = mObj["output_tokens"]?.jsonPrimitive?.longOrNull,
+                                    thinkingTokens = mObj["thinking_tokens"]?.jsonPrimitive?.longOrNull
+                                )
+                            }
+                            dayMap[dateIso] = io.github.comicfly.agyd.data.usage.DailyTokenBucket(
+                                dateIso = dateIso,
+                                epochDay = epochDay,
+                                uncachedInputTokens = dObj["uncached_input_tokens"]?.jsonPrimitive?.longOrNull,
+                                cacheReadTokens = dObj["cache_read_tokens"]?.jsonPrimitive?.longOrNull,
+                                cacheWriteTokens = dObj["cache_write_tokens"]?.jsonPrimitive?.longOrNull,
+                                outputTokens = dObj["output_tokens"]?.jsonPrimitive?.longOrNull,
+                                thinkingTokens = dObj["thinking_tokens"]?.jsonPrimitive?.longOrNull,
+                                turnCount = dObj["turn_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                                stepCount = dObj["step_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                                sessionIds = setOf(sid),
+                                byModel = modelsMap
+                            )
+                        }
+                        if (dayMap.isNotEmpty()) {
+                            bySession[sid] = dayMap
+                        }
+                    }
+                    deferred.complete(Result.success(bySession to scanned.coerceAtLeast(bySession.size)))
+                    webSocket.close(1000, "done")
+                } else if (type == "error") {
+                    val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "远程 PC 连接错误"
+                    deferred.complete(Result.failure(IllegalStateException(msg)))
+                    webSocket.close(1000, "error")
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!deferred.isCompleted) {
+                    deferred.complete(Result.failure(IllegalStateException(t.message ?: "无法连接远程 PC")))
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!deferred.isCompleted) {
+                    deferred.complete(Result.failure(IllegalStateException(reason.ifBlank { "远程 PC 连接已关闭" })))
+                }
+            }
+        })
+
+        return try {
+            kotlinx.coroutines.withTimeout(timeoutMs) { deferred.await() }
+        } catch (t: Throwable) {
+            ws.cancel()
+            Result.failure(IllegalStateException("拉取远程 PC 热力图超时"))
+        }
     }
 }

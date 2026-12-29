@@ -291,6 +291,78 @@ pub fn build_sanitized_env(cfg: &ServeConfig) -> Vec<(String, String)> {
     env
 }
 
+/// Construct a clean Windows environment for `agy.exe acp --stdio` on remote PC hosts,
+/// preserving essential Windows system variables (keyring, TLS, shells, user profile)
+/// while honoring configured `home_dir`, `tmp_dir`, `extra_path`, and proxy settings.
+#[cfg(windows)]
+fn build_windows_env(cfg: &ServeConfig) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    for key in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PATHEXT",
+        "USERNAME",
+        "OS",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            env.push((key.to_string(), val));
+        }
+    }
+
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut push_unique = |entry: &str| {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !path_parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            path_parts.push(trimmed.to_string());
+        }
+    };
+    if let Some(extra) = cfg.extra_path.as_deref() {
+        for seg in extra.split(';') {
+            push_unique(seg);
+        }
+    }
+    if let Some(bin_dir) = cfg.agy_bin.parent() {
+        push_unique(&bin_dir.to_string_lossy());
+    }
+    if let Ok(host_path) = std::env::var("PATH") {
+        for seg in host_path.split(';') {
+            push_unique(seg);
+        }
+    }
+
+    env.push(("HOME".to_string(), cfg.home_dir.to_string_lossy().into_owned()));
+    env.push(("TMPDIR".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
+    env.push(("TEMP".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
+    env.push(("TMP".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
+    env.push(("PATH".to_string(), path_parts.join(";")));
+    env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
+
+    for (key, val) in [
+        ("HTTP_PROXY", cfg.http_proxy.as_deref()),
+        ("HTTPS_PROXY", cfg.https_proxy.as_deref()),
+        ("ALL_PROXY", cfg.all_proxy.as_deref()),
+        ("GEMINI_API_KEY", cfg.gemini_api_key.as_deref()),
+    ] {
+        if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+            env.push((key.to_string(), v.to_string()));
+        }
+    }
+    env
+}
+
 /// Inspect child termination for fast-crash (`SIGABRT` = 6 / `SIGSEGV` = 11) right after spawn.
 pub fn diagnose_early_exit(
     elapsed: Duration,
@@ -342,8 +414,9 @@ impl AgyProcess {
             chown_dir_best_effort(&cfg.home_dir, creds);
         }
 
-        // Ensure Android-compatible `bash` shim exists in `agy_bin`'s directory before
+        // Ensure Android-compatible `bash` shim exists in `agy_bin`'s directory on Unix before
         // building the sanitized environment so `agy`'s built-in `run_command` can exec `bash`.
+        #[cfg(unix)]
         if let Some(shim) = ensure_bash_shim(cfg) {
             tracing::info!(bash_shim = %shim.display(), "ensured bash shim in PATH");
         }
@@ -352,11 +425,16 @@ impl AgyProcess {
         let wire_logger =
             WireLogger::open_if_enabled(cfg.enable_wire_log, &cfg.tmp_dir)?.map(Arc::new);
 
+        #[cfg(windows)]
+        let child_env = build_windows_env(cfg);
+        #[cfg(not(windows))]
+        let child_env = build_sanitized_env(cfg);
+
         let mut cmd = Command::new(&cfg.agy_bin);
         cmd.args(["acp", "--stdio"])
             .current_dir(&cfg.work_dir)
             .env_clear()
-            .envs(build_sanitized_env(cfg))
+            .envs(child_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -637,15 +715,26 @@ pub async fn run_agy_usage_json(cfg: &ServeConfig) -> Result<AgyUsageExecOutcome
     #[cfg(not(unix))]
     let _ = creds;
 
+    #[cfg(windows)]
+    let child_env = build_windows_env(cfg);
+    #[cfg(not(windows))]
+    let child_env = build_sanitized_env(cfg);
+
     let mut cmd = Command::new(&cfg.agy_bin);
     cmd.args(["usage", "--json"])
         .current_dir(&cfg.work_dir)
         .env_clear()
-        .envs(build_sanitized_env(cfg))
+        .envs(child_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     #[cfg(unix)]
     {
@@ -869,6 +958,7 @@ mod tests {
     #[test]
     fn sanitized_env_excludes_ld_library_path_and_forces_no_proxy() {
         let mut cfg = ServeConfig::resolve(FileConfig::default(), ServeArgs::default());
+        cfg.agy_bin = PathBuf::from("/data/adb/agyd/bin/agy");
         cfg.extra_path = Some("/data/adb/agyd/bin".into());
         cfg.http_proxy = Some("http://127.0.0.1:7890".into());
 

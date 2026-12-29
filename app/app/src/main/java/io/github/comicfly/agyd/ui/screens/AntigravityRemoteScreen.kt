@@ -59,17 +59,22 @@ private const val GOOGLE_LOGIN_URL =
     "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google.com%2Fremote-control"
 
 /**
- * Reusable segmented mode switcher ("本地 agy" vs "远程控制") displayed at the top of the sidebar.
+ * Reusable 3-way segmented mode switcher ("本机" / "远程PC" / "官方远程") displayed at the top of the sidebar.
  */
 @Composable
 internal fun SidebarModeSwitcher(
     isRemoteActive: Boolean,
+    isRemotePcDaemonActive: Boolean = false,
     onSelectLocal: () -> Unit,
+    onSelectRemotePc: () -> Unit = onSelectLocal,
     onSelectRemote: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val primary = MiuixTheme.colorScheme.primary
     val muted = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val onDeviceSelected = !isRemoteActive && !isRemotePcDaemonActive
+    val remotePcSelected = !isRemoteActive && isRemotePcDaemonActive
+    val officialRemoteSelected = isRemoteActive
 
     Row(
         modifier = modifier
@@ -78,46 +83,62 @@ internal fun SidebarModeSwitcher(
             .background(MiuixTheme.colorScheme.surface.copy(alpha = 0.48f))
             .border(0.75.dp, MiuixTheme.colorScheme.outline.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
             .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Box(
             modifier = Modifier
                 .weight(1f)
                 .clip(RoundedCornerShape(11.dp))
-                .background(if (!isRemoteActive) MiuixTheme.colorScheme.surface else Color.Transparent)
+                .background(if (onDeviceSelected) MiuixTheme.colorScheme.surface else Color.Transparent)
                 .clickable(onClick = onSelectLocal)
                 .padding(vertical = 7.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "本地 agy",
-                fontSize = 12.5.sp,
-                fontWeight = if (!isRemoteActive) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (!isRemoteActive) primary else muted
+                text = "本机",
+                fontSize = 12.sp,
+                fontWeight = if (onDeviceSelected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (onDeviceSelected) primary else muted
             )
         }
         Box(
             modifier = Modifier
                 .weight(1f)
                 .clip(RoundedCornerShape(11.dp))
-                .background(if (isRemoteActive) MiuixTheme.colorScheme.surface else Color.Transparent)
+                .background(if (remotePcSelected) MiuixTheme.colorScheme.surface else Color.Transparent)
+                .clickable(onClick = onSelectRemotePc)
+                .padding(vertical = 7.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "远程PC",
+                fontSize = 12.sp,
+                fontWeight = if (remotePcSelected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (remotePcSelected) primary else muted
+            )
+        }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(11.dp))
+                .background(if (officialRemoteSelected) MiuixTheme.colorScheme.surface else Color.Transparent)
                 .clickable(onClick = onSelectRemote)
                 .padding(vertical = 7.dp),
             contentAlignment = Alignment.Center
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 RemoteGlobeGlyph(
-                    color = if (isRemoteActive) primary else muted,
-                    modifier = Modifier.size(13.dp)
+                    color = if (officialRemoteSelected) primary else muted,
+                    modifier = Modifier.size(12.dp)
                 )
                 Text(
-                    text = "远程控制",
-                    fontSize = 12.5.sp,
-                    fontWeight = if (isRemoteActive) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isRemoteActive) primary else muted
+                    text = "官方远程",
+                    fontSize = 12.sp,
+                    fontWeight = if (officialRemoteSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (officialRemoteSelected) primary else muted
                 )
             }
         }

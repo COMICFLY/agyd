@@ -384,6 +384,38 @@ sealed interface DaemonEvent {
     data class EmergencyStopAck(val seq: Long, val stage: String, val settled: Boolean, val message: String?) : DaemonEvent
     data class DiagnosticsReady(val requestId: String, val ok: Boolean, val jsonPayload: String) : DaemonEvent
     data class RawAcpFrame(val seq: Long, val frame: JsonObject) : DaemonEvent
+    data class WorkspaceArtifactsLoaded(
+        val requestId: String,
+        val ok: Boolean,
+        val workDir: String? = null,
+        val items: List<io.github.comicfly.agyd.data.runtime.WorkspaceArtifactItem> = emptyList(),
+        val error: String? = null
+    ) : DaemonEvent
+    data class WorkspaceArtifactRead(
+        val requestId: String,
+        val ok: Boolean,
+        val path: String = "",
+        val isImage: Boolean = false,
+        val content: String? = null,
+        val imageBase64: String? = null,
+        val error: String? = null
+    ) : DaemonEvent
+
+    data class WorkspaceDirsLoaded(
+        val requestId: String,
+        val ok: Boolean,
+        val currentPath: String = "",
+        val parentPath: String? = null,
+        val entries: List<io.github.comicfly.agyd.data.runtime.DirectoryEntry> = emptyList(),
+        val error: String? = null
+    ) : DaemonEvent
+
+    data class WorkspaceMkdirResult(
+        val requestId: String,
+        val ok: Boolean,
+        val path: String? = null,
+        val error: String? = null
+    ) : DaemonEvent
     data class ErrorNotice(val code: String, val message: String, val recoverable: Boolean) : DaemonEvent
 }
 

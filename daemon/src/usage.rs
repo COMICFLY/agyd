@@ -1346,6 +1346,401 @@ fn annotate_cache_meta(base: &Value, cached: bool, debounced: bool, fetched_at_m
     cloned
 }
 
+/// Per-day token usage bucket for one session, returned by `token_heatmap` for cross-device deduplication.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenHeatmapDay {
+    pub date_iso: String,
+    pub epoch_day: i64,
+    pub uncached_input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thinking_tokens: Option<u64>,
+    pub turn_count: u64,
+    pub step_count: u64,
+    pub by_model: Vec<ModelUsageSubtotal>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenHeatmapSession {
+    pub session_id: String,
+    pub days: Vec<TokenHeatmapDay>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TokenHeatmapPayload {
+    pub scanned_sessions: usize,
+    pub sessions: Vec<TokenHeatmapSession>,
+}
+
+const MIN_HEATMAP_EPOCH_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+
+/// Convert days since 1970-01-01 to `YYYY-MM-DD` (Howard Hinnant's civil-from-days algorithm).
+fn epoch_day_to_iso(z: i64) -> String {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Convert civil `(year, month 1..=12, day 1..=31)` to days since 1970-01-01.
+fn civil_to_epoch_day(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
+/// Parse ISO-8601 timestamp string (e.g. `2026-12-29T09:30:12.123Z` or `+09:00`) into UTC epoch ms.
+fn parse_iso8601_ms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let epoch_day = civil_to_epoch_day(year, month, day)?;
+    let mut rest = s.get(19..).unwrap_or("");
+    let mut frac_ms: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        let digits = &after_dot[..digits_end];
+        if !digits.is_empty() {
+            let ms_str = if digits.len() >= 3 {
+                &digits[..3]
+            } else {
+                digits
+            };
+            let mut v: i64 = ms_str.parse().unwrap_or(0);
+            if digits.len() == 1 {
+                v *= 100;
+            } else if digits.len() == 2 {
+                v *= 10;
+            }
+            frac_ms = v;
+        }
+        rest = &after_dot[digits_end..];
+    }
+    let mut tz_offset_sec: i64 = 0;
+    if !rest.is_empty() && !rest.starts_with('Z') && !rest.starts_with('z') {
+        let sign = if rest.starts_with('+') {
+            1
+        } else if rest.starts_with('-') {
+            -1
+        } else {
+            0
+        };
+        if sign != 0 && rest.len() >= 6 {
+            let tz_h: i64 = rest.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let tz_m: i64 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
+            tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60);
+        }
+    }
+    let total_sec = epoch_day * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_sec;
+    Some(total_sec * 1000 + frac_ms)
+}
+
+fn parse_timestamp_value_ms(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => {
+            let raw = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            if raw <= 0 {
+                return None;
+            }
+            let ms = if raw < 10_000_000_000 { raw * 1000 } else { raw };
+            if ms >= MIN_HEATMAP_EPOCH_MS { Some(ms) } else { None }
+        }
+        Value::String(s) => {
+            if let Ok(raw) = s.trim().parse::<i64>() {
+                let ms = if raw < 10_000_000_000 { raw * 1000 } else { raw };
+                if ms >= MIN_HEATMAP_EPOCH_MS {
+                    return Some(ms);
+                }
+            }
+            parse_iso8601_ms(s).filter(|&ms| ms >= MIN_HEATMAP_EPOCH_MS)
+        }
+        Value::Object(map) => {
+            if let Some(secs) = map.get("seconds").and_then(|x| x.as_i64()) {
+                let ms = secs * 1000;
+                if ms >= MIN_HEATMAP_EPOCH_MS {
+                    return Some(ms);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_timestamp_ms_from_value(val: &Value) -> Option<i64> {
+    let keys = ["timestamp", "createdAt", "created_at", "ts", "time", "updatedAt", "updated_at"];
+    for k in keys {
+        if let Some(v) = val.get(k)
+            && let Some(ms) = parse_timestamp_value_ms(v)
+        {
+            return Some(ms);
+        }
+    }
+    for container in ["metadata", "meta", "event", "message"] {
+        if let Some(sub) = val.get(container) {
+            for k in keys {
+                if let Some(v) = sub.get(k)
+                    && let Some(ms) = parse_timestamp_value_ms(v)
+                {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Scan all native `transcript_full.jsonl` / `transcript.jsonl` files under `home_dir`
+/// (both `antigravity-cli/brain` and `antigravity/brain`, deduplicated by `session_id`)
+/// and aggregate per-session daily token buckets in the caller's timezone.
+pub fn scan_token_heatmap(
+    home_dir: &Path,
+    range_days: u32,
+    tz_offset_minutes: i32,
+) -> TokenHeatmapPayload {
+    let roots = [
+        home_dir.join(".gemini").join("antigravity-cli").join("brain"),
+        home_dir.join(".gemini").join("antigravity").join("brain"),
+    ];
+    let log_names = ["transcript_full.jsonl", "transcript.jsonl"];
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let clamped_days = range_days.clamp(7, 730) as i64;
+    let cutoff_ms = now_ms - (clamped_days + 2) * 86_400_000;
+    let tz_shift_ms = (tz_offset_minutes.clamp(-840, 840) as i64) * 60_000;
+    let today_epoch_day = (now_ms + tz_shift_ms).div_euclid(86_400_000);
+    let min_epoch_day = today_epoch_day - clamped_days + 1;
+
+    // Deduplicate session_id across CLI and Desktop brain roots by preferring the larger/newer file.
+    let mut best_files: BTreeMap<String, (PathBuf, u64, i64)> = BTreeMap::new();
+    for root in &roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(sid) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let sid = sid.trim();
+            if sid.is_empty()
+                || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            let logs_dir = path.join(".system_generated").join("logs");
+            for name in &log_names {
+                let candidate = logs_dir.join(name);
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.is_file()
+                {
+                    let size = meta.len();
+                    let mtime_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let replace = match best_files.get(sid) {
+                        None => true,
+                        Some((_, prev_size, prev_mtime)) => {
+                            size > *prev_size || (size == *prev_size && mtime_ms > *prev_mtime)
+                        }
+                    };
+                    if replace {
+                        best_files.insert(sid.to_string(), (candidate, size, mtime_ms));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut sessions_out = Vec::new();
+    let mut scanned_sessions = 0usize;
+
+    for (session_id, (file_path, _size, mtime_ms)) in best_files {
+        if mtime_ms > 0 && mtime_ms < cutoff_ms {
+            continue;
+        }
+        scanned_sessions += 1;
+        let Ok(file) = File::open(&file_path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::with_capacity(4096);
+        let mut last_known_ms: Option<i64> = None;
+        let mut turn_open = false;
+
+        struct DayAcc {
+            epoch_day: i64,
+            uncached: Option<u64>,
+            cache_read: Option<u64>,
+            cache_write: Option<u64>,
+            output: Option<u64>,
+            thinking: Option<u64>,
+            turn_count: u64,
+            step_count: u64,
+            by_model: BTreeMap<String, ModelUsageSubtotal>,
+        }
+        let mut day_map: BTreeMap<i64, DayAcc> = BTreeMap::new();
+
+        loop {
+            buf.clear();
+            let Ok(read) = read_bounded_line(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            if buf.len() > MAX_TRANSCRIPT_LINE_BYTES {
+                continue;
+            }
+            let Ok(line_str) = std::str::from_utf8(&buf) else {
+                continue;
+            };
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let may_have_usage = trimmed.contains("tokens")
+                || trimmed.contains("Tokens")
+                || trimmed.contains("TokenCount")
+                || trimmed.contains("\"usage\"")
+                || trimmed.contains("\"usageMetadata\"")
+                || trimmed.contains("\"usage_metadata\"");
+            let may_be_turn = trimmed.contains("USER_EXPLICIT")
+                || trimmed.contains("USER_INPUT")
+                || trimmed.contains("\"user_message\"")
+                || trimmed.contains("\"user_prompt\"")
+                || trimmed.contains("\"turn_start\"")
+                || trimmed.contains("\"role\":\"user\"")
+                || trimmed.contains("\"role\": \"user\"");
+            if !may_have_usage && !may_be_turn {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(ts) = extract_timestamp_ms_from_value(&val) {
+                last_known_ms = Some(ts);
+            }
+            if may_be_turn && is_user_turn_boundary(&val) {
+                turn_open = true;
+            }
+            if !may_have_usage {
+                continue;
+            }
+            let Some(sample) = extract_step_usage_from_value(&val) else {
+                continue;
+            };
+            let effective_ms = last_known_ms.or_else(|| if mtime_ms >= MIN_HEATMAP_EPOCH_MS { Some(mtime_ms) } else { None });
+            let Some(ts_ms) = effective_ms else {
+                continue;
+            };
+            if ts_ms < MIN_HEATMAP_EPOCH_MS {
+                continue;
+            }
+            let epoch_day = (ts_ms + tz_shift_ms).div_euclid(86_400_000);
+            if epoch_day < min_epoch_day || epoch_day > today_epoch_day + 1 {
+                continue;
+            }
+            let acc = day_map.entry(epoch_day).or_insert_with(|| DayAcc {
+                epoch_day,
+                uncached: None,
+                cache_read: None,
+                cache_write: None,
+                output: None,
+                thinking: None,
+                turn_count: 0,
+                step_count: 0,
+                by_model: BTreeMap::new(),
+            });
+            if turn_open || acc.turn_count == 0 {
+                acc.turn_count += 1;
+            }
+            turn_open = false;
+            acc.step_count += 1;
+            acc.uncached = add_opt(acc.uncached, sample.uncached_input_tokens);
+            acc.cache_read = add_opt(acc.cache_read, sample.cache_read_tokens);
+            acc.cache_write = add_opt(acc.cache_write, sample.cache_write_tokens);
+            acc.output = add_opt(acc.output, sample.output_tokens);
+            acc.thinking = add_opt(acc.thinking, sample.thinking_tokens);
+            if let Some(model_name) = sample.model.filter(|m| !m.trim().is_empty()) {
+                let m = acc.by_model.entry(model_name.clone()).or_insert_with(|| ModelUsageSubtotal {
+                    model: model_name,
+                    ..ModelUsageSubtotal::default()
+                });
+                m.uncached_input_tokens = add_opt(m.uncached_input_tokens, sample.uncached_input_tokens);
+                m.cache_read_tokens = add_opt(m.cache_read_tokens, sample.cache_read_tokens);
+                m.cache_write_tokens = add_opt(m.cache_write_tokens, sample.cache_write_tokens);
+                m.output_tokens = add_opt(m.output_tokens, sample.output_tokens);
+                m.thinking_tokens = add_opt(m.thinking_tokens, sample.thinking_tokens);
+            }
+        }
+
+        if !day_map.is_empty() {
+            let days = day_map
+                .into_values()
+                .map(|acc| TokenHeatmapDay {
+                    date_iso: epoch_day_to_iso(acc.epoch_day),
+                    epoch_day: acc.epoch_day,
+                    uncached_input_tokens: acc.uncached,
+                    cache_read_tokens: acc.cache_read,
+                    cache_write_tokens: acc.cache_write,
+                    output_tokens: acc.output,
+                    thinking_tokens: acc.thinking,
+                    turn_count: acc.turn_count,
+                    step_count: acc.step_count,
+                    by_model: acc.by_model.into_values().collect(),
+                })
+                .collect();
+            sessions_out.push(TokenHeatmapSession { session_id, days });
+        }
+    }
+
+    TokenHeatmapPayload {
+        scanned_sessions,
+        sessions: sessions_out,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -377,7 +377,7 @@ fun ChatScreen(
                 .then(backdropModifier),
             contentPadding = PaddingValues(
                 top = statusBarTop + 124.dp,
-                bottom = maxOf(navBarBottom + 180.dp, bottomOverlayHeightDp + 16.dp),
+                bottom = maxOf(navBarBottom + 192.dp, bottomOverlayHeightDp + 28.dp),
                 start = 16.dp,
                 end = 16.dp
             ),
@@ -521,6 +521,7 @@ fun ChatScreen(
                         is ChatTimelineItem.AssistantParagraph -> AssistantParagraphRow(
                             text = item.text,
                             isStreaming = item.isStreaming,
+                            isIntermediateCommentary = entry.isIntermediateCommentary,
                             onFileLinkClick = { path, name ->
                                 onIntent(
                                     if (isRemote) AgydIntent.OpenRemoteArtifactPreview(path, name)
@@ -831,6 +832,24 @@ fun ChatScreen(
                 WorkspacePanelGlyph(color = MiuixTheme.colorScheme.onSurface)
             }
         }
+
+        // Soft vertical scrim behind bottom composer so scrolled timeline cards fade cleanly
+        // instead of visually clashing behind the translucent glass input capsule.
+        val bottomScrimColor = MiuixTheme.colorScheme.background
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(maxOf(navBarBottom + 168.dp, bottomOverlayHeightDp + 24.dp))
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to bottomScrimColor.copy(alpha = 0f),
+                        0.32f to bottomScrimColor.copy(alpha = 0.72f),
+                        0.72f to bottomScrimColor.copy(alpha = 0.94f),
+                        1.0f to bottomScrimColor
+                    )
+                )
+        )
 
         // Bottom foreground controls: Floating Approval Bar + Outer Telemetry Strip + Liquid Glass Input Capsule
         Column(

@@ -2363,4 +2363,64 @@ class AgydReducerTest {
         val afterNew = AgydReducer.appendStreamedParagraphsToList(base, "另外已同步刷新订阅分组。")
         assertEquals(3, afterNew.size)
     }
+
+    @Test
+    fun buildDisplayTimelineEntriesMarksMidTurnCommentaryAndExtractsRealCommandSummary() {
+        val timeline = listOf<ChatTimelineItem>(
+            ChatTimelineItem.UserParagraph("u1", "发布 v1.0.4"),
+            ChatTimelineItem.ToolCard(
+                id = "t1",
+                callId = "c1",
+                toolName = "run_command",
+                stage = "completed",
+                title = "终端命令",
+                kind = "execute",
+                inputText = """{"CommandLine":"git push origin main v1.0.4"}""",
+                durationMs = 44_000L
+            ),
+            ChatTimelineItem.AssistantParagraph("a1", "已提交并推送 main 分支，正在核对标签。", isStreaming = false),
+            ChatTimelineItem.ToolCard(
+                id = "t2",
+                callId = "c2",
+                toolName = "run_command",
+                stage = "completed",
+                title = "终端命令",
+                kind = "execute",
+                inputText = "",
+                durationMs = 11_000L
+            ),
+            ChatTimelineItem.AssistantParagraph("a2", "v1.0.4 已发布完成。", isStreaming = false)
+        )
+        val entries = buildDisplayTimelineEntries(timeline = timeline, isTurnActive = false)
+        val assistantEntries = entries
+            .filterIsInstance<DisplayTimelineEntry.Single>()
+            .filter { it.item is ChatTimelineItem.AssistantParagraph }
+        assertEquals(2, assistantEntries.size)
+        assertTrue(assistantEntries[0].isIntermediateCommentary)
+        assertFalse(assistantEntries[1].isIntermediateCommentary)
+
+        val cmdWithInput = formatProcessGroupSummary(
+            thinkingBlocks = emptyList(),
+            toolCards = listOf(timeline[1] as ChatTimelineItem.ToolCard),
+            runningThinking = null,
+            runningTool = null,
+            hasFailedTool = false,
+            hasWaitingTool = false,
+            totalDurationMs = 44_000L,
+            totalStepCount = 1
+        )
+        assertEquals("执行命令 · git push origin main v1.0.4 · 44s", cmdWithInput)
+
+        val cmdWithoutInput = formatProcessGroupSummary(
+            thinkingBlocks = emptyList(),
+            toolCards = listOf(timeline[3] as ChatTimelineItem.ToolCard),
+            runningThinking = null,
+            runningTool = null,
+            hasFailedTool = false,
+            hasWaitingTool = false,
+            totalDurationMs = 11_000L,
+            totalStepCount = 1
+        )
+        assertEquals("执行命令 · 11s", cmdWithoutInput)
+    }
 }

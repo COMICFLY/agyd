@@ -488,26 +488,55 @@ internal fun EditUserMessageDialog(
 internal fun AssistantParagraphRow(
     text: String,
     isStreaming: Boolean,
+    isIntermediateCommentary: Boolean = false,
     onFileLinkClick: ((path: String, name: String) -> Unit)? = null
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(MiuixTheme.colorScheme.surface)
-            .border(
-                0.75.dp,
-                MiuixTheme.colorScheme.outline.copy(alpha = 0.55f),
-                RoundedCornerShape(18.dp)
+    val isDark = LocalAgydDarkTheme.current
+    if (isIntermediateCommentary) {
+        val railColor = MiuixTheme.colorScheme.outline.copy(alpha = if (isDark) 0.34f else 0.42f)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 1.dp)
+                .drawBehind {
+                    val x = 2.dp.toPx()
+                    drawLine(
+                        color = railColor,
+                        start = Offset(x, 3.dp.toPx()),
+                        end = Offset(x, (size.height - 3.dp.toPx()).coerceAtLeast(3.dp.toPx())),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+                .padding(start = 12.dp, top = 2.dp, bottom = 2.dp, end = 4.dp)
+        ) {
+            AgydMarkdownText(
+                markdown = text,
+                isStreaming = isStreaming,
+                modifier = Modifier.fillMaxWidth(),
+                onFileLinkClick = onFileLinkClick
             )
-            .padding(14.dp)
-    ) {
-        AgydMarkdownText(
-            markdown = text,
-            isStreaming = isStreaming,
-            modifier = Modifier.fillMaxWidth(),
-            onFileLinkClick = onFileLinkClick
-        )
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(MiuixTheme.colorScheme.surface)
+                .border(
+                    0.5.dp,
+                    MiuixTheme.colorScheme.outline.copy(alpha = if (isDark) 0.30f else 0.42f),
+                    RoundedCornerShape(18.dp)
+                )
+                .padding(14.dp)
+        ) {
+            AgydMarkdownText(
+                markdown = text,
+                isStreaming = isStreaming,
+                modifier = Modifier.fillMaxWidth(),
+                onFileLinkClick = onFileLinkClick
+            )
+        }
     }
 }
 
@@ -961,7 +990,10 @@ internal data class TurnChangedFileSummary(
 internal sealed interface DisplayTimelineEntry {
     val key: String
 
-    data class Single(val item: ChatTimelineItem) : DisplayTimelineEntry {
+    data class Single(
+        val item: ChatTimelineItem,
+        val isIntermediateCommentary: Boolean = false
+    ) : DisplayTimelineEntry {
         override val key: String = item.id
     }
 
@@ -1279,7 +1311,54 @@ internal fun buildDisplayTimelineEntries(
     flushPendingTodoCard()
     flushPendingQuestionForm(isAnswered = false)
     appendTurnFooterIfReady(isLastTurn = true)
-    return result
+    return markIntermediateCommentaryEntries(result)
+}
+
+/**
+ * Distinguishes mid-turn progress commentary (followed by further tool/process steps
+ * or a later reply within the same user turn) from the turn's final answer so the UI
+ * can render commentary as a lightweight timeline note rather than a heavy card.
+ */
+private fun markIntermediateCommentaryEntries(
+    entries: List<DisplayTimelineEntry>
+): List<DisplayTimelineEntry> {
+    if (entries.size < 2) return entries
+    val out = entries.toMutableList()
+    var turnStart = 0
+    while (turnStart < out.size) {
+        var turnEnd = turnStart + 1
+        while (turnEnd < out.size) {
+            val e = out[turnEnd]
+            if (e is DisplayTimelineEntry.Single && e.item is ChatTimelineItem.UserParagraph) {
+                break
+            }
+            turnEnd++
+        }
+        var seenLaterWorkOrReply = false
+        for (i in (turnEnd - 1) downTo turnStart) {
+            when (val e = out[i]) {
+                is DisplayTimelineEntry.Single -> when (val item = e.item) {
+                    is ChatTimelineItem.AssistantParagraph -> {
+                        if (seenLaterWorkOrReply) {
+                            out[i] = e.copy(isIntermediateCommentary = true)
+                        }
+                        seenLaterWorkOrReply = true
+                    }
+                    is ChatTimelineItem.ToolCard,
+                    is ChatTimelineItem.ThinkingBlock -> {
+                        seenLaterWorkOrReply = true
+                    }
+                    else -> Unit
+                }
+                is DisplayTimelineEntry.ProcessGroup -> {
+                    seenLaterWorkOrReply = true
+                }
+                else -> Unit
+            }
+        }
+        turnStart = turnEnd
+    }
+    return out
 }
 
 private val ASSISTANT_FILE_LINK_REGEX = Regex("""\[([^\]]+)\]\((file://[^)\s]+)\)""")
@@ -1886,6 +1965,88 @@ internal fun classifyToolWorkFamily(card: ChatTimelineItem.ToolCard): ToolWorkFa
     }
 }
 
+private val GENERIC_TOOL_TITLES = setOf(
+    "终端命令",
+    "远程终端命令",
+    "执行命令",
+    "run_command",
+    "root_shell",
+    "shell",
+    "bash",
+    "读取文件",
+    "查看文件",
+    "read_file",
+    "view_file",
+    "list_dir",
+    "编辑文件",
+    "edit_file",
+    "write_file",
+    "write_to_file",
+    "搜索",
+    "工具调用"
+)
+
+private val JSON_COMMAND_FIELD_REGEX = Regex(
+    """(?i)"(?:commandline|command|cmd)"\s*:\s*"((?:[^"\\]|\\.)+)""""
+)
+
+internal fun extractConciseToolDetail(
+    card: ChatTimelineItem.ToolCard,
+    family: ToolWorkFamily = classifyToolWorkFamily(card),
+    maxLen: Int = 34
+): String {
+    if (isSubagentToolCard(card)) {
+        return extractSubagentDisplayTitle(card).take(maxLen)
+    }
+    val rawTitle = card.title.trim()
+    val rawName = card.toolName.trim()
+    val titleIsGeneric = rawTitle.isBlank() ||
+        rawTitle.lowercase() in GENERIC_TOOL_TITLES ||
+        rawTitle.equals(family.label, ignoreCase = true)
+
+    if (!titleIsGeneric) {
+        return rawTitle.replace(Regex("\\s+"), " ").take(maxLen)
+    }
+
+    if (family == ToolWorkFamily.COMMAND && card.inputText.isNotBlank()) {
+        val jsonMatch = JSON_COMMAND_FIELD_REGEX.find(card.inputText)?.groupValues?.getOrNull(1)
+        val candidate = (jsonMatch
+            ?.replace("\\n", " ")
+            ?.replace("\\\"", "\"")
+            ?.replace("\\\\", "\\")
+            ?: card.inputText.lineSequence()
+                .map { it.trim().removePrefix("$").trim() }
+                .firstOrNull { line ->
+                    line.isNotBlank() &&
+                        !line.startsWith("{") &&
+                        !line.startsWith("}") &&
+                        !line.startsWith("#")
+                }
+            ?: "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (candidate.isNotBlank() && candidate.lowercase() !in GENERIC_TOOL_TITLES) {
+            return candidate.take(maxLen)
+        }
+    }
+
+    if (family == ToolWorkFamily.FILE_READ || family == ToolWorkFamily.FILE_EDIT) {
+        val loc = card.fileEditPath?.takeIf { it.isNotBlank() }
+            ?: card.locations.firstOrNull()?.takeIf { it.isNotBlank() }
+        if (loc != null) {
+            val shortName = loc.replace('\\', '/').substringAfterLast('/').ifBlank { loc }
+            return shortName.take(maxLen)
+        }
+    }
+
+    val fallback = rawTitle.ifBlank { rawName }
+    return if (fallback.lowercase() in GENERIC_TOOL_TITLES || fallback.equals(family.label, ignoreCase = true)) {
+        ""
+    } else {
+        fallback.take(maxLen)
+    }
+}
+
 internal fun formatProcessGroupSummary(
     thinkingBlocks: List<ChatTimelineItem.ThinkingBlock>,
     toolCards: List<ChatTimelineItem.ToolCard>,
@@ -1898,12 +2059,12 @@ internal fun formatProcessGroupSummary(
 ): String {
     if (runningTool != null) {
         val fam = classifyToolWorkFamily(runningTool)
-        val toolLabel = if (isSubagentToolCard(runningTool)) {
-            extractSubagentDisplayTitle(runningTool)
+        val detail = extractConciseToolDetail(runningTool, fam, maxLen = 28)
+        return if (detail.isNotBlank()) {
+            "正在${fam.label} · $detail ($totalStepCount 步)"
         } else {
-            runningTool.title.ifBlank { runningTool.toolName }
+            "正在${fam.label} ($totalStepCount 步)"
         }
-        return "正在${fam.label} · ${toolLabel.take(24)} ($totalStepCount 步)"
     }
     if (runningThinking != null) {
         return "正在思考… ($totalStepCount 步)"
@@ -1935,11 +2096,7 @@ internal fun formatProcessGroupSummary(
             val fam = orderedFamilies[0]
             if (toolCards.size == 1) {
                 val single = toolCards[0]
-                val detail = if (isSubagentToolCard(single)) {
-                    extractSubagentDisplayTitle(single)
-                } else {
-                    single.title.ifBlank { single.toolName }
-                }.take(26)
+                val detail = extractConciseToolDetail(single, fam, maxLen = 30)
                 if (detail.isNotBlank() && !detail.equals(fam.label, ignoreCase = true)) {
                     "${fam.label} · $detail"
                 } else {
@@ -2112,7 +2269,15 @@ internal fun CollapsibleProcessGroupCard(
         else -> muted
     }
 
-    val cardShape = RoundedCornerShape(14.dp)
+    val leadGlyph = remember(toolCards, thinkingBlocks) {
+        when {
+            toolCards.isNotEmpty() -> classifyToolWorkFamily(toolCards.first()).icon
+            thinkingBlocks.isNotEmpty() -> "✦"
+            else -> "•"
+        }
+    }
+
+    val cardShape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2121,15 +2286,15 @@ internal fun CollapsibleProcessGroupCard(
                 when {
                     isRunning -> primary.copy(alpha = if (isDark) 0.09f else 0.06f)
                     expanded -> onSurface.copy(alpha = if (isDark) 0.045f else 0.03f)
-                    else -> onSurface.copy(alpha = if (isDark) 0.035f else 0.025f)
+                    else -> onSurface.copy(alpha = if (isDark) 0.032f else 0.022f)
                 }
             )
             .border(
-                width = 0.75.dp,
-                color = if (isRunning) primary.copy(alpha = 0.30f) else outline.copy(alpha = if (isDark) 0.28f else 0.34f),
+                width = 0.5.dp,
+                color = if (isRunning) primary.copy(alpha = 0.30f) else outline.copy(alpha = if (isDark) 0.18f else 0.26f),
                 shape = cardShape
             )
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
@@ -2139,29 +2304,34 @@ internal fun CollapsibleProcessGroupCard(
                     userExpandOverride = !expanded
                 },
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isRunning) accent.copy(alpha = dotAlpha)
-                        else accent.copy(alpha = 0.75f)
-                    )
-            )
+            if (isRunning) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = dotAlpha))
+                )
+            } else {
+                Text(
+                    text = leadGlyph,
+                    fontSize = 11.5.sp,
+                    color = if (hasFailedTool) AgydColors.RiskCritical else muted.copy(alpha = 0.85f)
+                )
+            }
             Text(
                 text = summaryText,
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (isRunning) primary else onSurface.copy(alpha = 0.86f),
+                color = if (isRunning) primary else onSurface.copy(alpha = 0.84f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             GroupChevronGlyph(
                 expanded = expanded,
-                color = if (isRunning) primary else muted
+                color = if (isRunning) primary else muted.copy(alpha = 0.78f)
             )
         }
 
@@ -2361,7 +2531,7 @@ private fun CompactProcessToolRow(
         when {
             parsedQuestions != null -> "交互提问（${parsedQuestions.size} 题）"
             isSubagent -> extractSubagentDisplayTitle(card)
-            else -> card.title.ifBlank { card.toolName }
+            else -> extractConciseToolDetail(card, maxLen = 42).ifBlank { card.title.ifBlank { card.toolName } }
         }
     }
     val stageLower = card.stage.lowercase()
@@ -2933,10 +3103,12 @@ private fun FileEditDiffCard(
     val hasExpandableDiff = card.fileEditDiffLines.size > inlinePreviewLimit
     val hasDiffContent = card.fileEditDiffLines.isNotEmpty() || card.outputText.isNotBlank()
 
-    AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
+    val isFailedStatus = card.stage.lowercase() in setOf("failed", "error", "denied", "cancelled")
+
+    AgydSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -2998,18 +3170,20 @@ private fun FileEditDiffCard(
                         }
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(statusColor.copy(alpha = 0.14f))
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = if (isRunning) "● $statusText" else statusText,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = statusColor
-                    )
+                if (isRunning || isFailedStatus) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(statusColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (isRunning) "● $statusText" else statusText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = statusColor
+                        )
+                    }
                 }
                 if (hasExpandableDiff) {
                     Text(
@@ -3023,10 +3197,10 @@ private fun FileEditDiffCard(
                     )
                 } else if (!isRunning) {
                     Text(
-                        text = "查看 ›",
-                        fontSize = 11.sp,
-                        color = MiuixTheme.colorScheme.primary,
-                        modifier = Modifier.clickable { onOpenFilePreview(fullPath, fileName) }
+                        text = "›",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.72f)
                     )
                 }
             }
@@ -3041,17 +3215,17 @@ private fun FileEditDiffCard(
                         text = parentDir,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.8f),
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.75f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (!isRunning && hasDiffContent) {
+                    if (!isRunning && hasExpandableDiff && hasDiffContent) {
                         Text(
-                            text = "打开文件 ›",
+                            text = "打开 ›",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
-                            color = MiuixTheme.colorScheme.primary.copy(alpha = 0.88f),
+                            color = MiuixTheme.colorScheme.primary.copy(alpha = 0.85f),
                             modifier = Modifier
                                 .padding(start = 8.dp)
                                 .clickable { onOpenFilePreview(fullPath, fileName) }

@@ -1025,6 +1025,26 @@ class RootRuntimeManager(
                         }
                     )
                 }
+                if (resp.code == 403 || resp.code == 429) {
+                    val webFallback = runCatching {
+                        checkAppUpdateViaGitHubWebFallback(client, currentVersion, channel)
+                    }.getOrNull()
+                    if (webFallback != null) {
+                        return@withContext webFallback
+                    }
+                    val rateLimited = resp.header("X-RateLimit-Remaining") == "0" || resp.code == 429
+                    return@withContext AppUpdateInfo(
+                        currentVersion = currentVersion,
+                        latestVersion = null,
+                        hasUpdate = false,
+                        releaseUrl = AGYD_RELEASES_WEB_URL,
+                        error = if (rateLimited) {
+                            "GitHub API 限流（HTTP ${resp.code}），请切换节点或稍后重试"
+                        } else {
+                            "查询失败：HTTP ${resp.code}"
+                        }
+                    )
+                }
                 if (!resp.isSuccessful) {
                     return@withContext AppUpdateInfo(
                         currentVersion = currentVersion,
@@ -1120,6 +1140,119 @@ class RootRuntimeManager(
                 error = "检查失败：${e.message ?: e::class.java.simpleName}"
             )
         }
+    }
+
+    /**
+     * Fallback when `api.github.com` returns HTTP 403/429 (unauthenticated IP rate limit).
+     * Reads GitHub's non-API `releases.atom` feed + `releases/expanded_assets/<tag>` HTML
+     * and `SHA256SUMS.txt` without consuming GitHub REST API quota.
+     */
+    private fun checkAppUpdateViaGitHubWebFallback(
+        client: OkHttpClient,
+        currentVersion: String,
+        channel: UpdateChannel
+    ): AppUpdateInfo? {
+        val atomReq = Request.Builder()
+            .url("$AGYD_RELEASES_WEB_URL.atom")
+            .header("Accept", "application/atom+xml, application/xml, text/xml")
+            .header("User-Agent", "agyd-android")
+            .build()
+        val atomXml = client.newCall(atomReq).execute().use { r ->
+            if (!r.isSuccessful) return null
+            r.body.string()
+        }
+        val entryRegex = Regex("""<entry>([\s\S]*?)</entry>""")
+        val tagLinkRegex = Regex("""href="https://github\.com/COMICFLY/agyd/releases/tag/([^"&<]+)"""")
+        val updatedRegex = Regex("""<updated>([^<]+)</updated>""")
+
+        var matchedTag: String? = null
+        var matchedPublishedAt: String? = null
+        for (match in entryRegex.findAll(atomXml)) {
+            val block = match.groupValues[1]
+            val rawTag = tagLinkRegex.find(block)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val isPre = rawTag.contains('-')
+            if (channel == UpdateChannel.STABLE && isPre) continue
+            matchedTag = rawTag
+            matchedPublishedAt = updatedRegex.find(block)?.groupValues?.getOrNull(1)?.trim()
+            break
+        }
+        val tag = matchedTag ?: return null
+        val isPrerelease = tag.contains('-')
+        val htmlUrl = "$AGYD_RELEASES_WEB_URL/tag/$tag"
+
+        val assetsHtml = runCatching {
+            val req = Request.Builder()
+                .url("$AGYD_RELEASES_WEB_URL/expanded_assets/$tag")
+                .header("Accept", "text/html")
+                .header("User-Agent", "agyd-android")
+                .build()
+            client.newCall(req).execute().use { r ->
+                if (r.isSuccessful) r.body.string() else ""
+            }
+        }.getOrDefault("")
+
+        val assetHrefRegex = Regex("""href="(/COMICFLY/agyd/releases/download/[^"]+/([^"/]+\.apk))"""")
+        val assetMap = LinkedHashMap<String, String>()
+        for (m in assetHrefRegex.findAll(assetsHtml)) {
+            val relHref = m.groupValues[1]
+            val name = m.groupValues[2]
+            if (name !in assetMap) {
+                assetMap[name] = "https://github.com$relHref"
+            }
+        }
+        val isDebugPkg = context.packageName.endsWith(".debug", ignoreCase = true)
+        val apkName = selectMatchingApkAssetName(
+            assetNames = assetMap.keys.toList(),
+            isDebugPackage = isDebugPkg
+        )
+        val apkUrl = apkName?.let { assetMap[it] }
+        val apkSize = apkUrl?.let { url ->
+            runCatching {
+                client.newCall(
+                    Request.Builder().url(url).head().header("User-Agent", "agyd-android").build()
+                ).execute().use { headResp ->
+                    if (headResp.isSuccessful) {
+                        headResp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                    } else null
+                }
+            }.getOrNull()
+        }
+
+        var expectedSha: String? = null
+        if (!apkName.isNullOrBlank()) {
+            val sumsUrl = "$AGYD_RELEASES_WEB_URL/download/$tag/SHA256SUMS.txt"
+            val sumsText = runCatching {
+                client.newCall(
+                    Request.Builder().url(sumsUrl).header("User-Agent", "agyd-android").build()
+                ).execute().use { r -> if (r.isSuccessful) r.body.string() else null }
+            }.getOrNull()
+            if (!sumsText.isNullOrBlank()) {
+                expectedSha = parseSha256Sums(sumsText, apkName)
+            }
+        }
+
+        val cachedApk = appApkCacheFile(apkName, tag)
+        val cachedPath = if (verifyCachedFile(cachedApk, expectedSha256 = expectedSha, expectedSizeBytes = apkSize)) {
+            cachedApk.absolutePath
+        } else null
+        val partialFile = File(cachedApk.parentFile, "${cachedApk.name}.part")
+        val partialBytes = if (cachedPath == null && partialFile.exists()) partialFile.length() else 0L
+
+        return AppUpdateInfo(
+            currentVersion = currentVersion,
+            latestVersion = tag,
+            hasUpdate = isVersionNewer(tag, currentVersion),
+            releaseUrl = htmlUrl,
+            releaseNotes = null,
+            apkAssetName = apkName,
+            apkDownloadUrl = apkUrl,
+            apkSizeBytes = apkSize,
+            expectedSha256 = expectedSha,
+            publishedAt = matchedPublishedAt,
+            isPrerelease = isPrerelease,
+            cachedFilePath = cachedPath,
+            partialBytes = partialBytes
+        )
     }
 
     /**

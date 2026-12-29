@@ -1473,12 +1473,24 @@ fn parse_timestamp_value_ms(v: &Value) -> Option<i64> {
             if raw <= 0 {
                 return None;
             }
-            let ms = if raw < 10_000_000_000 { raw * 1000 } else { raw };
-            if ms >= MIN_HEATMAP_EPOCH_MS { Some(ms) } else { None }
+            let ms = if raw < 10_000_000_000 {
+                raw * 1000
+            } else {
+                raw
+            };
+            if ms >= MIN_HEATMAP_EPOCH_MS {
+                Some(ms)
+            } else {
+                None
+            }
         }
         Value::String(s) => {
             if let Ok(raw) = s.trim().parse::<i64>() {
-                let ms = if raw < 10_000_000_000 { raw * 1000 } else { raw };
+                let ms = if raw < 10_000_000_000 {
+                    raw * 1000
+                } else {
+                    raw
+                };
                 if ms >= MIN_HEATMAP_EPOCH_MS {
                     return Some(ms);
                 }
@@ -1499,7 +1511,15 @@ fn parse_timestamp_value_ms(v: &Value) -> Option<i64> {
 }
 
 fn extract_timestamp_ms_from_value(val: &Value) -> Option<i64> {
-    let keys = ["timestamp", "createdAt", "created_at", "ts", "time", "updatedAt", "updated_at"];
+    let keys = [
+        "timestamp",
+        "createdAt",
+        "created_at",
+        "ts",
+        "time",
+        "updatedAt",
+        "updated_at",
+    ];
     for k in keys {
         if let Some(v) = val.get(k)
             && let Some(ms) = parse_timestamp_value_ms(v)
@@ -1530,7 +1550,10 @@ pub fn scan_token_heatmap(
     tz_offset_minutes: i32,
 ) -> TokenHeatmapPayload {
     let roots = [
-        home_dir.join(".gemini").join("antigravity-cli").join("brain"),
+        home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain"),
         home_dir.join(".gemini").join("antigravity").join("brain"),
     ];
     let log_names = ["transcript_full.jsonl", "transcript.jsonl"];
@@ -1560,7 +1583,9 @@ pub fn scan_token_heatmap(
             };
             let sid = sid.trim();
             if sid.is_empty()
-                || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                || !sid
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
                 continue;
             }
@@ -1623,7 +1648,8 @@ pub fn scan_token_heatmap(
 
         loop {
             buf.clear();
-            let Ok(read) = read_bounded_line(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES) else {
+            let Ok(read) = read_bounded_line(&mut reader, &mut buf, MAX_TRANSCRIPT_LINE_BYTES)
+            else {
                 break;
             };
             if read == 0 {
@@ -1670,7 +1696,11 @@ pub fn scan_token_heatmap(
             let Some(sample) = extract_step_usage_from_value(&val) else {
                 continue;
             };
-            let effective_ms = last_known_ms.or_else(|| if mtime_ms >= MIN_HEATMAP_EPOCH_MS { Some(mtime_ms) } else { None });
+            let effective_ms = last_known_ms.or(if mtime_ms >= MIN_HEATMAP_EPOCH_MS {
+                Some(mtime_ms)
+            } else {
+                None
+            });
             let Some(ts_ms) = effective_ms else {
                 continue;
             };
@@ -1703,11 +1733,15 @@ pub fn scan_token_heatmap(
             acc.output = add_opt(acc.output, sample.output_tokens);
             acc.thinking = add_opt(acc.thinking, sample.thinking_tokens);
             if let Some(model_name) = sample.model.filter(|m| !m.trim().is_empty()) {
-                let m = acc.by_model.entry(model_name.clone()).or_insert_with(|| ModelUsageSubtotal {
-                    model: model_name,
-                    ..ModelUsageSubtotal::default()
-                });
-                m.uncached_input_tokens = add_opt(m.uncached_input_tokens, sample.uncached_input_tokens);
+                let m =
+                    acc.by_model
+                        .entry(model_name.clone())
+                        .or_insert_with(|| ModelUsageSubtotal {
+                            model: model_name,
+                            ..ModelUsageSubtotal::default()
+                        });
+                m.uncached_input_tokens =
+                    add_opt(m.uncached_input_tokens, sample.uncached_input_tokens);
                 m.cache_read_tokens = add_opt(m.cache_read_tokens, sample.cache_read_tokens);
                 m.cache_write_tokens = add_opt(m.cache_write_tokens, sample.cache_write_tokens);
                 m.output_tokens = add_opt(m.output_tokens, sample.output_tokens);

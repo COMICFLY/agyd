@@ -343,10 +343,22 @@ fn build_windows_env(cfg: &ServeConfig) -> Vec<(String, String)> {
         }
     }
 
-    env.push(("HOME".to_string(), cfg.home_dir.to_string_lossy().into_owned()));
-    env.push(("TMPDIR".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
-    env.push(("TEMP".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
-    env.push(("TMP".to_string(), cfg.tmp_dir.to_string_lossy().into_owned()));
+    env.push((
+        "HOME".to_string(),
+        cfg.home_dir.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "TMPDIR".to_string(),
+        cfg.tmp_dir.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "TEMP".to_string(),
+        cfg.tmp_dir.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "TMP".to_string(),
+        cfg.tmp_dir.to_string_lossy().into_owned(),
+    ));
     env.push(("PATH".to_string(), path_parts.join(";")));
     env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
 

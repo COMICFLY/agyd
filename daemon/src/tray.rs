@@ -120,10 +120,10 @@ fn build_tray_icon() -> anyhow::Result<Icon> {
                 // Minimalist crisp "A" glyph
                 let ny = y as i32;
                 let nx = x as i32;
-                let in_left = (7..=24).contains(&ny)
-                    && ((nx - (16 - (ny - 7) * 7 / 17)).abs() <= 1);
-                let in_right = (7..=24).contains(&ny)
-                    && ((nx - (16 + (ny - 7) * 7 / 17)).abs() <= 1);
+                let in_left =
+                    (7..=24).contains(&ny) && ((nx - (16 - (ny - 7) * 7 / 17)).abs() <= 1);
+                let in_right =
+                    (7..=24).contains(&ny) && ((nx - (16 + (ny - 7) * 7 / 17)).abs() <= 1);
                 let in_bar = (18..=20).contains(&ny) && (12..=20).contains(&nx);
                 if in_left || in_right || in_bar {
                     rgba[idx] = 255;

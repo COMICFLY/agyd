@@ -649,10 +649,7 @@ impl AppWsHub {
     }
 
     pub fn token_string(&self) -> String {
-        self.token
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.token.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn set_token(&self, new_token: String) {

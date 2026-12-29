@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use qrcode::{QrCode, render::svg};
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -23,8 +23,16 @@ pub struct WebUiState {
 }
 
 impl WebUiState {
-    pub fn new(cfg: &ServeConfig, hub: Arc<AppWsHub>, ws_addr: SocketAddr, webui_port: u16) -> Self {
-        let config_path = cfg.config_path.clone().unwrap_or_else(default_serve_config_path);
+    pub fn new(
+        cfg: &ServeConfig,
+        hub: Arc<AppWsHub>,
+        ws_addr: SocketAddr,
+        webui_port: u16,
+    ) -> Self {
+        let config_path = cfg
+            .config_path
+            .clone()
+            .unwrap_or_else(default_serve_config_path);
         let initial_public_url = cfg.public_ws_url.clone().unwrap_or_default();
         Self {
             hub,
@@ -100,7 +108,10 @@ impl WebUiState {
         if public_url.is_empty() {
             root.remove("public_ws_url");
         } else {
-            root.insert("public_ws_url".into(), serde_json::Value::String(public_url));
+            root.insert(
+                "public_ws_url".into(),
+                serde_json::Value::String(public_url),
+            );
         }
         root.insert("allow_missing_origin".into(), serde_json::Value::Bool(true));
 
@@ -145,7 +156,7 @@ pub fn is_autostart_enabled() -> bool {
     startup_vbs_path().is_some_and(|p| p.exists())
 }
 
-pub fn set_autostart_enabled(enabled: bool, config_path: &PathBuf, work_dir: &str) -> Result<bool> {
+pub fn set_autostart_enabled(enabled: bool, config_path: &Path, work_dir: &str) -> Result<bool> {
     let vbs = startup_vbs_path().context("APPDATA not available")?;
     if !enabled {
         if vbs.exists() {
@@ -330,22 +341,43 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WebUiState>) -> Resu
         }
     }
     if !host_ok {
-        write_http(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", "Forbidden Host").await?;
+        write_http(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            "Forbidden Host",
+        )
+        .await?;
         return Ok(());
     }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            write_http(&mut stream, "200 OK", "text/html; charset=utf-8", WEBUI_HTML).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                WEBUI_HTML,
+            )
+            .await?;
         }
         ("GET", "/api/status") => {
             let resp = build_status_response(&state);
             let json = serde_json::to_string(&resp)?;
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &json,
+            )
+            .await?;
         }
         ("POST", "/api/config") => {
-            let parsed: UpdateConfigRequest = serde_json::from_str(body)
-                .unwrap_or(UpdateConfigRequest { public_ws_url: None, work_dir: None });
+            let parsed: UpdateConfigRequest =
+                serde_json::from_str(body).unwrap_or(UpdateConfigRequest {
+                    public_ws_url: None,
+                    work_dir: None,
+                });
             if let Some(url) = parsed.public_ws_url
                 && let Ok(mut g) = state.public_ws_url.write()
             {
@@ -359,7 +391,13 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WebUiState>) -> Resu
             let _ = state.persist_config();
             let resp = build_status_response(&state);
             let json = serde_json::to_string(&resp)?;
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &json,
+            )
+            .await?;
         }
         ("POST", "/api/rotate-token") => {
             let new_token = generate_bearer_token()?;
@@ -367,19 +405,37 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WebUiState>) -> Resu
             let _ = state.persist_config();
             let resp = build_status_response(&state);
             let json = serde_json::to_string(&resp)?;
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &json,
+            )
+            .await?;
         }
         ("POST", "/api/autostart") => {
-            let parsed: AutostartRequest = serde_json::from_str(body)
-                .unwrap_or(AutostartRequest { enabled: true });
+            let parsed: AutostartRequest =
+                serde_json::from_str(body).unwrap_or(AutostartRequest { enabled: true });
             let wd = state.work_dir.read().map(|g| g.clone()).unwrap_or_default();
             let _ = set_autostart_enabled(parsed.enabled, &state.config_path, &wd);
             let resp = build_status_response(&state);
             let json = serde_json::to_string(&resp)?;
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", &json).await?;
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &json,
+            )
+            .await?;
         }
         _ => {
-            write_http(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "Not Found").await?;
+            write_http(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                "Not Found",
+            )
+            .await?;
         }
     }
     Ok(())

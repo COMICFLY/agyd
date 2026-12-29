@@ -456,7 +456,10 @@ fn default_agy_bin_path() -> PathBuf {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let trimmed = local_app_data.trim();
             if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed).join("agy").join("bin").join("agy.exe");
+                let candidate = PathBuf::from(trimmed)
+                    .join("agy")
+                    .join("bin")
+                    .join("agy.exe");
                 if candidate.exists() {
                     return candidate;
                 }

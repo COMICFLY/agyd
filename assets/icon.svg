@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 108 108" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="6" x2="96" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#253349"/>
+      <stop offset="55%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#141C2B"/>
+    </linearGradient>
+    <linearGradient id="strokeRim" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#94A3B8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="chevron" x1="36.7" y1="41.5" x2="53.0" y2="66.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#4F8FF7"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="104" height="104" rx="24" fill="url(#bg)" stroke="url(#strokeRim)" stroke-width="1.5"/>
+  <!-- Precision terminal chevron `>` matching ic_launcher_foreground.xml -->
+  <path d="M36.7 41.5 L53.0 54.0 L36.7 66.5" stroke="url(#chevron)" stroke-width="6.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Underscore cursor `_` -->
+  <path d="M56.0 65.5 L72.2 65.5" stroke="#F0F6FC" stroke-width="6.7" stroke-linecap="round"/>
+</svg>
